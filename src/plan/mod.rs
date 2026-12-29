@@ -132,7 +132,7 @@ fn total_of(agg: Agg, s: Option<Scalar>, v: &[Expr], any: Expr) -> R<Val> {
     match (agg, number) {
         (Agg::Avg, Some(n)) => {
             // An average is never further from zero than the values are, so it needs no more digits than one.
-            let (dt, fits) = f::quotient(n, (0, 0));
+            let (dt, fits) = f::quotient(n, (0, 0), f::QUOTIENT_SCALE);
             Ok(Val::Opt(any, Val::S(Scalar { e, dt, tag: Tag::Plain, risky: s.risky || !fits }).into()))
         }
         (Agg::Sum, Some((p, scale))) => {
@@ -245,8 +245,9 @@ fn to_decimal(s: &Scalar) -> Scalar {
     Scalar { e: cast(s.e.clone(), dt.clone()), dt, ..s.clone() }
 }
 
-/// Gives two scalars one type, for comparing them or for choosing between them.
-fn align(a: &Scalar, b: &Scalar) -> (Scalar, Scalar) {
+/// Gives two scalars one type, for comparing them or for choosing between them. Comparing can use 76 digits, so it
+/// never overflows.
+fn align(a: &Scalar, b: &Scalar, compare: bool) -> (Scalar, Scalar) {
     if a.dt == b.dt {
         return (a.clone(), b.clone());
     }
@@ -254,13 +255,15 @@ fn align(a: &Scalar, b: &Scalar) -> (Scalar, Scalar) {
     if let Some(((p1, s1), (p2, s2))) = digits(&x.dt).zip(digits(&y.dt)) {
         let s = s1.max(s2);
         let p = (p1 as i16 - s1 as i16).max(p2 as i16 - s2 as i16) + s as i16;
-        let dt = DataType::Decimal128(p.min(38) as u8, s);
+        let wide = p > 38 && compare;
+        let dt = if wide { DataType::Decimal256(p as u8, s) } else { DataType::Decimal128(p.min(38) as u8, s) };
         let fit = |v: &Scalar| {
             if v.dt == dt {
                 return v.clone();
             }
-            let e = if p <= 38 { cast(v.e.clone(), dt.clone()) } else { try_cast(v.e.clone(), dt.clone()) };
-            Scalar { e, dt: dt.clone(), tag: v.tag.clone(), risky: v.risky || p > 38 }
+            let fits = p <= 38 || wide;
+            let e = if fits { cast(v.e.clone(), dt.clone()) } else { try_cast(v.e.clone(), dt.clone()) };
+            Scalar { e, dt: dt.clone(), tag: v.tag.clone(), risky: v.risky || !fits }
         };
         return (fit(&x), fit(&y));
     }
@@ -323,7 +326,7 @@ fn merge(c: &Expr, a: &Val, b: &Val) -> R<Val> {
     Ok(match (a, b) {
         (Val::Never, x) | (x, Val::Never) => x.clone(),
         (Val::S(x), Val::S(y)) => {
-            let (x, y) = align(x, y);
+            let (x, y) = align(x, y, false);
             let risky = x.risky || y.risky;
             // `customer?.name ?? "Guest"`
             let e = match c {
@@ -355,7 +358,7 @@ fn merge(c: &Expr, a: &Val, b: &Val) -> R<Val> {
 }
 
 fn compare(op: Op, a: &Scalar, b: &Scalar) -> Scalar {
-    let (a, b) = align(a, b);
+    let (a, b) = align(a, b, true);
     let o = match op {
         Op::Eq => Operator::Eq,
         Op::Ne => Operator::NotEq,
@@ -368,15 +371,15 @@ fn compare(op: Op, a: &Scalar, b: &Scalar) -> Scalar {
 }
 
 /// `none` when dividing by zero. A divisor that overflowed isn't zero, so its result is unknown instead.
-fn divide(a: &Scalar, b: &Scalar) -> R<Val> {
+fn divide(a: &Scalar, b: &Scalar, scale: i8) -> R<Val> {
     let (x, y) = (to_decimal(a), to_decimal(b));
     let Some((p, q)) = digits(&x.dt).zip(digits(&y.dt)) else { return not_scalar() };
-    let (dt, fits) = f::quotient(p, q);
+    let (dt, fits) = f::quotient(p, q, scale);
     let zero = lit(ScalarValue::Decimal128(Some(0), q.0, q.1));
     let some =
         if b.risky { binary_expr(y.e.clone(), Operator::IsDistinctFrom, zero) } else { y.e.clone().not_eq(zero) };
     let risky = a.risky || b.risky || !fits;
-    Ok(Val::Opt(some, Val::S(Scalar { e: f::div(x.e, y.e), dt, tag: Tag::Plain, risky }).into()))
+    Ok(Val::Opt(some, Val::S(Scalar { e: f::div(x.e, y.e, scale), dt, tag: Tag::Plain, risky }).into()))
 }
 
 fn equal(a: &Val, b: &Val) -> R<Scalar> {
@@ -394,7 +397,7 @@ fn equal(a: &Val, b: &Val) -> R<Scalar> {
                 && simple(i, p)
                 && simple(j, q)
             {
-                let (p, q) = align(p, q);
+                let (p, q) = align(p, q, true);
                 if !p.risky && !q.risky {
                     return Ok(Scalar::bool(binary_expr(p.e, Operator::IsNotDistinctFrom, q.e), false));
                 }
@@ -684,7 +687,7 @@ impl Planner<'_> {
                 let t = self.scan(table)?;
                 let plan = self.top().rel.plan.clone();
                 let k = Scalar::new(t.ident[0].clone(), t.ident[0].get_type(t.plan.schema())?);
-                let (_, on) = align(&k, key);
+                let (_, on) = align(&k, key, false);
                 // Knowing that a key appears once makes for a simpler join.
                 let marked = |c: Column| {
                     let e = Expr::Column(c.clone());
@@ -1271,7 +1274,7 @@ impl Planner<'_> {
                             Op::And => Scalar::bool(and(a.e, b.e), a.risky || b.risky).into(),
                             Op::Or => Scalar::bool(or(a.e, b.e), a.risky || b.risky).into(),
                             Op::Lt | Op::Gt | Op::Le | Op::Ge => compare(*op, &a, &b).into(),
-                            Op::Div => divide(&a, &b)?,
+                            Op::Div => divide(&a, &b, f::QUOTIENT_SCALE)?,
                             _ => self.math(*op, a, b)?.into(),
                         }
                     }
@@ -1279,6 +1282,9 @@ impl Planner<'_> {
             }
             Core::Func(func, args) => {
                 let a = args.iter().map(|x| self.scalar(x)).collect::<R<Vec<_>>>()?;
+                if let Func::Divide(scale) = func {
+                    return divide(&a[0], &a[1], *scale as i8);
+                }
                 let risky = a.iter().any(|x| x.risky);
                 let x = |i: usize| a[i].e.clone();
                 let (e, dt) = match func {
@@ -1292,6 +1298,7 @@ impl Planner<'_> {
                     Func::Contains => (sf::contains(x(0), x(1)), DataType::Boolean),
                     Func::StartsWith => (sf::starts_with(x(0), x(1)), DataType::Boolean),
                     Func::EndsWith => (sf::ends_with(x(0), x(1)), DataType::Boolean),
+                    Func::Divide(_) => unreachable!("returned above"),
                 };
                 let s = Scalar { e, dt, tag: Tag::Plain, risky };
                 if s.dt == DataType::Utf8 { s.cast_to_text().into() } else { s.into() }
@@ -1326,7 +1333,7 @@ impl Planner<'_> {
         let (Val::S(x), Val::S(y)) = (a, b) else {
             return unsupported("an `if` on arithmetic that can overflow, choosing between options or records");
         };
-        let (x, y) = align(x, y);
+        let (x, y) = align(x, y, false);
         let null = lit(ScalarValue::try_from(&x.dt)?);
         let e = when(c.e.clone(), x.e.clone()).when(negate(c.e), y.e).otherwise(null)?;
         Ok(Val::S(Scalar { e, risky: true, ..x }))
@@ -1730,7 +1737,7 @@ fn common(a: &DataType, b: &DataType) -> R<DataType> {
         return Ok(a.clone());
     }
     let zero = |t: &DataType| Scalar::new(lit(0i64), t.clone());
-    let (x, _) = align(&zero(a), &zero(b));
+    let (x, _) = align(&zero(a), &zero(b), false);
     Ok(x.dt)
 }
 

@@ -236,12 +236,14 @@ impl ScalarUDFImpl for OnlyIfFn {
 
 /// Digits after the point in a quotient or an average.
 pub const QUOTIENT_SCALE: i8 = 12;
+/// The most digits after the point that `divide` can be asked for, which leaves eight before it.
+pub const MAX_QUOTIENT_SCALE: u8 = 30;
 const TOO_BIG: i128 = 10i128.pow(MAX_DIGITS as u32);
 
-/// The type of a quotient, and whether it is wide enough for every input. The spare digit is for rounding up.
-pub fn quotient((p1, s1): (u8, i8), (_, s2): (u8, i8)) -> (DataType, bool) {
-    let p = p1 as i16 - s1 as i16 + s2 as i16 + QUOTIENT_SCALE as i16 + 1;
-    (DataType::Decimal128(p.min(MAX_DIGITS as i16) as u8, QUOTIENT_SCALE), p <= MAX_DIGITS as i16)
+/// The type of a quotient with `scale` digits after the point, and whether it is wide enough for every input. The spare digit is for rounding up.
+pub fn quotient((p1, s1): (u8, i8), (_, s2): (u8, i8), scale: i8) -> (DataType, bool) {
+    let p = p1 as i16 - s1 as i16 + s2 as i16 + scale as i16 + 1;
+    (DataType::Decimal128(p.min(MAX_DIGITS as i16) as u8, scale), p <= MAX_DIGITS as i16)
 }
 
 /// `a * up / b`, rounded half to even.
@@ -284,6 +286,8 @@ pub fn ten(n: i32) -> i256 {
 /// Divides a decimal by a decimal, giving NULL for a zero divisor as well as for overflow. The caller tells them apart.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct DivFn {
+    /// Digits after the point in the result.
+    scale: i8,
     sig: Signature,
 }
 
@@ -303,13 +307,13 @@ impl ScalarUDFImpl for DivFn {
     }
     fn return_type(&self, t: &[DataType]) -> Result<DataType> {
         let (p, s1, s2) = scales(&t[0], &t[1])?;
-        Ok(quotient((p, s1), (0, s2)).0)
+        Ok(quotient((p, s1), (0, s2), self.scale).0)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let v = ColumnarValue::values_to_arrays(&args.args)?;
         let (_, s1, s2) = scales(v[0].data_type(), v[1].data_type())?;
-        // a / 10^s1 / (b / 10^s2), times 10^12
-        let shift = QUOTIENT_SCALE as i32 + s2 as i32 - s1 as i32;
+        // a / 10^s1 / (b / 10^s2), times 10^scale
+        let shift = self.scale as i32 + s2 as i32 - s1 as i32;
         let (up, down) = (ten(shift), ten(-shift));
         let (a, b) = (v[0].as_primitive::<Decimal128Type>(), v[1].as_primitive::<Decimal128Type>());
         let pairs = a.iter().zip(b.iter());
@@ -333,8 +337,6 @@ fn math_fn(op: Math) -> Arc<ScalarUDF> {
 static ADD: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| math_fn(Math::Add));
 static SUB: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| math_fn(Math::Sub));
 static MUL: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| math_fn(Math::Mul));
-static DIV: LazyLock<Arc<ScalarUDF>> =
-    LazyLock::new(|| Arc::new(DivFn { sig: Signature::any(2, Volatility::Immutable) }.into()));
 static ONLY_IF: LazyLock<Arc<ScalarUDF>> =
     LazyLock::new(|| Arc::new(OnlyIfFn { sig: Signature::any(2, Volatility::Immutable) }.into()));
 /// Marked volatile so the optimizer never moves it to rows the query hasn't asked for.
@@ -353,8 +355,9 @@ pub fn math(op: Math, a: Expr, b: Expr) -> Expr {
 pub fn only_if(wanted: Expr, number: Expr) -> Expr {
     ONLY_IF.call(vec![wanted, number])
 }
-pub fn div(a: Expr, b: Expr) -> Expr {
-    DIV.call(vec![a, b])
+pub fn div(a: Expr, b: Expr, scale: i8) -> Expr {
+    let f = DivFn { scale, sig: Signature::any(2, Volatility::Immutable) };
+    ScalarUDF::from(f).call(vec![a, b])
 }
 
 /// `row` is what identifies the row. The optimizer pushes even volatile filters below a join when they use one

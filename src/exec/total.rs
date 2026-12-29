@@ -45,9 +45,9 @@ impl AggregateUDFImpl for TotalFn {
     fn return_type(&self, t: &[DataType]) -> Result<DataType> {
         Ok(match (&t[0], self.average) {
             (DataType::Int64, false) => DataType::Int64,
-            (DataType::Int64, true) => quotient((19, 0), (0, 0)).0,
+            (DataType::Int64, true) => quotient((19, 0), (0, 0), QUOTIENT_SCALE).0,
             (DataType::Decimal128(_, s), false) => DataType::Decimal128(MAX_DIGITS, *s),
-            (DataType::Decimal128(p, s), true) => quotient((*p, *s), (0, 0)).0,
+            (DataType::Decimal128(p, s), true) => quotient((*p, *s), (0, 0), QUOTIENT_SCALE).0,
             (t, _) => return plan_err!("no checked total for {t}"),
         })
     }
@@ -323,7 +323,7 @@ mod tests {
             let want = want.or(sum.to_i128().filter(|x| x.unsigned_abs() <= big as u128));
             assert_eq!(r.as_primitive::<Decimal128Type>().iter().next().unwrap(), want, "{rows:?}");
         }
-        let mut t = totals(true, quotient((38, 0), (0, 0)).0);
+        let mut t = totals(true, quotient((38, 0), (0, 0), QUOTIENT_SCALE).0);
         t.resize(1);
         t.add(&decimals(&[big, big, 2 - big, 2 - big]), |_| 0);
         assert_eq!(t.finish(EmitTo::All).as_primitive::<Decimal128Type>().value(0), 10i128.pow(12));

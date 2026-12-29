@@ -241,6 +241,31 @@ async fn rows_whose_grandparents_are_gone_are_not_needed() {
 }
 
 #[tokio::test]
+async fn division_with_chosen_digits() {
+    let d = numbers("digits");
+    for (q, want) in [
+        ("divide(1, 3, 30)", "0.333333333333333333333333333333"),
+        ("divide(2, 3, 2)", "0.67"),
+        ("divide(5, 2, 0)", "2"),
+        ("divide(7, 2, 0)", "4"),
+        ("divide(-1, 3000000000, 20)", "-0.00000000033333333333"),
+        ("divide(1, 0, 30)", "null"),
+        // Lining up either pair takes more than 38 digits.
+        ("(divide(1, 3, 30) ?? 0.0) < 9223372036854775807", "true"),
+        ("(divide(1, 1, 30) ?? 0.0) == 9223372036854775807", "false"),
+    ] {
+        let got = run(&d, &format!("{NUMBERS}n | where b == 1 | select {{ x: {q} }}")).await;
+        assert_eq!(got, Ok(vec![format!("{{\"x\":{want}}}")]), "{q}");
+    }
+    let r = run(&d, &format!("{NUMBERS}n | select {{ x: divide(a, 1, 30) }}")).await;
+    assert!(r.as_ref().is_err_and(|e| e.starts_with("overflow")), "{r:?}");
+    for q in ["divide(1, 3, 31)", "divide(1, 3, -1)", "divide(1, 3, b)", "divide(1, 3)", "divide(true, 3, 2)"] {
+        let r = run(&d, &format!("{NUMBERS}n | select {{ x: {q} }}")).await;
+        assert!(r.as_ref().is_err_and(|e| e.starts_with("type")), "{q}: {r:?}");
+    }
+}
+
+#[tokio::test]
 async fn division_and_averages() {
     let d = numbers("division");
     let one = |q: &str| format!("{NUMBERS}{q}");

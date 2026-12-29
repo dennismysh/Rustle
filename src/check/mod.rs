@@ -7,6 +7,7 @@ pub use types::{Coll, Fields, Record, Ty};
 
 use crate::core::{Core, Expand, Func, Slot};
 use crate::error::{Error, Pos, Result};
+use crate::exec::functions::MAX_QUOTIENT_SCALE;
 use crate::syntax::ast::*;
 
 /// A checked program, ready to be planned.
@@ -458,6 +459,18 @@ impl Checker<'_> {
             cs.push(c);
         }
         let (t, f) = match (n, &ts[..]) {
+            ("divide", [a, b, _]) => {
+                self.number(a, args[0].pos, "`divide`")?;
+                self.number(b, args[1].pos, "`divide`")?;
+                // The digits decide how the result is stored, so they can't come from the data.
+                let digits = if let ExprKind::Lit(Lit::Int(n)) = args[2].kind { u8::try_from(n).ok() } else { None };
+                let Some(digits) = digits.filter(|n| *n <= MAX_QUOTIENT_SCALE) else {
+                    let what = format!("a whole number from 0 to {MAX_QUOTIENT_SCALE}, written out");
+                    return err(args[2].pos, format!("the digits in `divide` must be {what}"));
+                };
+                cs.pop();
+                (Ty::Decimal.opt(), Func::Divide(digits))
+            }
             ("month", [Ty::Date]) => (Ty::Date, Func::Month),
             ("year", [Ty::Date]) => (Ty::Date, Func::Year),
             ("lower", [Ty::Text]) => (Ty::Text, Func::Lower),

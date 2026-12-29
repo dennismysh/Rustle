@@ -40,7 +40,8 @@ cargo run -- run tests/queries/16.rustle --schema examples/shop/schema.rustle --
 - **Overflow never wraps.** Arithmetic that doesn't fit gives NULL, which no required value can otherwise be. The
   query stops if a row it needs holds one, and ignores it in rows it drops.
 - **Division and `avg` give a Decimal with 12 digits after the point,** rounded half to even. Dividing by zero and
-  averaging nothing give `none`.
+  averaging nothing give `none`. `divide(a, b, 30)` chooses the digits, from 0 to 30. All 38 digits a Decimal can hold
+  are shared, so 30 after the point leaves 8 before it.
 - **`expand` always finishes.** It remembers which keys it has reached, so a cycle ends and each row keeps its
   smallest depth. The links have to fit in memory.
 - **Nested queries are grouped and joined in one step.** `group.rs` keeps one table of groups that all threads share,

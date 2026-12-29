@@ -73,4 +73,6 @@ pub enum Func {
     Contains,
     StartsWith,
     EndsWith,
+    /// Division with this many digits after the point.
+    Divide(u8),
 }
