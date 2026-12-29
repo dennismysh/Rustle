@@ -148,12 +148,115 @@ impl ScalarUDFImpl for CheckFn {
     }
 }
 
+/// Digits after the point in a quotient or an average.
+pub const QUOTIENT_SCALE: i8 = 12;
+const TOO_BIG: i128 = 10i128.pow(MAX_DIGITS as u32);
+
+/// The type of a quotient, and whether it is wide enough for every input. The spare digit is for rounding up.
+pub fn quotient((p1, s1): (u8, i8), (_, s2): (u8, i8)) -> (DataType, bool) {
+    let p = p1 as i16 - s1 as i16 + s2 as i16 + QUOTIENT_SCALE as i16 + 1;
+    (DataType::Decimal128(p.min(MAX_DIGITS as i16) as u8, QUOTIENT_SCALE), p <= MAX_DIGITS as i16)
+}
+
+/// `a * up / b`, rounded half to even.
+#[inline]
+fn divide(a: i128, up: i128, b: i128) -> Option<i128> {
+    let Some(n) = a.checked_mul(up) else {
+        return divide_wide(i256::from_i128(a), i256::from_i128(up), i256::from_i128(b));
+    };
+    // Most numbers fit in 64 bits, where dividing is several times faster.
+    let (q, r) = match (i64::try_from(n), i64::try_from(b)) {
+        (Ok(n), Ok(b)) if b > 0 => ((n / b) as i128, (n % b) as i128),
+        _ if b == 0 => return None,
+        _ => (n / b, n % b),
+    };
+    let (r, half) = (r.unsigned_abs(), b.unsigned_abs() - r.unsigned_abs());
+    let away = if (n < 0) == (b < 0) { 1 } else { -1 };
+    let q = if r > half || r == half && q % 2 != 0 { q + away } else { q };
+    (q.unsigned_abs() < TOO_BIG.unsigned_abs()).then_some(q)
+}
+
+/// The same with room for anything: a numerator that doesn't fit in 256 bits has a quotient of over 38 digits.
+fn divide_wide(a: i256, up: i256, b: i256) -> Option<i128> {
+    if b == i256::ZERO {
+        return None;
+    }
+    let n = a.checked_mul(up)?;
+    let (q, r) = (n.checked_div(b)?, n.checked_rem(b)?.wrapping_abs());
+    let half = b.wrapping_abs().wrapping_sub(r);
+    let away = if n.is_negative() == b.is_negative() { i256::ONE } else { i256::MINUS_ONE };
+    let odd = q.wrapping_rem(i256::from_i128(2)) != i256::ZERO;
+    let q = if r > half || r == half && odd { q.wrapping_add(away) } else { q };
+    q.to_i128().filter(|q| q.unsigned_abs() < TOO_BIG.unsigned_abs())
+}
+
+/// Divides a decimal by a decimal, giving NULL for a zero divisor as well as for overflow. The caller tells them apart.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct DivFn {
+    sig: Signature,
+}
+
+fn scales(a: &DataType, b: &DataType) -> Result<(u8, i8, i8)> {
+    match (a, b) {
+        (DataType::Decimal128(p, s1) | DataType::Decimal256(p, s1), DataType::Decimal128(_, s2)) => Ok((*p, *s1, *s2)),
+        _ => plan_err!("no checked division for {a} and {b}"),
+    }
+}
+
+impl ScalarUDFImpl for DivFn {
+    fn name(&self) -> &str {
+        "checked_div"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, t: &[DataType]) -> Result<DataType> {
+        let (p, s1, s2) = scales(&t[0], &t[1])?;
+        Ok(quotient((p, s1), (0, s2)).0)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let v = ColumnarValue::values_to_arrays(&args.args)?;
+        let (_, s1, s2) = scales(v[0].data_type(), v[1].data_type())?;
+        // a / 10^s1 / (b / 10^s2), times 10^12
+        let shift = QUOTIENT_SCALE as i32 + s2 as i32 - s1 as i32;
+        let ten = |n: i32| (0..n).fold(i256::ONE, |x, _| x.wrapping_mul(i256::from_i128(10)));
+        let (up, down) = (ten(shift), ten(-shift));
+        let small = if shift >= 0 { up.to_i128() } else { None };
+        let one = |a: i256, b: i128| match (a.to_i128(), small) {
+            (Some(a), Some(up)) => divide(a, up, b),
+            _ => divide_wide(a, up, i256::from_i128(b).wrapping_mul(down)),
+        };
+        let b = v[1].as_primitive::<Decimal128Type>();
+        let out: Decimal128Array = match (v[0].data_type(), small) {
+            (DataType::Decimal128(..), Some(up)) => {
+                let a = v[0].as_primitive::<Decimal128Type>();
+                a.iter().zip(b.iter()).map(|(a, b)| divide(a?, up, b?)).collect()
+            }
+            (DataType::Decimal128(..), None) => {
+                let a = v[0].as_primitive::<Decimal128Type>();
+                a.iter().zip(b.iter()).map(|(a, b)| one(i256::from_i128(a?), b?)).collect()
+            }
+            _ => {
+                let a = v[0].as_primitive::<Decimal256Type>();
+                a.iter().zip(b.iter()).map(|(a, b)| one(a?, b?)).collect()
+            }
+        };
+        let out: ArrayRef = Arc::new(out.with_data_type(args.return_type().clone()));
+        if args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) {
+            return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?));
+        }
+        Ok(ColumnarValue::Array(out))
+    }
+}
+
 fn math_fn(op: Math) -> Arc<ScalarUDF> {
     Arc::new(MathFn { op, sig: Signature::any(2, Volatility::Immutable) }.into())
 }
 static ADD: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| math_fn(Math::Add));
 static SUB: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| math_fn(Math::Sub));
 static MUL: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| math_fn(Math::Mul));
+static DIV: LazyLock<Arc<ScalarUDF>> =
+    LazyLock::new(|| Arc::new(DivFn { sig: Signature::any(2, Volatility::Immutable) }.into()));
 /// Marked volatile so the optimizer never moves it to rows the query hasn't asked for.
 static CHECK: LazyLock<Arc<ScalarUDF>> =
     LazyLock::new(|| Arc::new(CheckFn { sig: Signature::variadic_any(Volatility::Volatile) }.into()));
@@ -165,6 +268,10 @@ pub fn math(op: Math, a: Expr, b: Expr) -> Expr {
         Math::Mul => &MUL,
     };
     f.call(vec![a, b])
+}
+
+pub fn div(a: Expr, b: Expr) -> Expr {
+    DIV.call(vec![a, b])
 }
 
 /// `row` is what identifies the row. The optimizer pushes even volatile filters below a join when they use one
@@ -217,5 +324,21 @@ mod tests {
         assert!(r.is_null(0) && r.is_valid(1));
         let r = run(Math::Mul, d(vec![big, 3], 38, 0), d(vec![big, 4], 38, 0));
         assert!(r.is_null(0) && r.as_primitive::<Decimal128Type>().value(1) == 12);
+    }
+    #[test]
+    fn quotients_round_half_to_even() {
+        let up = 10i128.pow(12);
+        assert_eq!(divide(1, up, 3), Some(333_333_333_333));
+        assert_eq!(divide(-2, up, 3), Some(-666_666_666_667));
+        assert_eq!(divide(5, up, 0), None);
+        for (a, b, q) in [(5, 2, 2), (7, 2, 4), (-5, 2, -2), (5, -2, -2), (-7, -2, 4), (4, 3, 1), (5, 3, 2), (0, 7, 0)]
+        {
+            assert_eq!(divide(a, 1, b), Some(q), "{a} / {b}");
+            assert_eq!(divide_wide(i256::from_i128(a), i256::ONE, i256::from_i128(b)), Some(q), "{a} / {b}");
+        }
+        let big = 10i128.pow(37);
+        assert_eq!(divide(big, up, big), Some(up));
+        assert_eq!(divide(big, up, 1), None);
+        assert_eq!(divide(i128::MIN + 1, 1, i128::MAX), Some(-1));
     }
 }

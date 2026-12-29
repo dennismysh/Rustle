@@ -39,14 +39,16 @@ cargo run -- run tests/queries/16.rustle --schema examples/shop/schema.rustle --
 
 - **Overflow never wraps.** Arithmetic that doesn't fit gives NULL, which no required value can otherwise be. The
   query stops if a row it needs holds one, and ignores it in rows it drops.
+- **Division and `avg` give a Decimal with 12 digits after the point,** rounded half to even. Dividing by zero and
+  averaging nothing give `none`.
 - **`expand` always finishes.** It remembers which keys it has reached, so a cycle ends and each row keeps its
   smallest depth. The links have to fit in memory.
 - **`--memory` is a limit, not a wish.** Joins start in memory. If they don't fit, the query starts again with joins
-  that sort on disk, then once more on a single thread.
+  that sort on disk, then once more in fewer parts at a time.
 
 ## Not there yet
 
-`avg`, `/`, `matches`, `date` with a time zone, JSON input, sets as parameters, `scan` beyond a running total,
+`matches`, `date` with a time zone, JSON input, sets as parameters, `scan` beyond a running total,
 `union`, `minus` and `intersect` on rows that hold other sets, choosing between two sets with `if` or `match`,
 and references to a table whose key has several fields. Each one stops with a message that says so.
 

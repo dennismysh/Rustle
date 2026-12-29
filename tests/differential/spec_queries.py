@@ -18,6 +18,21 @@ def sqlite(data):
     return c
 
 
+# Division and averages, which SQLite computes in floating point, so the two only have to agree closely.
+CLOSE = [
+    ('orders | select { id, x: items | avg(qty * price), y: (items | sum(price)) / (this.payments | count) }',
+     """select id, (select avg(qty * price) / 100.0 from order_items where "order" = o.id),
+        (select coalesce(sum(price), 0) / 100.0 from order_items where "order" = o.id) / (select count(*) from payments where "order" = o.id)
+        from orders o"""),
+    ('order_items | group product.category as c | select { c, x: rows | avg(price), y: (rows | count) / (rows | sum(qty)) }',
+     """select category, avg(price) / 100.0, count(*) * 1.0 / sum(qty) from order_items join products on sku = product group by 1"""),
+]
+
+
+def close(a, b):
+    return a == b or None not in (a, b) and not isinstance(a, str) and abs(float(a) - float(b)) <= 1e-9 * max(1, abs(float(b)))
+
+
 def cells(v):
     """One result row as SQL would print it, with money in cents and nested rows spread out."""
     rows = [()]
@@ -76,6 +91,21 @@ if __name__ == '__main__':
             if (got != s) if t.k == 'List' else (sorted(got, key=key) != sorted(s, key=key)):
                 if not bad[n, 'differs from SQLite']: print(f'query {n}, shop {seed}\n  sqlite {str(s)[:300]}\n  rust   {str(got)[:300]}')
                 bad[n, 'differs from SQLite'] += 1
-    for (n, why), k in sorted(bad.items()): print(f'query {n}: {k} shops: {why}')
-    print(f'{count - sum(bad.values())} of {count} answers match both ({len(progs)} queries, {shops} shops, {time.time() - t0:.0f}s)')
+        jobs, want = [], []
+        for seed in range(shops):
+            db = sqlite(shop(seed))
+            for n, (q, sql) in enumerate(CLOSE):
+                p = sim.Program(SHOP + q)
+                jobs.append(dict(src=SHOP + q, data=f'{tmp}/{seed}', params={}))
+                want.append((f'division {n + 1}', p.type, from_sim(p.run(p.load(shop(seed))), p.type), db.execute(sql).fetchall()))
+        for r, (n, t, a, s) in zip(rust(jobs), want):
+            count += 1
+            b = from_json(r['rows'], t, True) if 'rows' in r else r['error']
+            rows = sorted(tuple(x for _, x in sorted(row)) for row in b) if 'rows' in r else []
+            ok = len(rows) == len(s) and all(all(map(close, x, y)) for x, y in zip(rows, sorted(s)))
+            if a != b or not ok:
+                print(f'{n}\n  simulator {str(a)[:300]}\n  rust      {str(b)[:300]}\n  sqlite    {str(s)[:300]}')
+                bad[n, 'differs'] += 1
+    for (n, why), k in sorted(bad.items(), key=str): print(f'query {n}: {k} shops: {why}')
+    print(f'{count - sum(bad.values())} of {count} answers match both ({len(progs) + len(CLOSE)} queries, {shops} shops, {time.time() - t0:.0f}s)')
     sys.exit(bool(bad))

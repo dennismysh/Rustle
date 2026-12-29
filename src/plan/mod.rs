@@ -279,6 +279,18 @@ fn compare(op: Op, a: &Scalar, b: &Scalar) -> Scalar {
     Scalar::bool(binary_expr(a.e, o, b.e), a.risky || b.risky)
 }
 
+/// `none` when dividing by zero. A divisor that overflowed isn't zero, so its result is unknown instead.
+fn divide(a: &Scalar, b: &Scalar) -> R<Val> {
+    let (x, y) = (to_decimal(a), to_decimal(b));
+    let Some((p, q)) = digits(&x.dt).zip(digits(&y.dt)) else { return not_scalar() };
+    let (dt, fits) = f::quotient(p, q);
+    let zero = lit(ScalarValue::Decimal128(Some(0), q.0, q.1));
+    let some =
+        if b.risky { binary_expr(y.e.clone(), Operator::IsDistinctFrom, zero) } else { y.e.clone().not_eq(zero) };
+    let risky = a.risky || b.risky || !fits;
+    Ok(Val::Opt(some, Val::S(Scalar { e: f::div(x.e, y.e), dt, tag: Tag::Plain, risky }).into()))
+}
+
 fn equal(a: &Val, b: &Val) -> R<Scalar> {
     Ok(match (a, b) {
         (Val::Never, _) | (_, Val::Never) => Scalar::bool(lit(true), false),
@@ -812,7 +824,21 @@ impl Planner<'_> {
                 let (v, _) = self.aggregate(vec![af::count(lit(1i64))])?;
                 Ok(Scalar::new(sf::coalesce(vec![v[0].clone(), lit(0i64)]), DataType::Int64).into())
             }
-            Agg::Avg => unsupported("`avg`"),
+            Agg::Avg => {
+                let s = self.scalar(body.unwrap())?;
+                let w = self.wide(&s);
+                let mut aggs = vec![af::sum(w.e.clone()), af::count(lit(1i64))];
+                if s.risky {
+                    aggs.push(af::bool_or(s.e.clone().is_null()));
+                }
+                let (v, any) = self.aggregate(aggs)?;
+                let (p, scale) = digits(&to_decimal(&s).dt).unwrap();
+                // An average is never further from zero than the values are, so it needs no more digits than one.
+                let (dt, fits) = f::quotient((p, scale), (0, 0));
+                let e = cast(f::div(v[0].clone(), cast(v[1].clone(), DataType::Decimal128(19, 0))), dt.clone());
+                let e = if s.risky { when(v[2].clone(), lit(ScalarValue::try_from(&dt)?)).otherwise(e)? } else { e };
+                Ok(Val::Opt(any, Val::S(Scalar { e, dt, tag: Tag::Plain, risky: s.risky || !fits }).into()))
+            }
             Agg::Sum | Agg::Min | Agg::Max => {
                 let s = self.scalar(body.unwrap())?;
                 let mut aggs = vec![];
@@ -1080,7 +1106,7 @@ impl Planner<'_> {
                             Op::And => Scalar::bool(and(a.e, b.e), a.risky || b.risky).into(),
                             Op::Or => Scalar::bool(or(a.e, b.e), a.risky || b.risky).into(),
                             Op::Lt | Op::Gt | Op::Le | Op::Ge => compare(*op, &a, &b).into(),
-                            Op::Div => return unsupported("`/`"),
+                            Op::Div => divide(&a, &b)?,
                             _ => self.math(*op, a, b)?.into(),
                         }
                     }

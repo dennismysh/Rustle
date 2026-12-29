@@ -209,3 +209,28 @@ async fn joins_and_sorts_finish_in_little_memory() {
         assert_eq!(run_with(&d, &format!("{src}{q}"), &[], tight).await.unwrap(), full, "{q}");
     }
 }
+
+#[tokio::test]
+async fn division_and_averages() {
+    let d = numbers("division");
+    let one = |q: &str| format!("{NUMBERS}{q}");
+    for (q, want) in [
+        (
+            "n | select { b, x: 1 / b } | sort b",
+            r#"{"b":0,"x":null}|{"b":1,"x":1.000000000000}|{"b":2,"x":0.500000000000}"#,
+        ),
+        ("n | sum(d / 3 ?? 0)", "1.291666666667"),
+        ("n | avg(d)", "1.291666666667"),
+        ("n | avg(a)", "3074457345618258606.333333333333"),
+        ("n | where false | avg(d)", "null"),
+        ("n | group g | select { g, x: rows | avg(b) }", r#"{"g":1,"x":1.500000000000}|{"g":2,"x":0.000000000000}"#),
+        ("n | where a > 5 | select { b, x: ((a + 1) / b) is some } | where b == 0", r#"{"b":0,"x":false}"#),
+    ] {
+        let got = run(&d, &one(q)).await;
+        assert!(got.as_ref().is_ok_and(|r| r.join("|").contains(want)), "{q}: {got:?}");
+    }
+    for q in ["n | select { id, x: (a + 1) / b }", "n | avg(a + 1)", "n | select { id, x: 1 / (a + 1) }"] {
+        let r = run(&d, &one(q)).await;
+        assert!(r.as_ref().is_err_and(|e| e.starts_with("overflow")), "{q}: {r:?}");
+    }
+}

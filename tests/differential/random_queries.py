@@ -51,10 +51,16 @@ class Gen:
             if b in LIT:
                 if k < .8 and d > 0 and b in ('int', 'dec'):
                     q = s.coll(row, d - 1, b)
-                    if q: return f'({q[0]} | {r.choice(["min", "max"])}({s.expr(q[1], b, 0)}))'
+                    if q: return f'({q[0]} | {r.choice(["min", "max"] if b == "int" else ["min", "max", "avg"])}({s.expr(q[1], b, 0)}))'
+                if k < .9 and d > 0 and b == 'dec':
+                    return f'({s.expr(row, r.choice(["int", "dec"]), d - 1)} / {s.expr(row, r.choice(["int", "dec"]), d - 1)})'
                 return f'some({s.expr(row, b, d)})'
             f = s.pick(row, b)
             return f'some({f})' if f else 'none'
+        if t == 'dec' and d > 0 and r.random() < .2:
+            q = s.coll(row, d - 1, 'dec') if r.random() < .5 else None
+            e = f'({q[0]} | avg({s.expr(q[1], "dec", 0)}))' if q else f'{s.expr(row, r.choice(["int", "dec"]), d - 1)} / {s.expr(row, r.choice(["int", "dec"]), d - 1)}'
+            return f'({e} ?? {s.expr(row, "dec", 0)})'
         f = s.pick(row, t)
         if f and k < .45: return f
         if t in ('int', 'dec') and k < .6 and d > 0:
