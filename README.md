@@ -26,6 +26,27 @@ cargo run -- run tests/queries/16.rustle --schema examples/shop/schema.rustle --
 `--data` is a folder with a `TABLE.csv` or `TABLE.parquet` for each table, or a database (below). The result is one JSON object per row.
 `rustle check` prints the type of a query without reading data, and `rustle explain` prints the plan.
 
+## Start from the data you have
+
+```
+rustle init --data examples/shop > shop.rustle
+```
+
+`rustle init` drafts a schema for a folder of files or a database. It takes what a database declares: types, enums, keys
+and references. It works out the rest from names and values:
+
+```
+table orders {
+  key id: Id
+  customer: customers? from "customer_id"
+  status: Text  // only Cancelled, Paid, Placed, Shipped so far; could be an enum
+  order_items: many order_items via order
+}
+```
+
+A guess has to hold for all the data before it goes in. A key never repeats, and a reference finds its row or is marked
+`loose`. A comment says where something was guessed, looks odd or was left out. Edit the draft as you like.
+
 ## Query a database in place
 
 ```
@@ -65,7 +86,7 @@ table orders {
 | `src/core.rs` | What a checked query means, with no trace of syntax or engine |
 | `src/plan` | Core to a DataFusion plan. Nested queries become grouped joins |
 | `src/exec` | Checked arithmetic, grouping and joining in one step, `expand`, and running within a memory limit |
-| `src/store` | Opening files and database tables, and checking the data |
+| `src/store` | Opening files and database tables, checking the data, and drafting schemas |
 
 - **Overflow never wraps.** Arithmetic that doesn't fit gives NULL, which no required value can otherwise be. The
   query stops if a row it needs holds one, and ignores it in rows it drops.
@@ -95,6 +116,7 @@ cargo test
 cargo build --example batch
 python3 tests/differential/spec_queries.py      # the spec's queries against the simulator and SQLite
 python3 tests/differential/random_queries.py    # random queries against the simulator
+python3 tests/differential/draft.py             # reads tables back through schemas from `rustle init`
 python3 tests/differential/expand.py            # recursion on random graphs, some with cycles
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables
 DATABASE=sqlite python3 tests/differential/random_queries.py      # the same from a database; common.py has the others

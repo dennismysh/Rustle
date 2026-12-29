@@ -263,6 +263,16 @@ async fn a_false_part_settles_a_condition_across_a_join() {
 }
 
 #[tokio::test]
+async fn an_earlier_filter_across_a_join_settles_a_later_one() {
+    let max = i64::MAX;
+    let files = [("t.csv", format!("id,up,a\n1,,5\n2,1,{max}\n"))];
+    let d = folder("earlier", &files.each_ref().map(|f| (f.0, f.1.as_str())));
+    let schema = "table t { key id: Id  up: t?  a: Int  under: many t via up }\n";
+    let q = "t | where up?.a is none | where a + a > 0 | select { id }";
+    assert_eq!(run(&d, &format!("{schema}{q}")).await, Ok(vec!["{\"id\":1}".into()]));
+}
+
+#[tokio::test]
 async fn rows_whose_grandparents_are_gone_are_not_needed() {
     let schema = include_str!("../examples/shop/schema.rustle");
     let items = format!("order,line,product,qty,price\n1,2,s,{},1.00\n", i64::MAX);

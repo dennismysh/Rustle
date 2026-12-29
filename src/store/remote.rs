@@ -80,14 +80,16 @@ pub struct Promises {
     pub unique: Vec<HashSet<String>>,
     /// A column, and the table and column it always finds.
     pub refers: Vec<(String, String, String)>,
+    /// Whether it makes sure of that. SQLite doesn't unless each program that writes asks it to.
+    pub enforced: bool,
 }
 
 /// A column as the database describes it.
-struct Found {
-    name: String,
-    ty: String,
+pub struct Found {
+    pub name: String,
+    pub ty: String,
     /// The type in full, for messages.
-    full: String,
+    pub full: String,
     digits: Option<(i64, i64)>,
 }
 
@@ -107,8 +109,13 @@ fn product(place: &str) -> Option<Product> {
     }
 }
 
+/// A place as it can be shown.
+pub fn place(p: &std::path::Path) -> String {
+    p.to_str().filter(|p| is_database(p)).map_or_else(|| p.display().to_string(), shown)
+}
+
 /// An address without its user, password and settings.
-pub fn shown(place: &str) -> String {
+fn shown(place: &str) -> String {
     let Some((scheme, rest)) = place.split_once("://") else { return place.into() };
     let rest = rest.rsplit_once('@').map_or(rest, |x| x.1);
     let rest = rest.split('?').next().unwrap_or("");
@@ -308,7 +315,8 @@ impl Remote {
     }
 
     /// The table's columns and what is known about them, or `None` if there is no such table.
-    async fn describe(&self, name: &str) -> Result<Option<(Vec<Found>, Promises)>> {
+    /// Its keys come first among the unique ones.
+    pub async fn describe(&self, name: &str) -> Result<Option<(Vec<Found>, Promises)>> {
         let parts: Vec<&str> = name.split('.').collect();
         let mut p = Promises::default();
         let columns;
@@ -343,7 +351,8 @@ impl Remote {
                              WHERE i.indrelid = {id} AND i.indisunique AND i.indisvalid AND i.indpred IS NULL
                                AND i.indexprs IS NULL AND k.at <= i.indnkeyatts
                                AND NOT {}
-                               AND a.attrelid = i.indrelid AND a.attnum = k.n",
+                               AND a.attrelid = i.indrelid AND a.attnum = k.n
+                             ORDER BY i.indisprimary DESC, 1, k.at",
                             inherited("i.indrelid")
                         ),
                         &[],
@@ -396,7 +405,8 @@ impl Remote {
                 unique = self
                     .all(
                         "SELECT CAST(index_name AS CHAR), CAST(column_name AS CHAR)
-                         FROM information_schema.statistics WHERE table_schema = ? AND table_name = ? AND non_unique = 0",
+                         FROM information_schema.statistics WHERE table_schema = ? AND table_name = ? AND non_unique = 0
+                         ORDER BY index_name <> 'PRIMARY', index_name, seq_in_index",
                         &at,
                     )
                     .await?;
@@ -428,13 +438,20 @@ impl Remote {
                         &at,
                     )
                     .await?;
-                // SQLite doesn't enforce references unless each program that writes asks it to.
-                refers = vec![];
+                // Without a column, a reference means the key.
+                refers = self
+                    .all(
+                        "SELECT max(\"from\"), lower(max(\"table\")), coalesce(max(\"to\"), '')
+                         FROM pragma_foreign_key_list(?1) GROUP BY id HAVING count(*) = 1",
+                        &at,
+                    )
+                    .await?;
             }
         }
         if columns.is_empty() {
             return Ok(None);
         }
+        p.enforced = self.product != Sqlite;
         let mut sets: Vec<(String, HashSet<String>)> = vec![];
         for r in &unique {
             let (index, column) = (text(&r[0]), text(&r[1]));
@@ -514,7 +531,9 @@ impl Remote {
         // SQLite may keep 7 and '7' apart where they read the same.
         p.unique.retain(|u: &HashSet<String>| u.iter().all(|n| kind(n).is_some_and(|c| c.comparable)));
         // MySQL lets `a` refer to `A`.
-        let same = |n: &String| self.product != MySql || kind(n).is_some_and(|c| c.kind == Kind::Int);
+        let same = |n: &String| {
+            p.enforced && self.product != MySql || p.enforced && kind(n).is_some_and(|c| c.kind == Kind::Int)
+        };
         p.refers = p
             .refers
             .iter()
@@ -522,6 +541,94 @@ impl Remote {
             .filter(|r| same(&r.0))
             .collect();
         Ok(Some((scan::table(self.clone(), &t.name, quoted, columns, &p)?, p)))
+    }
+
+    /// The tables and views that need no schema in front, and a remark about the others.
+    pub async fn tables(&self) -> Result<(Vec<String>, Option<String>)> {
+        let sql = match self.product {
+            Postgres => {
+                "SELECT c.relname::text FROM pg_class c
+                 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition AND pg_table_is_visible(c.oid)
+                   AND c.relnamespace <> 'pg_catalog'::regnamespace AND has_table_privilege(c.oid, 'SELECT')
+                   AND NOT EXISTS (SELECT FROM pg_depend d
+                     WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+                 ORDER BY c.relkind IN ('v', 'm'), c.relname COLLATE \"C\""
+            }
+            MySql => {
+                "SELECT CAST(table_name AS CHAR) FROM information_schema.tables WHERE table_schema = DATABASE()
+                 ORDER BY table_type LIKE '%VIEW%', table_name"
+            }
+            Sqlite => {
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite~_%' ESCAPE '~'
+                 ORDER BY type, name"
+            }
+        };
+        let found = self.all(sql, &[]).await?.iter().map(|r| text(&r[0])).collect();
+        let mut note = None;
+        if self.product == Postgres {
+            let sql = "SELECT string_agg(n.nspname, ', ' ORDER BY n.nspname) FROM pg_namespace n
+                WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+                  AND NOT n.nspname = ANY(current_schemas(false)) AND has_schema_privilege(n.oid, 'USAGE')
+                  AND EXISTS (SELECT FROM pg_class c WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'v', 'm', 'f'))";
+            let others = text(&self.all(sql, &[]).await?[0][0]);
+            if !others.is_empty() {
+                note = Some(format!(
+                    "Not looked at: the schemas {}. To draft one, add ?options=-csearch_path%3DNAME to the address.",
+                    others.replace('\n', " ")
+                ));
+            }
+        }
+        Ok((found, note))
+    }
+
+    /// The texts that a column's enum type allows, if it has one.
+    pub async fn labels(&self, f: &Found) -> Result<Vec<String>> {
+        match self.product {
+            Postgres => {
+                let sql =
+                    "SELECT enumlabel::text FROM pg_enum WHERE enumtypid = to_regtype($1)::oid ORDER BY enumsortorder";
+                Ok(self.all(sql, std::slice::from_ref(&f.full)).await?.iter().map(|r| text(&r[0])).collect())
+            }
+            MySql if f.ty == "enum" => {
+                // enum('a','it''s')
+                let list = f.full.trim_start_matches(|c| c != '(').trim_start_matches('(').trim_end_matches(')');
+                let list = list.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')).unwrap_or(list);
+                Ok(list.split("','").map(|x| x.replace("''", "'")).collect())
+            }
+            _ => Ok(vec![]),
+        }
+    }
+
+    /// The type to give a column of Postgres or MySQL.
+    pub fn usual(&self, f: &Found) -> Option<Ty> {
+        // MySQL has no type for true and false, and uses these.
+        let bool = self.product == Postgres || ["tinyint(1)", "bit(1)"].contains(&f.full.as_str());
+        let all = [Ty::Bool, Ty::Int, Ty::Decimal, Ty::Date, Ty::Instant, Ty::Text];
+        all.into_iter().filter(|t| *t != Ty::Bool || bool).find(|t| self.kind(f, t).is_some())
+    }
+
+    /// Which SQLite columns hold raw bytes.
+    pub async fn blobs(&self, table: &str, all: &[Found]) -> Result<Vec<bool>> {
+        let sums: Vec<_> = all.iter().map(|f| format!("max(typeof({}) = 'blob')", self.quote(&f.name))).collect();
+        let r = self.all(format!("SELECT {} FROM {}", sums.join(", "), self.quote(table)), &[]).await?;
+        Ok(r[0].iter().map(|c| int(c) == Some(1)).collect())
+    }
+
+    /// Hands over each row of a SQLite table.
+    pub async fn each(&self, table: &str, all: &[&Found], mut f: impl FnMut(&[Cell]) + Send) -> Result<()> {
+        let cols: Vec<_> = all.iter().map(|f| self.quote(&f.name)).collect();
+        if cols.is_empty() {
+            return Ok(());
+        }
+        let sql = format!("SELECT {} FROM {}", cols.join(", "), self.quote(table));
+        let each = |r: Vec<Cell>| {
+            f(&r);
+            Ok(())
+        };
+        self.read(sql, &[], each).await.map_err(|e| match e {
+            Trouble::Database(e) => Error::Data(self.failed(&e)),
+            Trouble::Ours(e) => e.into(),
+        })
     }
 
     /// How many rows have nothing in these fields, or a text that isn't one of those given. The database counts.
@@ -721,7 +828,7 @@ impl Column {
 ///
 /// SQLite keeps 12.50 as the nearest binary fraction. Any decimal of up to 15 digits survives that, and is the
 /// shortest one that reads back as the same fraction. With more digits, what was meant can't be known.
-fn decimal(c: &Cell) -> std::result::Result<Option<(i128, u8)>, String> {
+pub fn decimal(c: &Cell) -> std::result::Result<Option<(i128, u8)>, String> {
     let odd = |x: &dyn std::fmt::Display| format!("{x} isn't a plain decimal like 12.50");
     match c {
         Cell::Null => Ok(None),
@@ -740,7 +847,7 @@ fn decimal(c: &Cell) -> std::result::Result<Option<(i128, u8)>, String> {
 }
 
 /// `2026-01-31 09:30:00`, with or without a `T`, a fraction and a `Z`, and in UTC.
-fn instant(s: &str) -> Option<i64> {
+pub fn instant(s: &str) -> Option<i64> {
     let s = s.replacen(' ', "T", 1);
     let s = s.strip_suffix("+00:00").or(s.strip_suffix("+00")).unwrap_or(&s);
     parse_instant(&format!("{}Z", s.strip_suffix('Z').unwrap_or(s)))

@@ -768,8 +768,11 @@ impl Planner<'_> {
             // A false part settles the matter even if another part overflowed, as `&&` promises.
             // The optimizer may work out that a part is true for every row a join keeps, and then move the check to
             // before that join. Naming the columns such parts use stops it.
-            let used: Vec<Expr> = keep.iter().flat_map(|e| e.column_refs()).cloned().map(Expr::Column).collect();
+            // The same goes for what earlier filters tested: a row they dropped can't overflow.
+            let mut used: Vec<Column> = keep.iter().flat_map(|e| e.column_refs()).cloned().collect();
             let mut check = self.need(&Scalar::bool(whole, true), lit(true))?;
+            used.extend(tested(&self.top().rel.plan));
+            let used = dedup(&used.into_iter().map(Expr::Column).collect::<Vec<_>>());
             if let Expr::ScalarFunction(f) = &mut check {
                 f.args.extend(used);
             }
@@ -1715,6 +1718,24 @@ impl Planner<'_> {
             });
         }
         Ok((rel, out))
+    }
+}
+
+/// The columns that filters inside a plan have tested, as far as the plan still has them.
+fn tested(p: &LogicalPlan) -> Vec<Column> {
+    match p {
+        LogicalPlan::Filter(f) => f.predicate.column_refs().into_iter().cloned().chain(tested(&f.input)).collect(),
+        LogicalPlan::Join(j) => [tested(&j.left), tested(&j.right)].concat(),
+        LogicalPlan::Projection(x) => {
+            let inner = tested(&x.input);
+            let columns = x.schema.columns();
+            let kept = |c: &Column| {
+                let at = x.expr.iter().position(|e| matches!(e.clone().unalias(), Expr::Column(e) if e == *c));
+                at.map(|i| columns[i].clone())
+            };
+            inner.iter().filter_map(kept).collect()
+        }
+        _ => vec![],
     }
 }
 
