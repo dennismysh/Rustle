@@ -1,4 +1,5 @@
 //! Runs many queries in one process, for the comparison tests in `tests/differential`.
+//! With `EAGER` set, small tables are treated like large ones.
 //! Each line of input is a JSON object with `src`, `data` and `params`; each line of output has `rows` or `error`.
 use rustle_lang::{Database, Options, compile};
 use std::collections::HashMap;
@@ -8,7 +9,10 @@ async fn one(job: &serde_json::Value) -> rustle_lang::error::Result<String> {
     let q = compile(job["src"].as_str().unwrap())?;
     let params: HashMap<String, String> = serde_json::from_value(job["params"].clone()).unwrap();
     let memory = job["memory"].as_u64().map(|m| m as usize);
-    let db = Database::open(job["data"].as_str().unwrap(), Options { memory, threads: Some(2) })?;
+    let db = Database::open(
+        job["data"].as_str().unwrap(),
+        Options { memory, threads: Some(2), eager: std::env::var_os("EAGER").is_some() },
+    )?;
     let plan = db.plan(&q, &params).await?;
     db.json(plan).await
 }

@@ -204,9 +204,39 @@ async fn joins_and_sorts_finish_in_little_memory() {
         "t | select { id, y: ref.x, s: back | sum(x) } | sum(y + s)",
         "t | sort x desc | scan r = 0 then r + x | max(r)",
     ] {
-        let full = run_with(&d, &format!("{src}{q}"), &[], Options { threads: Some(4), memory: None }).await.unwrap();
-        let tight = Options { threads: Some(4), memory: Some(12 << 20) };
+        let full =
+            run_with(&d, &format!("{src}{q}"), &[], Options { threads: Some(4), ..Options::default() }).await.unwrap();
+        let tight = Options { threads: Some(4), memory: Some(12 << 20), ..Options::default() };
         assert_eq!(run_with(&d, &format!("{src}{q}"), &[], tight).await.unwrap(), full, "{q}");
+    }
+}
+
+#[tokio::test]
+async fn a_false_part_settles_a_condition_across_a_join() {
+    let d = numbers("settles");
+    let q = "n as x | where (n as y | any(y.id == x.id && y.b > 99)) && x.a + 1 == x.a | select { x.id }";
+    assert_eq!(run(&d, &format!("{NUMBERS}{q}")).await, Ok(vec![]));
+}
+
+#[tokio::test]
+async fn rows_whose_grandparents_are_gone_are_not_needed() {
+    let schema = include_str!("../examples/shop/schema.rustle");
+    let items = format!("order,line,product,qty,price\n1,2,s,{},1.00\n", i64::MAX);
+    let d = folder(
+        "grandparents",
+        &[
+            ("customers.csv", "id,name,email,city\n"),
+            ("products.csv", "sku,name,category\ns,Mug,Gear\n"),
+            ("orders.csv", "id,customer,placed,status\n1,,2025-10-01,Paid\n"),
+            ("order_items.csv", &items),
+            ("payments.csv", "id,order,amount\n1,1,1.00\n"),
+        ],
+    );
+    let q = "products as p | where (if (db.orders as o | empty) then p.category else p.name) < p.name
+        | select { a: db.order_items as i | select { b: order.payments as y | select { c: (db.orders as r | min(i.qty * i.line)) } } }";
+    for eager in [false, true] {
+        let options = Options { threads: Some(2), eager, ..Options::default() };
+        assert_eq!(run_with(&d, &format!("{schema}{q}"), &[], options).await, Ok(vec![]), "eager: {eager}");
     }
 }
 

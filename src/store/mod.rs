@@ -113,7 +113,7 @@ impl Store {
             }
             let dt = match ty {
                 Ty::Int | Ty::Auto => DataType::Int64,
-                Ty::Text => DataType::Utf8,
+                Ty::Text if text || !col(key).get_type(plan.schema())?.is_string() => DataType::Utf8,
                 _ if text => {
                     let odd = count_if(not(is_int(&col(key))))?.alias("odd");
                     let b = e
@@ -291,7 +291,7 @@ impl Store {
 fn native(t: DataType) -> DataType {
     if t.is_integer() {
         DataType::Int64
-    } else if t.is_string() {
+    } else if t == DataType::LargeUtf8 {
         DataType::Utf8
     } else {
         t

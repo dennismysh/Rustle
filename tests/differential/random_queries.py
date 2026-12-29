@@ -141,8 +141,22 @@ class Gen:
         # The alias keeps the type the row started with, so inner pipelines only see those fields.
         return ' | '.join(out), dict(me, f=list(me['f']))
 
+    def totals(s, row, out, new):
+        """a few totals over the same rows, which Rustle computes together"""
+        r, q = s.r, s.coll(row, 0)
+        if not q: return
+        src, table = q[0].split(' | ')[0].rsplit(' as ', 1)[0], q[1]['table']
+        for _ in range(r.randint(2, 4)):
+            n, me = s.name('m'), s.row(table, row, s.name('r'))
+            text = f'{src} as {me["as"]}'
+            for _ in range(r.choice([0, 0, 1, 1, 2])): text += f' | where {s.cond(me, r.randint(0, 1))}'
+            a, t = r.choice(['count', 'sum', 'avg', 'min', 'max']), r.choice(['int', 'dec'])
+            out.append(f'{n}: ({text} | {a}{"" if a == "count" else "(" + s.expr(me, t, 1) + ")"})')
+            new.append((n, 'int' if a == 'count' else t if a == 'sum' else 'dec?' if a == 'avg' else t + '?'))
+
     def fields(s, row, d):
         out, new = [], []
+        if row and s.r.random() < .2: s.totals(row, out, new)
         for _ in range(s.r.randint(1, 3)):
             n = s.name('c')
             k = s.r.random()
@@ -171,7 +185,8 @@ class Gen:
         k = r.random()
         if k < .2 and row['f']:
             n = s.name('g')
-            key = r.choice([x for x in row['f'] if '.' not in x[0]] or [('1 + 1', 'int')])
+            far = [x for x in row['f'] if '.' in x[0]]
+            key = r.choice(far if far and r.random() < .5 else [x for x in row['f'] if '.' not in x[0]] or [('1 + 1', 'int')])
             text += f' | group {key[0]} as {n}'
             if r.random() < .3: return text
             row = dict(f=[(n, key[1])], outer=row['outer'], rows=row['table'], **{'as': None})

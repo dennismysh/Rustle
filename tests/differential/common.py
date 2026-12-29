@@ -1,4 +1,5 @@
-"""Shared by the comparison tests: random shops as CSV files, and answers in a form that can be compared."""
+"""Shared by the comparison tests: random shops as files, and answers in a form that can be compared.
+PARQUET=1 writes Parquet instead of CSV, and EAGER=1 makes Rustle use the shortcuts it keeps for large tables."""
 import collections, csv, decimal, datetime as dt, json, os, random, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal as D
@@ -38,12 +39,23 @@ COLUMNS = dict(customers='id name email city', products='sku name category', ord
 
 def write(folder, data, columns=COLUMNS):
     os.makedirs(folder, exist_ok=True)
+    if 'PARQUET' in os.environ: return write_parquet(folder, data, columns)
     for t, rows in data.items():
         with open(f'{folder}/{t}.csv', 'w', newline='') as f:
             w = csv.writer(f)
             cols = columns[t].split()
             w.writerow(cols)
             w.writerows(['' if x[c] is None else x[c] for c in cols] for x in rows)
+
+
+def write_parquet(folder, data, columns):
+    """Many tiny row groups, so that queries cross from one to the next all the time."""
+    import pyarrow as pa, pyarrow.parquet as pq
+    types = dict(placed=pa.date32(), price=pa.decimal128(12, 2), amount=pa.decimal128(12, 2))
+    for t, rows in data.items():
+        kind = lambda c: types.get(c) or (pa.int64() if c in ('order', 'customer', 'line', 'qty', 'id', 'manager', 'mentor') else pa.string())
+        cols = {c: pa.array([x[c] for x in rows], kind(c)) for c in columns[t].split()}
+        pq.write_table(pa.table(cols), f'{folder}/{t}.parquet', row_group_size=7)
 
 
 def key(x):

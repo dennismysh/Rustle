@@ -13,8 +13,11 @@ use crate::core::*;
 use crate::error::Error;
 use crate::exec::Expand as ExpandNode;
 use crate::exec::functions::{self as f, Math};
+use crate::exec::only::UNIQUE;
+use crate::exec::total;
 use crate::syntax::ast::{Agg, Lit, Op, SetOp};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{Column, JoinType, NullEquality, ScalarValue};
 use datafusion::functions::expr_fn as sf;
 use datafusion::functions_aggregate::expr_fn as af;
@@ -67,9 +70,86 @@ pub struct Planner<'a> {
     params: HashMap<String, Val>,
     frames: Vec<Frame>,
     env: HashMap<Slot, (usize, Val)>,
+    /// Totals computed ahead of time, by the slot of their row.
+    done: HashMap<Slot, (usize, Val)>,
     names: usize,
     /// Overflow checks placed so far.
     checks: usize,
+}
+
+/// Whether a plan is the single row that a program starts from.
+fn one_row(p: &LogicalPlan) -> bool {
+    match p {
+        LogicalPlan::Projection(p) => one_row(&p.input),
+        LogicalPlan::EmptyRelation(e) => e.produce_one_row,
+        _ => false,
+    }
+}
+
+/// A total over some rows, for computing several together.
+struct Fold<'c> {
+    agg: Agg,
+    from: &'c Core,
+    /// The rows that count: the variable each test uses, and the test.
+    keep: Vec<(Slot, &'c Core)>,
+    slot: Slot,
+    body: Option<&'c Core>,
+}
+
+/// What the engine has to compute for a total of `s`, over the rows `keep` accepts.
+fn totals(agg: Agg, s: Option<&Scalar>, keep: Option<Expr>) -> R<Vec<Expr>> {
+    let one = Scalar::new(lit(1i64), DataType::Int64);
+    let s = match (agg, &keep) {
+        (Agg::Count, None) => return Ok(vec![af::count(lit(1i64))]),
+        (Agg::Count, _) => &one,
+        _ => s.unwrap(),
+    };
+    let e = s.e.clone();
+    Ok(match agg {
+        Agg::Avg => vec![total::avg(e)],
+        Agg::Min | Agg::Max => {
+            let mut aggs = vec![if agg == Agg::Min { af::min(e.clone()) } else { af::max(e.clone()) }];
+            if s.risky {
+                aggs.push(af::bool_or(e.is_null()));
+            }
+            aggs
+        }
+        _ => match keep {
+            None => vec![total::sum(e)],
+            // Rows that aren't kept may only be worked on when nothing can go wrong there.
+            Some(k) if !e.is_volatile() => vec![total::sum(f::only_if(k, e))],
+            Some(k) => vec![total::sum(when(k, e).otherwise(cast(lit(0i64), s.dt.clone()))?)],
+        },
+    })
+}
+
+/// The total itself, given what `totals` asked for and whether there were any rows.
+fn total_of(agg: Agg, s: Option<Scalar>, v: &[Expr], any: Expr) -> R<Val> {
+    let Some(s) = s else {
+        return Ok(Scalar::new(sf::coalesce(vec![v[0].clone(), lit(0i64)]), DataType::Int64).into());
+    };
+    let (e, number) = (v[0].clone(), digits(&to_decimal(&s).dt));
+    match (agg, number) {
+        (Agg::Avg, Some(n)) => {
+            // An average is never further from zero than the values are, so it needs no more digits than one.
+            let (dt, fits) = f::quotient(n, (0, 0));
+            Ok(Val::Opt(any, Val::S(Scalar { e, dt, tag: Tag::Plain, risky: s.risky || !fits }).into()))
+        }
+        (Agg::Sum, Some((p, scale))) => {
+            let dt = if s.dt == DataType::Int64 { s.dt } else { DataType::Decimal128(38, scale) };
+            // At most 10^19 rows can be added up.
+            let risky = s.risky || dt == DataType::Int64 || p + 19 > f::MAX_DIGITS;
+            let zero = cast(lit(0i64), dt.clone());
+            let e = if risky { f::only_if(any, e) } else { sf::coalesce(vec![e, zero]) };
+            Ok(Val::S(Scalar { e, dt, tag: s.tag, risky }))
+        }
+        (Agg::Avg | Agg::Sum, None) => not_scalar(),
+        _ if !s.risky => Ok(Val::Opt(e.clone().is_not_null(), Val::S(s.with(e)).into())),
+        _ => {
+            let e = when(v[1].clone(), lit(ScalarValue::try_from(&s.dt)?)).otherwise(e)?;
+            Ok(Val::Opt(any, Val::S(s.with(e)).into()))
+        }
+    }
 }
 
 /// Plans a whole query. The output has a column per field, or one called `value`.
@@ -80,8 +160,16 @@ pub fn plan(
     main: &Core,
     ty: &Ty,
 ) -> R<LogicalPlan> {
-    let mut p =
-        Planner { schema, sources, params: HashMap::new(), frames: vec![], env: HashMap::new(), names: 0, checks: 0 };
+    let mut p = Planner {
+        schema,
+        sources,
+        params: HashMap::new(),
+        frames: vec![],
+        env: HashMap::new(),
+        done: HashMap::new(),
+        names: 0,
+        checks: 0,
+    };
     let unit = LogicalPlanBuilder::empty(true).build()?;
     p.push(
         Rel { plan: unit, row: Val::Rec(vec![]), link: vec![], ident: vec![], order: None, followed: HashMap::new() },
@@ -535,6 +623,40 @@ impl Planner<'_> {
         Ok(v)
     }
 
+    /// Leaves only rows of the top frame whose parent, and its parent and so on, is still there.
+    fn drop_orphans(&mut self) -> R<()> {
+        let whole = lit("whole");
+        let mut changed = false;
+        for frame in self.frames.split_off(1) {
+            self.frames.push(frame);
+            let n = self.frames.len();
+            let below = &self.frames[n - 2].rel;
+            let ident: Vec<Expr> = below.link.iter().chain(&below.ident).cloned().collect();
+            let known = !changed && self.top().imports.contains_key(&whole);
+            if self.top().rel.link.is_empty() {
+                // These rows are the same for every parent, so it's enough that there is one.
+                if known || one_row(&self.frames[n - 2].rel.plan) {
+                    continue;
+                }
+                let name = self.fresh();
+                let any = LogicalPlanBuilder::from(self.frames[n - 2].rel.plan.clone())
+                    .project(vec![lit(true).alias(name)])?
+                    .limit(0, Some(1))?
+                    .build()?;
+                let rel = self.top().rel.clone();
+                self.top().rel.plan = self.join(any, rel.plan, JoinType::Inner, &[], &[])?;
+            } else {
+                if known && self.frames[n - 1].out == ident {
+                    continue;
+                }
+                self.correlate(&[])?;
+            }
+            self.top().imports.insert(whole.clone(), whole.clone());
+            changed = true;
+        }
+        Ok(())
+    }
+
     /// Guards a value that may have overflowed, so the query stops if a real row needs it.
     /// Rows whose parent is gone don't count, so they are dropped first.
     fn need(&mut self, s: &Scalar, when: Expr) -> R<Expr> {
@@ -542,15 +664,7 @@ impl Planner<'_> {
             return Ok(s.e.clone());
         }
         self.checks += 1;
-        if self.frames.len() > 1 && !self.top().rel.link.is_empty() {
-            let n = self.frames.len();
-            let below = &self.frames[n - 2].rel;
-            let whole: Vec<Expr> = below.link.iter().chain(&below.ident).cloned().collect();
-            if self.frames[n - 1].out != whole || !self.top().imports.contains_key(&lit("whole")) {
-                self.correlate(&[])?;
-                self.top().imports.insert(lit("whole"), lit("whole"));
-            }
-        }
+        self.drop_orphans()?;
         let rel = &self.top().rel;
         Ok(f::check(s.e.clone(), when, rel.link.iter().chain(&rel.ident).cloned()))
     }
@@ -571,7 +685,15 @@ impl Planner<'_> {
                 let plan = self.top().rel.plan.clone();
                 let k = Scalar::new(t.ident[0].clone(), t.ident[0].get_type(t.plan.schema())?);
                 let (_, on) = align(&k, key);
-                let joined = self.join(plan, t.plan, JoinType::Left, &[on.e], &t.ident)?;
+                // Knowing that a key appears once makes for a simpler join.
+                let marked = |c: Column| {
+                    let e = Expr::Column(c.clone());
+                    let mark = FieldMetadata::new([(UNIQUE.into(), c.name.clone())].into());
+                    if t.ident == [e.clone()] { e.alias_with_metadata(c.name, Some(mark)) } else { e }
+                };
+                let cols: Vec<Expr> = t.plan.schema().columns().into_iter().map(marked).collect();
+                let right = LogicalPlanBuilder::from(t.plan).project(cols)?.build()?;
+                let joined = self.join(plan, right, JoinType::Left, &[on.e], &t.ident)?;
                 self.top().rel.plan = joined;
                 let v = Val::Opt(t.ident[0].clone().is_not_null(), t.row.into());
                 self.top().rel.followed.insert(memo, v.clone());
@@ -641,7 +763,14 @@ impl Planner<'_> {
         let mut keep: Vec<Expr> = parts.into_iter().filter(|p| !p.risky).map(|p| p.e).collect();
         if risky {
             // A false part settles the matter even if another part overflowed, as `&&` promises.
-            keep.push(self.need(&Scalar::bool(whole, true), lit(true))?);
+            // The optimizer may work out that a part is true for every row a join keeps, and then move the check to
+            // before that join. Naming the columns such parts use stops it.
+            let used: Vec<Expr> = keep.iter().flat_map(|e| e.column_refs()).cloned().map(Expr::Column).collect();
+            let mut check = self.need(&Scalar::bool(whole, true), lit(true))?;
+            if let Expr::ScalarFunction(f) = &mut check {
+                f.args.extend(used);
+            }
+            keep.push(check);
         }
         let top = self.top();
         let mut b = LogicalPlanBuilder::from(top.rel.plan.clone());
@@ -753,21 +882,6 @@ impl Planner<'_> {
         let dt = DataType::Decimal256(76, scale);
         Scalar { e: cast(s.e.clone(), dt.clone()), dt, ..s }
     }
-    /// A total back in its own type, and whether it might not fit.
-    fn narrow(&self, total: Expr, wide: &DataType, item: &DataType) -> (Expr, DataType, bool) {
-        match (item, wide) {
-            (DataType::Int64, _) => (try_cast(total, DataType::Int64), DataType::Int64, true),
-            (_, DataType::Decimal128(_, s)) => {
-                let dt = DataType::Decimal128(38, *s);
-                (cast(total, dt.clone()), dt, false)
-            }
-            _ => {
-                let dt = DataType::Decimal128(38, digits(item).unwrap().1);
-                (try_cast(total, dt.clone()), dt, true)
-            }
-        }
-    }
-
     /// Computes one row per enclosing row and joins it to the frame below. Returns the values, and a
     /// test for whether there was anything to compute them from.
     fn aggregate(&mut self, aggs: Vec<Expr>) -> R<(Vec<Expr>, Expr)> {
@@ -809,67 +923,113 @@ impl Planner<'_> {
     }
 
     fn fold(&mut self, agg: Agg, src: &Core, slot: Slot, body: Option<&Core>) -> R<Val> {
+        if let Some((level, v)) = self.done.get(&slot)
+            && level + 1 == self.frames.len()
+        {
+            return Ok(v.clone());
+        }
         let from = self.coll(src)?;
         self.enter(from, slot);
-        match agg {
-            Agg::Empty | Agg::Any | Agg::All => {
-                if let Some(p) = body {
-                    self.filter(p, agg == Agg::Any)?;
-                }
-                let (_, any) = self.aggregate(vec![])?;
-                let e = if agg == Agg::Any { any } else { negate(any) };
-                Ok(Scalar::bool(e, false).into())
+        if matches!(agg, Agg::Empty | Agg::Any | Agg::All) {
+            if let Some(p) = body {
+                self.filter(p, agg == Agg::Any)?;
             }
-            Agg::Count => {
-                let (v, _) = self.aggregate(vec![af::count(lit(1i64))])?;
-                Ok(Scalar::new(sf::coalesce(vec![v[0].clone(), lit(0i64)]), DataType::Int64).into())
+            let (_, any) = self.aggregate(vec![])?;
+            let e = if agg == Agg::Any { any } else { negate(any) };
+            return Ok(Scalar::bool(e, false).into());
+        }
+        let s = body.map(|x| self.scalar(x)).transpose()?;
+        let (v, any) = self.aggregate(totals(agg, s.as_ref(), None)?)?;
+        total_of(agg, s, &v, any)
+    }
+
+    /// Computes totals over the same rows together, so the rows are only read once. `fold` finds them in `done`.
+    fn fold_together(&mut self, fs: &Fields) -> R<Vec<Slot>> {
+        let mut folds = vec![];
+        fs.iter().for_each(|(_, x)| self.find_folds(x, &mut folds));
+        let mut slots = vec![];
+        while let Some(first) = folds.first() {
+            let from = format!("{:?}", first.from);
+            let (same, rest): (Vec<_>, Vec<_>) = folds.into_iter().partition(|f| format!("{:?}", f.from) == from);
+            folds = rest;
+            if same.len() < 2 {
+                continue;
             }
-            Agg::Avg => {
-                let s = self.scalar(body.unwrap())?;
-                let w = self.wide(&s);
-                let mut aggs = vec![af::sum(w.e.clone()), af::count(lit(1i64))];
-                if s.risky {
-                    aggs.push(af::bool_or(s.e.clone().is_null()));
+            let rows = self.coll(same[0].from)?;
+            self.enter(rows, same[0].slot);
+            let row = self.env[&same[0].slot].clone();
+            let (mut aggs, mut parts): (Vec<Expr>, _) = (vec![], vec![]);
+            for f in &same {
+                self.env.insert(f.slot, row.clone());
+                let mut keep: Option<Expr> = None;
+                let mut risky = false;
+                for (slot, p) in &f.keep {
+                    self.env.insert(*slot, row.clone());
+                    let p = self.scalar(p)?;
+                    risky |= p.risky;
+                    keep = Some(if let Some(k) = keep { and(k, p.e) } else { p.e });
                 }
-                let (v, any) = self.aggregate(aggs)?;
-                let (p, scale) = digits(&to_decimal(&s).dt).unwrap();
-                // An average is never further from zero than the values are, so it needs no more digits than one.
-                let (dt, fits) = f::quotient((p, scale), (0, 0));
-                let e = cast(f::div(v[0].clone(), cast(v[1].clone(), DataType::Decimal128(19, 0))), dt.clone());
-                let e = if s.risky { when(v[2].clone(), lit(ScalarValue::try_from(&dt)?)).otherwise(e)? } else { e };
-                Ok(Val::Opt(any, Val::S(Scalar { e, dt, tag: Tag::Plain, risky: s.risky || !fits }).into()))
-            }
-            Agg::Sum | Agg::Min | Agg::Max => {
-                let s = self.scalar(body.unwrap())?;
-                let mut aggs = vec![];
-                let w = self.wide(&if agg == Agg::Sum { s.clone() } else { Scalar::new(lit(0i64), DataType::Int64) });
-                aggs.push(match agg {
-                    Agg::Sum => af::sum(w.e.clone()),
-                    Agg::Min => af::min(s.e.clone()),
-                    _ => af::max(s.e.clone()),
-                });
-                if s.risky {
-                    aggs.push(af::bool_or(s.e.clone().is_null()));
+                let s = f.body.map(|x| self.scalar(x)).transpose()?;
+                if risky {
+                    // Whether the row counts at all isn't known, which only `filter` deals with.
+                    parts.push(None);
+                    continue;
                 }
-                let (v, any) = self.aggregate(aggs)?;
-                let lost = |e: Expr, dt: &DataType| -> R<Expr> {
-                    if !s.risky {
-                        return Ok(e);
+                let mut at = vec![];
+                for a in totals(f.agg, s.as_ref(), keep)? {
+                    let i = aggs.iter().position(|x| *x == a).unwrap_or(aggs.len());
+                    if i == aggs.len() {
+                        aggs.push(a);
                     }
-                    Ok(when(v[1].clone(), lit(ScalarValue::try_from(dt)?)).otherwise(e)?)
-                };
-                if agg != Agg::Sum {
-                    let is = if s.risky { any } else { v[0].clone().is_not_null() };
-                    let e = lost(v[0].clone(), &s.dt)?;
-                    return Ok(Val::Opt(is, Val::S(Scalar { e, ..s.clone() }).into()));
+                    at.push(i);
                 }
-                let (e, dt, risky) = self.narrow(v[0].clone(), &w.dt, &s.dt);
-                let zero = cast(lit(0i64), dt.clone());
-                let risky = risky || s.risky;
-                let e = lost(e, &dt)?;
-                let e = if risky { choose(&any, e, zero) } else { sf::coalesce(vec![e, zero]) };
-                Ok(Val::S(Scalar { e, dt, tag: s.tag.clone(), risky }))
+                parts.push(Some((s, at)));
             }
+            let (v, any) = self.aggregate(aggs)?;
+            for (f, part) in same.iter().zip(parts) {
+                let Some((s, at)) = part else { continue };
+                let v: Vec<Expr> = at.into_iter().map(|i| v[i].clone()).collect();
+                let v = total_of(f.agg, s, &v, any.clone())?;
+                self.done.insert(f.slot, (self.frames.len() - 1, v));
+                slots.push(f.slot);
+            }
+        }
+        Ok(slots)
+    }
+
+    /// Totals that are computed once for each row here, over rows that are found by a plain path.
+    fn find_folds<'c>(&self, c: &'c Core, out: &mut Vec<Fold<'c>>) {
+        match c {
+            Core::Fold(agg, src, slot, body) if !matches!(agg, Agg::Empty | Agg::Any | Agg::All) => {
+                let (mut from, mut keep) = (&**src, vec![]);
+                // A sum or a count can skip rows by adding nothing for them.
+                while let Core::Where(x, slot, p) = from
+                    && matches!(agg, Agg::Sum | Agg::Count)
+                {
+                    keep.push((*slot, &**p));
+                    from = x;
+                }
+                keep.reverse();
+                if self.is_path(from) {
+                    out.push(Fold { agg: *agg, from, keep, slot: *slot, body: body.as_deref() });
+                }
+            }
+            Core::Record(fs) => fs.iter().for_each(|f| self.find_folds(&f.1, out)),
+            Core::Some(x) | Core::Not(x) | Core::Neg(x) | Core::Duration(x, _) => self.find_folds(x, out),
+            Core::Bin(_, a, b) => [a, b].iter().for_each(|x| self.find_folds(x, out)),
+            Core::If(a, b, c) => [a, b, c].iter().for_each(|x| self.find_folds(x, out)),
+            Core::CaseOption(x, none, _, _) => [x, none].iter().for_each(|x| self.find_folds(x, out)),
+            Core::Func(_, xs) => xs.iter().for_each(|x| self.find_folds(x, out)),
+            _ => {}
+        }
+    }
+
+    fn is_path(&self, c: &Core) -> bool {
+        match c {
+            Core::Table(_) => true,
+            Core::Var(s) => self.env.contains_key(s),
+            Core::Get(x, _) | Core::Deref(x, _) => self.is_path(x),
+            _ => false,
         }
     }
 
@@ -987,8 +1147,8 @@ impl Planner<'_> {
                     .cast_to_text()
             }
             _ => {
-                let (a, b) = (to_decimal(&a), to_decimal(&b));
-                let Some(((p1, s1), (p2, s2))) = digits(&a.dt).zip(digits(&b.dt)) else { return not_scalar() };
+                let both = digits(&to_decimal(&a).dt).zip(digits(&to_decimal(&b).dt));
+                let Some(((p1, s1), (p2, s2))) = both else { return not_scalar() };
                 let Some((p, s, wide)) = m.decimal((p1, s1), (p2, s2)) else {
                     return unsupported("a decimal with more than 38 digits after the point");
                 };
@@ -1022,6 +1182,11 @@ impl Planner<'_> {
             Core::Table(t) => {
                 let r = self.scan(t)?;
                 self.nested((r, vec![]))
+            }
+            // A reference is the key of the row it points at, so reading that needs no join.
+            Core::Get(x, n) if matches!(&**x, Core::Deref(_, t) if self.schema.table(t).unwrap().key == [n.clone()]) => {
+                let Core::Deref(k, _) = &**x else { unreachable!() };
+                self.ev(k)?
             }
             Core::Get(x, n) => {
                 let v = self.ev(x)?;
@@ -1168,7 +1333,10 @@ impl Planner<'_> {
     }
 
     fn fields(&mut self, fs: &Fields) -> R<Vec<Field>> {
-        fs.iter().map(|(n, x)| Ok(Field { name: n.clone(), val: self.ev(x)?, virt: false })).collect()
+        let together = self.fold_together(fs)?;
+        let out = fs.iter().map(|(n, x)| Ok(Field { name: n.clone(), val: self.ev(x)?, virt: false })).collect();
+        together.iter().for_each(|slot| drop(self.done.remove(slot)));
+        out
     }
 
     fn take(&mut self, rel: &mut Rel, n: u64) -> R<()> {

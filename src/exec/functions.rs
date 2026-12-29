@@ -5,6 +5,7 @@
 //! result, and [`check`] stops the query only if such a value is really needed. Raising the error at
 //! the arithmetic itself would be wrong: the engine may compute rows the query later drops.
 use datafusion::arrow::array::*;
+use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::*;
 use datafusion::common::{Result, ScalarValue, exec_err, plan_err};
 use datafusion::logical_expr::*;
@@ -39,29 +40,65 @@ struct MathFn {
     sig: Signature,
 }
 
+/// Digits, and digits after the point. An Int has at most 19.
 fn parts(t: &DataType) -> Option<(u8, i8)> {
-    if let DataType::Decimal128(p, s) = t { Some((*p, *s)) } else { None }
+    match t {
+        DataType::Decimal128(p, s) => Some((*p, *s)),
+        DataType::Int64 => Some((19, 0)),
+        _ => None,
+    }
 }
 
-fn apply<T: ArrowPrimitiveType>(
-    a: &PrimitiveArray<T>,
-    b: &PrimitiveArray<T>,
-    f: impl Fn(T::Native, T::Native) -> Option<T::Native>,
-) -> PrimitiveArray<T> {
-    if a.null_count() == 0 && b.null_count() == 0 {
-        // The usual case, with nothing missing and nothing overflowing.
-        let mut out = Vec::with_capacity(a.len());
-        for (x, y) in a.values().iter().zip(b.values()) {
-            match f(*x, *y) {
-                Some(z) => out.push(z),
-                None => break,
-            }
-        }
-        if out.len() == a.len() {
-            return PrimitiveArray::new(out.into(), None);
-        }
+/// Arithmetic on whole numbers. `f` also says whether it overflowed.
+fn whole(a: &Int64Array, b: &Int64Array, f: impl Fn(i64, i64) -> (i64, bool)) -> Int64Array {
+    // Going through every row without stopping is what lets the compiler do several at a time.
+    let mut over = false;
+    let one = |(x, y): (&i64, &i64)| {
+        let (z, o) = f(*x, *y);
+        over |= o;
+        z
+    };
+    let out: Vec<i64> = a.values().iter().zip(b.values()).map(one).collect();
+    if !over {
+        return Int64Array::new(out.into(), NullBuffer::union(a.nulls(), b.nulls()));
     }
-    a.iter().zip(b.iter()).map(|(x, y)| f(x?, y?)).collect()
+    let one = |(x, y): (Option<i64>, Option<i64>)| {
+        let (z, o) = f(x?, y?);
+        (!o).then_some(z)
+    };
+    a.iter().zip(b.iter()).map(one).collect()
+}
+
+/// Arithmetic on decimals. `never` says that the result type has room for every input.
+fn decimal<A: ArrowPrimitiveType, B: ArrowPrimitiveType>(
+    op: Math,
+    a: &PrimitiveArray<A>,
+    b: &PrimitiveArray<B>,
+    (ua, ub): (i128, i128),
+    never: bool,
+) -> Decimal128Array
+where
+    A::Native: Into<i128>,
+    B::Native: Into<i128>,
+{
+    if never {
+        let pairs = a.values().iter().zip(b.values()).map(|(x, y)| ((*x).into(), (*y).into()));
+        let out: Vec<i128> = match op {
+            Math::Mul => pairs.map(|(x, y): (i128, i128)| x.wrapping_mul(y)).collect(),
+            Math::Add => pairs.map(|(x, y)| x.wrapping_mul(ua).wrapping_add(y.wrapping_mul(ub))).collect(),
+            Math::Sub => pairs.map(|(x, y)| x.wrapping_mul(ua).wrapping_sub(y.wrapping_mul(ub))).collect(),
+        };
+        return Decimal128Array::new(out.into(), NullBuffer::union(a.nulls(), b.nulls()));
+    }
+    let one = |x: i128, y: i128| {
+        let z = match op {
+            Math::Mul => x.checked_mul(y)?,
+            Math::Add => x.checked_mul(ua)?.checked_add(y.checked_mul(ub)?)?,
+            Math::Sub => x.checked_mul(ua)?.checked_sub(y.checked_mul(ub)?)?,
+        };
+        (z.unsigned_abs() < TOO_BIG.unsigned_abs()).then_some(z)
+    };
+    a.iter().zip(b.iter()).map(|(x, y)| one(x?.into(), y?.into())).collect()
 }
 
 impl ScalarUDFImpl for MathFn {
@@ -91,24 +128,23 @@ impl ScalarUDFImpl for MathFn {
             DataType::Int64 => {
                 let (a, b) = (v[0].as_primitive::<Int64Type>(), v[1].as_primitive::<Int64Type>());
                 Arc::new(match op {
-                    Math::Add => apply(a, b, i64::checked_add),
-                    Math::Sub => apply(a, b, i64::checked_sub),
-                    Math::Mul => apply(a, b, i64::checked_mul),
+                    Math::Add => whole(a, b, i64::overflowing_add),
+                    Math::Sub => whole(a, b, i64::overflowing_sub),
+                    Math::Mul => whole(a, b, i64::overflowing_mul),
                 })
             }
             DataType::Decimal128(p, s) => {
-                let (a, b) = (v[0].as_primitive::<Decimal128Type>(), v[1].as_primitive::<Decimal128Type>());
-                let max = 10i128.pow(MAX_DIGITS as u32);
-                let fits = move |x: i128| (-max < x && x < max).then_some(x);
-                let up = |t: &DataType| 10i128.pow((*s - parts(t).unwrap().1) as u32);
-                let r = if op == Math::Mul {
-                    apply(a, b, |x, y| fits(x.checked_mul(y)?))
-                } else {
-                    let (ua, ub) = (up(a.data_type()), up(b.data_type()));
-                    apply(a, b, |x, y| {
-                        let (x, y) = (x.checked_mul(ua)?, y.checked_mul(ub)?);
-                        fits(if op == Math::Add { x.checked_add(y)? } else { x.checked_sub(y)? })
-                    })
+                let (x, y) = (parts(v[0].data_type()).unwrap(), parts(v[1].data_type()).unwrap());
+                let never = op.decimal(x, y).unwrap().2;
+                let up = |t: (u8, i8)| 10i128.pow((*s - t.1) as u32);
+                // Products need no scaling.
+                let up = if op == Math::Mul { (1, 1) } else { (up(x), up(y)) };
+                let ints = |i: usize| v[i].as_primitive_opt::<Int64Type>();
+                let decimals = |i: usize| v[i].as_primitive::<Decimal128Type>();
+                let r = match (ints(0), ints(1)) {
+                    (Some(a), _) => decimal(op, a, decimals(1), up, never),
+                    (_, Some(b)) => decimal(op, decimals(0), b, up, never),
+                    _ => decimal(op, decimals(0), decimals(1), up, never),
                 };
                 Arc::new(r.with_data_type(DataType::Decimal128(*p, *s)))
             }
@@ -148,6 +184,56 @@ impl ScalarUDFImpl for CheckFn {
     }
 }
 
+/// `only_if(wanted, number)` is the number, or zero in rows that aren't wanted. A `CASE` would do the same by copying
+/// the wanted rows out and back in.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct OnlyIfFn {
+    sig: Signature,
+}
+
+/// `keep(number, 1)` is the number, and `keep(number, 0)` is zero. Doing that by arithmetic leaves the processor nothing
+/// to guess wrong.
+fn zero_unless<T: ArrowPrimitiveType>(
+    wanted: &BooleanArray,
+    a: &PrimitiveArray<T>,
+    keep: impl Fn(T::Native, u64) -> T::Native,
+) -> PrimitiveArray<T> {
+    let wanted = match wanted.nulls() {
+        Some(n) => wanted.values() & n.inner(),
+        None => wanted.values().clone(),
+    };
+    let mut values = Vec::with_capacity(a.len());
+    for (a, bits) in a.values().chunks(64).zip(wanted.bit_chunks().iter_padded()) {
+        values.extend(a.iter().enumerate().map(|(i, x)| keep(*x, bits >> i & 1)));
+    }
+    let nulls = a.nulls().map(|n| NullBuffer::new(n.inner() | &!&wanted));
+    PrimitiveArray::new(values.into(), nulls).with_data_type(a.data_type().clone())
+}
+
+impl ScalarUDFImpl for OnlyIfFn {
+    fn name(&self) -> &str {
+        "only_if"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, t: &[DataType]) -> Result<DataType> {
+        Ok(t[1].clone())
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let wanted = args.args[0].to_array(args.number_rows)?;
+        let v = args.args[1].to_array(args.number_rows)?;
+        let wanted = wanted.as_boolean();
+        Ok(ColumnarValue::Array(match v.data_type() {
+            DataType::Int64 => Arc::new(zero_unless(wanted, v.as_primitive::<Int64Type>(), |x, k| x & -(k as i64))),
+            DataType::Decimal128(..) => {
+                Arc::new(zero_unless(wanted, v.as_primitive::<Decimal128Type>(), |x, k| x & -(k as i128)))
+            }
+            t => return plan_err!("no zero for {t}"),
+        }))
+    }
+}
+
 /// Digits after the point in a quotient or an average.
 pub const QUOTIENT_SCALE: i8 = 12;
 const TOO_BIG: i128 = 10i128.pow(MAX_DIGITS as u32);
@@ -177,7 +263,7 @@ fn divide(a: i128, up: i128, b: i128) -> Option<i128> {
 }
 
 /// The same with room for anything: a numerator that doesn't fit in 256 bits has a quotient of over 38 digits.
-fn divide_wide(a: i256, up: i256, b: i256) -> Option<i128> {
+pub fn divide_wide(a: i256, up: i256, b: i256) -> Option<i128> {
     if b == i256::ZERO {
         return None;
     }
@@ -190,6 +276,11 @@ fn divide_wide(a: i256, up: i256, b: i256) -> Option<i128> {
     q.to_i128().filter(|q| q.unsigned_abs() < TOO_BIG.unsigned_abs())
 }
 
+/// A power of ten, or one when `n` is negative.
+pub fn ten(n: i32) -> i256 {
+    (0..n).fold(i256::ONE, |x, _| x.wrapping_mul(i256::from_i128(10)))
+}
+
 /// Divides a decimal by a decimal, giving NULL for a zero divisor as well as for overflow. The caller tells them apart.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct DivFn {
@@ -198,7 +289,7 @@ struct DivFn {
 
 fn scales(a: &DataType, b: &DataType) -> Result<(u8, i8, i8)> {
     match (a, b) {
-        (DataType::Decimal128(p, s1) | DataType::Decimal256(p, s1), DataType::Decimal128(_, s2)) => Ok((*p, *s1, *s2)),
+        (DataType::Decimal128(p, s1), DataType::Decimal128(_, s2)) => Ok((*p, *s1, *s2)),
         _ => plan_err!("no checked division for {a} and {b}"),
     }
 }
@@ -219,27 +310,14 @@ impl ScalarUDFImpl for DivFn {
         let (_, s1, s2) = scales(v[0].data_type(), v[1].data_type())?;
         // a / 10^s1 / (b / 10^s2), times 10^12
         let shift = QUOTIENT_SCALE as i32 + s2 as i32 - s1 as i32;
-        let ten = |n: i32| (0..n).fold(i256::ONE, |x, _| x.wrapping_mul(i256::from_i128(10)));
         let (up, down) = (ten(shift), ten(-shift));
-        let small = if shift >= 0 { up.to_i128() } else { None };
-        let one = |a: i256, b: i128| match (a.to_i128(), small) {
-            (Some(a), Some(up)) => divide(a, up, b),
-            _ => divide_wide(a, up, i256::from_i128(b).wrapping_mul(down)),
-        };
-        let b = v[1].as_primitive::<Decimal128Type>();
-        let out: Decimal128Array = match (v[0].data_type(), small) {
-            (DataType::Decimal128(..), Some(up)) => {
-                let a = v[0].as_primitive::<Decimal128Type>();
-                a.iter().zip(b.iter()).map(|(a, b)| divide(a?, up, b?)).collect()
-            }
-            (DataType::Decimal128(..), None) => {
-                let a = v[0].as_primitive::<Decimal128Type>();
-                a.iter().zip(b.iter()).map(|(a, b)| one(i256::from_i128(a?), b?)).collect()
-            }
-            _ => {
-                let a = v[0].as_primitive::<Decimal256Type>();
-                a.iter().zip(b.iter()).map(|(a, b)| one(a?, b?)).collect()
-            }
+        let (a, b) = (v[0].as_primitive::<Decimal128Type>(), v[1].as_primitive::<Decimal128Type>());
+        let pairs = a.iter().zip(b.iter());
+        let out: Decimal128Array = match up.to_i128().filter(|_| shift >= 0) {
+            Some(up) => pairs.map(|(a, b)| divide(a?, up, b?)).collect(),
+            None => pairs
+                .map(|(a, b)| divide_wide(i256::from_i128(a?), up, i256::from_i128(b?).wrapping_mul(down)))
+                .collect(),
         };
         let out: ArrayRef = Arc::new(out.with_data_type(args.return_type().clone()));
         if args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) {
@@ -257,6 +335,8 @@ static SUB: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| math_fn(Math::Sub));
 static MUL: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| math_fn(Math::Mul));
 static DIV: LazyLock<Arc<ScalarUDF>> =
     LazyLock::new(|| Arc::new(DivFn { sig: Signature::any(2, Volatility::Immutable) }.into()));
+static ONLY_IF: LazyLock<Arc<ScalarUDF>> =
+    LazyLock::new(|| Arc::new(OnlyIfFn { sig: Signature::any(2, Volatility::Immutable) }.into()));
 /// Marked volatile so the optimizer never moves it to rows the query hasn't asked for.
 static CHECK: LazyLock<Arc<ScalarUDF>> =
     LazyLock::new(|| Arc::new(CheckFn { sig: Signature::variadic_any(Volatility::Volatile) }.into()));
@@ -270,6 +350,9 @@ pub fn math(op: Math, a: Expr, b: Expr) -> Expr {
     f.call(vec![a, b])
 }
 
+pub fn only_if(wanted: Expr, number: Expr) -> Expr {
+    ONLY_IF.call(vec![wanted, number])
+}
 pub fn div(a: Expr, b: Expr) -> Expr {
     DIV.call(vec![a, b])
 }
@@ -283,6 +366,22 @@ pub fn check(value: Expr, needed: Expr, row: impl IntoIterator<Item = Expr>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unwanted_numbers_are_zero() {
+        let n: Int64Array = (0..200).map(|i| (i % 7 != 0).then_some(i - 90)).collect();
+        let wanted: BooleanArray = (0..200).map(|i| (i % 5 != 0).then_some(i % 3 == 0)).collect();
+        // Slices start in the middle of a byte.
+        let (n, wanted) = (n.slice(3, 190), wanted.slice(3, 190));
+        let out = zero_unless(&wanted, &n, |x, k| x & -(k as i64));
+        for i in 0..n.len() {
+            let keep = wanted.is_valid(i) && wanted.value(i);
+            assert_eq!(out.is_null(i), keep && n.is_null(i));
+            if out.is_valid(i) {
+                assert_eq!(out.value(i), if keep { n.value(i) } else { 0 });
+            }
+        }
+    }
 
     fn run(op: Math, a: ArrayRef, b: ArrayRef) -> ArrayRef {
         let f = MathFn { op, sig: Signature::any(2, Volatility::Immutable) };

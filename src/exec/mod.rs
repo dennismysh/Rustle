@@ -1,6 +1,13 @@
 //! Running plans on DataFusion, including what to do when memory runs out.
+mod codes;
 mod expand;
 pub mod functions;
+mod group;
+mod keys;
+pub mod only;
+mod same;
+mod texts;
+pub mod total;
 
 pub use expand::Expand;
 
@@ -14,6 +21,7 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::execution::{SendableRecordBatchStream, SessionState};
 use datafusion::logical_expr::LogicalPlan;
+use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
@@ -27,18 +35,23 @@ pub struct Options {
     /// Bytes the engine may use for joins, sorts and grouping. Unlimited when absent.
     pub memory: Option<usize>,
     pub threads: Option<usize>,
+    /// Take shortcuts meant for large tables on small ones too, so that tests can reach them.
+    pub eager: bool,
 }
 
 /// How a query is run. Each one needs less memory than the one before, and is slower.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
-    /// Joins build a hash table in memory, which DataFusion can't move to disk.
+    /// Groups and hash tables for joins stay in memory.
     Hash,
     /// Joins sort both sides instead, and sorts can use the disk.
     Sort,
     /// The same with as few parts as DataFusion's sorted joins allow, so less has to share the memory.
     TwoParts,
 }
+
+/// Rows handled at a time. Twice DataFusion's usual, which suits grouping by many keys.
+const BATCH: usize = 16384;
 
 pub struct Engine {
     ctx: SessionContext,
@@ -61,7 +74,7 @@ impl datafusion::execution::context::QueryPlanner for Planner {
 }
 
 fn state(o: &Options, mode: Mode) -> Result<SessionState> {
-    let mut config = SessionConfig::new();
+    let mut config = SessionConfig::new().with_batch_size(BATCH);
     if let Some(n) = o.threads {
         config = config.with_target_partitions(n);
     }
@@ -71,6 +84,9 @@ fn state(o: &Options, mode: Mode) -> Result<SessionState> {
     }
     let opts = config.options_mut();
     opts.optimizer.prefer_hash_join = mode == Mode::Hash;
+    // Drops rows as they are read. The filter can come from a join, once it knows which keys it needs.
+    opts.execution.parquet.pushdown_filters = true;
+    opts.execution.parquet.max_in_list_size = keys::FEW;
     if let Some(m) = o.memory {
         // Each sort sets this much aside for its final merge, so it has to shrink with the budget.
         let share = m / (config.target_partitions() * 16);
@@ -85,10 +101,17 @@ fn state(o: &Options, mode: Mode) -> Result<SessionState> {
         let pool = TrackConsumersPool::new(FairSpillPool::new(m), std::num::NonZeroUsize::new(3).unwrap());
         env = env.with_memory_pool(Arc::new(pool));
     }
+    let env = env.build_arc()?;
+    let mut rules = PhysicalOptimizer::new().rules;
+    if mode == Mode::Hash {
+        rules.insert(1, Arc::new(group::UseGroupExec { eager: o.eager }));
+        rules.push(Arc::new(codes::UseCodes { files: env.cache_manager.get_file_metadata_cache(), eager: o.eager }));
+    }
     Ok(SessionStateBuilder::new()
         .with_config(config)
-        .with_runtime_env(env.build_arc()?)
+        .with_runtime_env(env)
         .with_default_features()
+        .with_physical_optimizer_rules(rules)
         .with_query_planner(Arc::new(Planner))
         .build())
 }
@@ -97,13 +120,21 @@ fn out_of_memory(e: &DataFusionError) -> bool {
     matches!(e.find_root(), DataFusionError::ResourcesExhausted(_)) || e.to_string().contains("Not enough memory")
 }
 
-/// `sort | take n` keeps the best `n` rows in memory and can't move them to disk. When `n` is large,
-/// sorting everything and stopping early needs less.
-fn sort_on_disk(plan: Arc<dyn ExecutionPlan>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+/// `sort | take n` keeps the best `n` rows in memory and can't move them to disk. When `n` is large, sorting
+/// everything and stopping early needs less memory. It's also faster, unless `n` is a tiny share of the rows.
+fn sort_everything(plan: Arc<dyn ExecutionPlan>, mode: Mode) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
     let changed = plan.transform_up(|p| {
         let any: &dyn std::any::Any = p.as_ref();
         let Some(sort) = any.downcast_ref::<SortExec>() else { return Ok(Transformed::no(p)) };
-        let Some(n) = sort.fetch().filter(|n| *n > 1000) else { return Ok(Transformed::no(p)) };
+        let Some(n) = sort.fetch() else { return Ok(Transformed::no(p)) };
+        let worth_it = if mode == Mode::Hash {
+            n > 20_000 && group::row_count(sort.input())?.is_some_and(|rows| rows / 1000 < n)
+        } else {
+            n > 1000
+        };
+        if !worth_it {
+            return Ok(Transformed::no(p));
+        }
         let parts = sort.preserve_partitioning();
         let all = Arc::new(sort.with_fetch(None));
         Ok(Transformed::yes(if parts {
@@ -184,9 +215,7 @@ impl Engine {
             SessionContext::new_with_state(state(&self.options, mode).map_err(Failure::Output)?)
         };
         let mut physical = ctx.state().create_physical_plan(plan).await?;
-        if mode != Mode::Hash {
-            physical = sort_on_disk(physical)?;
-        }
+        physical = sort_everything(physical, mode)?;
         Ok(execute_stream(physical, ctx.task_ctx())?)
     }
 
@@ -205,5 +234,59 @@ enum Failure {
 impl From<DataFusionError> for Failure {
     fn from(e: DataFusionError) -> Self {
         Failure::Engine(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Database, compile, write_json};
+    use std::fmt::Write;
+
+    /// `GroupExec` against DataFusion's own grouping and joins, on enough rows for threads to share its table and
+    /// for keys of every kind: in order, shuffled, far apart, below zero, missing, and short and long texts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn grouping_agrees_with_datafusion() {
+        let n = 40_000i64;
+        let mut rows = String::from("id,ref,near,far,few,word,long,day,x,p\n");
+        for i in 0..n {
+            let r = (group::mix(i) >> 1) as i64;
+            let some = |x: String| if r % 11 == 0 { String::new() } else { x };
+            let (near, far) = (some(format!("{}", r % 20_000 - 9)), some(format!("{}", (r % 16_000) << 40)));
+            let (word, long) = (some(format!("w{}", r % 12_000)), format!("a long text with number {}", r % 13_000));
+            let day = format!("{}-{:02}-{:02}", 1960 + r % 90, 1 + r % 12, 1 + r % 28);
+            let p = format!("{}.{:02}", r % 1000, r % 97);
+            writeln!(rows, "{i},{},{near},{far},{},{word},{long},{day},{},{p}", r % n, r % 5, r % 1_000_003).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("rustle-{}-group", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t.csv"), rows).unwrap();
+        let mut db = Database::open(&dir, Options { threads: Some(4), ..Options::default() }).unwrap();
+        db.check = false;
+        let schema = "table t { key id: Id  ref: t  near: Int?  far: Int?  few: Int  word: Text?  long: Text  day: Date
+            x: Int  p: Decimal  back: many t via ref }\n";
+        let totals = "n: rows | count, s: rows | sum(x), a: rows | avg(p), z: rows | sum(p), m: rows | max(x)";
+        let mut queries: Vec<String> = ["near", "far", "few", "word", "long", "day"]
+            .iter()
+            .map(|k| format!("t | group {k} as k | select {{ k, {totals} }}"))
+            .collect();
+        queries.push("t | select { id, s: back | sum(x), m: back | min(p), e: back | empty }".into());
+        queries.push("t | where few == 3 | select { id, s: back | where x > 9 | sum(x) }".into());
+        for q in queries {
+            let plan = db.plan(&compile(&format!("{schema}{q}")).unwrap(), &Default::default()).await.unwrap();
+            assert!(db.explain(plan.clone()).await.unwrap().contains("GroupExec"), "{q}");
+            let mut answers = vec![];
+            for mode in [Mode::Hash, Mode::Sort] {
+                let mut out = vec![];
+                let r = db.engine.attempt(&plan, mode, &mut false, &mut |b| write_json(&b, &mut out)).await;
+                if let Err(Failure::Engine(e)) = r {
+                    panic!("{q}: {mode:?}: {e}");
+                }
+                let mut lines: Vec<String> = String::from_utf8(out).unwrap().lines().map(String::from).collect();
+                lines.sort_unstable();
+                answers.push(lines);
+            }
+            assert!(!answers[0].is_empty() && answers[0] == answers[1], "{q}");
+        }
     }
 }

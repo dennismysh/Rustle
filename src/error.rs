@@ -41,6 +41,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Text of the errors raised while a plan runs, so they can be told apart from engine faults.
+pub const REPEATED: &str = "a table has more than one row with the same key";
 pub const OVERFLOW: &str = "rustle-overflow";
 
 impl From<datafusion::error::DataFusionError> for Error {
@@ -48,6 +49,9 @@ impl From<datafusion::error::DataFusionError> for Error {
         let text = e.to_string();
         if text.contains(OVERFLOW) {
             return Error::Overflow("a number in this query is too large to represent".into());
+        }
+        if text.contains(REPEATED) {
+            return Error::Data(REPEATED.into());
         }
         Error::Engine(text)
     }
