@@ -34,19 +34,24 @@ cargo run -- run tests/queries/16.rustle --schema examples/shop/schema.rustle --
 | `src/check` | Names, types and key tracking |
 | `src/core.rs` | What a checked query means, with no trace of syntax or engine |
 | `src/plan` | Core to a DataFusion plan. Nested queries become grouped joins |
-| `src/exec` | Checked arithmetic, the `expand` operator, and running within a memory limit |
+| `src/exec` | Checked arithmetic, grouping and joining in one step, `expand`, and running within a memory limit |
 | `src/store` | Opening files as tables and checking the data |
 
 - **Overflow never wraps.** Arithmetic that doesn't fit gives NULL, which no required value can otherwise be. The
   query stops if a row it needs holds one, and ignores it in rows it drops.
+- **Division and `avg` give a Decimal with 12 digits after the point,** rounded half to even. Dividing by zero and
+  averaging nothing give `none`.
 - **`expand` always finishes.** It remembers which keys it has reached, so a cycle ends and each row keeps its
   smallest depth. The links have to fit in memory.
+- **Nested queries are grouped and joined in one step.** `group.rs` keeps one table of groups that all threads share,
+  and outer rows look theirs up in place. Text keys are read as the short codes Parquet stores (`codes.rs`). When the
+  outer rows are few, they are read first, and only rows with their keys after that (`keys.rs`).
 - **`--memory` is a limit, not a wish.** Joins start in memory. If they don't fit, the query starts again with joins
-  that sort on disk, then once more on a single thread.
+  that sort on disk, then once more in fewer parts at a time.
 
 ## Not there yet
 
-`avg`, `/`, `matches`, `date` with a time zone, JSON input, sets as parameters, `scan` beyond a running total,
+`matches`, `date` with a time zone, JSON input, sets as parameters, `scan` beyond a running total,
 `union`, `minus` and `intersect` on rows that hold other sets, choosing between two sets with `if` or `match`,
 and references to a table whose key has several fields. Each one stops with a message that says so.
 
@@ -58,6 +63,15 @@ cargo build --example batch
 python3 tests/differential/spec_queries.py      # the spec's queries against the simulator and SQLite
 python3 tests/differential/random_queries.py    # random queries against the simulator
 python3 tests/differential/expand.py            # recursion on random graphs, some with cycles
+EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables
+```
+
+To compare speed with DuckDB, which also checks the answers on large data:
+
+```
+cargo build --release
+python3 tests/differential/big_shop.py /tmp/shop 20000000
+python3 tests/differential/speed.py /tmp/shop
 ```
 
 `tests/differential/simulator.py` is a slow and simple interpreter for the language, written before this one.

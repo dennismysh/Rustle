@@ -1,6 +1,6 @@
 """A slow, simple interpreter for the whole language, written before the Rust version and kept to check it.
 strict=False (default) is the current spec; strict=True is the first draft."""
-import re, datetime as dt
+import re, decimal, datetime as dt
 from decimal import Decimal as D
 from zoneinfo import ZoneInfo
 
@@ -294,6 +294,8 @@ def ck(n):
     if isinstance(n, int) and not isinstance(n, bool) and not -LIM <= n < LIM: raise Overflow('Int overflow')
     if isinstance(n, D) and len(n.as_tuple().digits) > 38: raise Overflow('Decimal overflow')
     return n
+def quotient(a, b):
+    return ck((D(a) / D(b)).quantize(D(1).scaleb(-12), decimal.ROUND_HALF_EVEN))
 def pre(p, x): return x if p == '' else f'{p}.{x}'
 class Row:
     def __init__(s, t, slot): s.t, s.slot = t, slot
@@ -463,7 +465,7 @@ class Program:
             if o == '-' and ks in (('Date', 'Date'), ('Instant', 'Instant')): return DUR, (lambda v: x(v) - y(v)), None
             if ks == ('Text', 'Text') and o == '+': return TEXT, (lambda v: x(v) + y(v)), None
         s.num(a, f'`{o}`'); s.num(b, f'`{o}`'); j = join(a, b)
-        if o == '/': return Opt(DEC), (lambda v: None if (q := y(v)) == 0 else Some(D(x(v)) / D(q))), None
+        if o == '/': return Opt(DEC), (lambda v: None if (q := y(v)) == 0 else Some(quotient(x(v), q))), None
         f = {'+': lambda p, q: p + q, '-': lambda p, q: p - q, '*': lambda p, q: p * q}[o]
         return j, (lambda v: ck(f(x(v), y(v)))), None
     def match(s, e, sc):
@@ -675,7 +677,7 @@ class Program:
             u, f, _ = s.ck(st[2], in_); vals = lambda v: [f({**v, sl: x}) for x in r(v)]
             if a in ('any', 'all'): s.want(u, BOOL, f'`{a}`'); g = any if a == 'any' else all; return BOOL, (lambda v: g(vals(v)))
             if a == 'sum': s.num(u, '`sum`'); return u, (lambda v: ck(sum(vals(v), D(0) if u.k == 'Decimal' else 0)))
-            if a == 'avg': s.num(u, '`avg`'); return Opt(DEC), (lambda v: Some(D(sum(x)) / len(x)) if (x := vals(v)) else None)
+            if a == 'avg': s.num(u, '`avg`'); return Opt(DEC), (lambda v: Some(quotient(sum(x), len(x))) if (x := vals(v)) else None)
             if u.k in ('Opt', 'Set', 'List', 'Rec'): raise TypeErr(f'`{a}` needs plain values, found `{show(u)}`')
             g = min if a == 'min' else max; return Opt(u), (lambda v: Some(g(x, key=order)) if (x := vals(v)) else None)
         raise AssertionError(k)

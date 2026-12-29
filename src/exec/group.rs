@@ -1,0 +1,1238 @@
+//! Grouping by one key, and joining the result back to the rows that asked for it, in one step.
+//!
+//! Every nested query becomes "group the inner rows by a key, then join to the outer rows on that key". Done as
+//! two steps, DataFusion hashes and copies every row several times over. Here all threads share one table of
+//! groups, cut into parts with a lock each, and outer rows look their group up where it stands.
+//!
+//! Keys are found through blocks of slots rather than by hashing each one: IDs mostly count up from one, so
+//! neighbouring keys share a block. A table whose keys turn out to be far apart switches to hashing, and each
+//! distinct text gets a number first.
+use super::codes::{column, uses};
+use super::keys::{IsWanted, Set, Wanted, read_wanted};
+use super::only::{is_unique, only};
+use super::same;
+use super::texts::{Seen, Texts};
+use datafusion::arrow::array::*;
+use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
+use datafusion::arrow::compute::{cast, concat, interleave, take};
+use datafusion::arrow::datatypes::*;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::stats::Precision;
+use datafusion::common::tree_node::TreeNode;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{JoinType, NullEquality, Result, ScalarValue, Statistics};
+use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
+use datafusion::physical_expr::expressions::{Column, lit};
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+use datafusion::physical_plan::execution_plan::{
+    Boundedness, ChildrenPropertiesMode, EmissionType, ReplaceChildrenOptions,
+};
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::projection::{EmbeddedProjection, ProjectionExec, ProjectionExpr, try_embed_projection};
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs, StatisticsContext};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::*;
+use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt, TryStreamExt};
+use hashbrown::HashTable;
+use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::task::JoinSet;
+
+pub type Plan = Arc<dyn ExecutionPlan>;
+pub type Phys = Arc<dyn PhysicalExpr>;
+
+/// Keys in a block, as a power of two.
+const BLOCK: u32 = 8;
+const WIDTH: usize = 1 << BLOCK;
+/// Parts of the shared table, each with its own lock.
+const PARTS: usize = 64;
+/// Blocks a part may have before it has to justify them by filling them.
+const BLOCKS: usize = if cfg!(test) { 64 } else { 2048 };
+/// Groups a thread collects by itself before handing them over. Few groups mean many threads after the same lock.
+const LOCAL: usize = if cfg!(test) { 1 << 10 } else { 1 << 16 };
+/// Blocks numbered below this are found by position, which costs four bytes each even if they aren't there.
+const NEAR: usize = 1 << 18;
+/// Slots or totals past which the caches are too small to count on.
+pub const FAR: usize = 1 << 17;
+/// Keys to look up together.
+const AHEAD: usize = 64;
+const NONE: u32 = u32::MAX;
+
+pub fn mix(x: i64) -> u64 {
+    let m = (x as u64 ^ 0x2545_f491_4f6c_dd1d) as u128 * 0x9e37_79b9_7f4a_7c15;
+    (m >> 64) as u64 ^ m as u64
+}
+/// Which part a block belongs to. Together with `block / PARTS` it says which block that was.
+fn part(block: i64) -> usize {
+    (block as u64).wrapping_add(mix(block >> PARTS.ilog2())) as usize % PARTS
+}
+
+/// Asks the processor to fetch something it will need soon. With tables far larger than its caches, waiting for
+/// memory is most of the work, and this lets it wait for many rows at once.
+#[inline(always)]
+pub fn fetch_soon<T>(v: &[T], i: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if i < v.len() {
+        use std::arch::x86_64::*;
+        // SAFETY: `i` is in bounds, and prefetching reads nothing the program can see.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(v.as_ptr().add(i).cast()) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (v, i);
+}
+
+/// Gives each distinct key a small number, in the order they appear.
+struct Index {
+    /// How many low bits of a block's number are the same for every block here.
+    shift: u32,
+    /// Where each block starts in `slots`, by its number without those bits.
+    near: Vec<u32>,
+    /// The same for blocks numbered below zero or above `NEAR`.
+    blocks: HashTable<(i64, u32)>,
+    /// `WIDTH` for each block: the number of the key that belongs there.
+    slots: Vec<u32>,
+    /// Used instead of blocks when keys are far apart.
+    sparse: Option<HashTable<u32>>,
+    keys: Vec<i64>,
+    /// The number of the missing key, which has no entry in `keys` that can be trusted.
+    null: u32,
+}
+
+impl Index {
+    fn new(shift: u32) -> Index {
+        let blocks = HashTable::new();
+        Index { shift, near: vec![], blocks, slots: vec![], sparse: None, keys: vec![], null: NONE }
+    }
+
+    #[inline]
+    fn base(&self, block: i64) -> Option<usize> {
+        let near = (block >> self.shift) as u64;
+        let b = if near < NEAR as u64 {
+            self.near.get(near as usize).copied().filter(|b| *b != NONE)
+        } else {
+            self.blocks.find(mix(block), |b| b.0 == block).map(|b| b.1)
+        };
+        b.map(|b| b as usize * WIDTH)
+    }
+
+    /// The slot for a key, or `usize::MAX`.
+    #[inline]
+    fn slot(&self, key: i64) -> usize {
+        let at = self.base(key >> BLOCK).map_or(usize::MAX, |b| b + (key as usize & (WIDTH - 1)));
+        fetch_soon(&self.slots, at);
+        at
+    }
+
+    /// The number of a key, given its slot unless keys are hashed.
+    #[inline]
+    fn find(&self, key: i64, slot: usize) -> u32 {
+        match &self.sparse {
+            Some(t) => t.find(mix(key), |i| self.keys[*i as usize] == key).copied().unwrap_or(NONE),
+            None => self.slots.get(slot).copied().unwrap_or(NONE),
+        }
+    }
+
+    fn push(&mut self, key: i64) -> u32 {
+        self.keys.push(key);
+        self.keys.len() as u32 - 1
+    }
+
+    /// Makes room for a block. Fails when keys turn out to be far apart, and switches to hashing.
+    #[cold]
+    fn add_block(&mut self, block: i64) -> bool {
+        let n = self.slots.len() / WIDTH;
+        if n >= BLOCKS && self.keys.len() < n * WIDTH / 16 {
+            self.spread();
+            return false;
+        }
+        let near = (block >> self.shift) as u64;
+        if near < NEAR as u64 {
+            let near = near as usize;
+            if self.near.len() <= near {
+                self.near.resize(near + 1, NONE);
+            }
+            self.near[near] = n as u32;
+        } else {
+            self.blocks.insert_unique(mix(block), (block, n as u32), |b| mix(b.0));
+        }
+        self.slots.resize((n + 1) * WIDTH, NONE);
+        true
+    }
+
+    /// Numbers keys up to the first new one, and says how many that was. While the table is small enough for the
+    /// processor's caches, there's nothing to fetch ahead of time.
+    fn number_known(&self, keys: &[i64], out: &mut Vec<usize>) -> usize {
+        if self.sparse.is_some() {
+            return 0;
+        }
+        let known = |k: &i64| {
+            let n = *self.slots.get(self.base(k >> BLOCK)? + (*k as usize & (WIDTH - 1)))?;
+            (n != NONE).then_some(n as usize)
+        };
+        out.reserve(keys.len());
+        out.extend(keys.iter().map_while(known));
+        out.len()
+    }
+
+    /// Numbers a few keys at once.
+    fn number(&mut self, keys: &[i64], out: &mut Vec<usize>) {
+        if self.sparse.is_none() {
+            let mut at = [0; AHEAD];
+            for (at, k) in at.iter_mut().zip(keys) {
+                *at = self.slot(*k);
+                if *at == usize::MAX {
+                    if !self.add_block(k >> BLOCK) {
+                        return self.number(keys, out);
+                    }
+                    *at = self.slot(*k);
+                }
+            }
+            for (at, k) in at.iter_mut().zip(keys) {
+                let slot = &mut self.slots[*at];
+                if *slot == NONE {
+                    *slot = self.keys.len() as u32;
+                    self.keys.push(*k);
+                }
+                *at = *slot as usize;
+            }
+            out.extend_from_slice(&at[..keys.len()]);
+            return;
+        }
+        for k in keys {
+            let h = mix(*k);
+            let table = self.sparse.as_mut().unwrap();
+            if let Some(i) = table.find(h, |i| self.keys[*i as usize] == *k) {
+                out.push(*i as usize);
+                continue;
+            }
+            let i = self.keys.len() as u32;
+            self.keys.push(*k);
+            let keys = &self.keys;
+            table.insert_unique(h, i, |i| mix(keys[*i as usize]));
+            out.push(i as usize);
+        }
+    }
+
+    /// Switches to hashing.
+    fn spread(&mut self) {
+        let mut t = HashTable::with_capacity(self.keys.len() * 2);
+        for (i, k) in self.keys.iter().enumerate() {
+            if i as u32 != self.null {
+                t.insert_unique(mix(*k), i as u32, |i| mix(self.keys[*i as usize]));
+            }
+        }
+        self.sparse = Some(t);
+        self.blocks = HashTable::new();
+        (self.near, self.slots) = (vec![], vec![]);
+    }
+
+    fn bytes(&self) -> usize {
+        let sparse = self.sparse.as_ref().map_or(0, |t| t.capacity() * 6);
+        self.blocks.capacity() * 20
+            + (self.near.capacity() + self.slots.capacity()) * 4
+            + self.keys.capacity() * 8
+            + sparse
+    }
+}
+
+/// Some groups and their totals so far.
+struct Table {
+    index: Index,
+    totals: Vec<Box<dyn GroupsAccumulator>>,
+    numbers: Vec<usize>,
+    /// Bytes set aside so far.
+    bytes: usize,
+    /// Rows added, and how many of them came after `bytes` was last brought up to date.
+    seen: usize,
+    fresh: usize,
+}
+
+impl Table {
+    fn new(what: &What, shift: u32) -> Result<Table> {
+        let totals = what.aggs.iter().map(|a| a.create_groups_accumulator()).collect::<Result<_>>()?;
+        Ok(Table { index: Index::new(shift), totals, numbers: vec![], bytes: 0, seen: 0, fresh: 0 })
+    }
+
+    /// Adds rows, or totals from another table when `merge` is set.
+    fn add(&mut self, keys: &Int64Array, values: &[Vec<ArrayRef>], merge: bool, mem: &MemoryReservation) -> Result<()> {
+        self.numbers.clear();
+        if keys.null_count() == 0 {
+            let mut from = 0;
+            if self.index.slots.len() < FAR {
+                from = self.index.number_known(keys.values(), &mut self.numbers);
+            }
+            for k in keys.values()[from..].chunks(AHEAD) {
+                self.index.number(k, &mut self.numbers);
+            }
+        } else {
+            for k in keys {
+                if let Some(k) = k {
+                    self.index.number(&[k], &mut self.numbers);
+                    continue;
+                }
+                if self.index.null == NONE {
+                    self.index.null = self.index.push(0);
+                }
+                self.numbers.push(self.index.null as usize);
+            }
+        }
+        let n = self.index.keys.len();
+        for (t, v) in self.totals.iter_mut().zip(values) {
+            if merge { t.merge_batch(v, &self.numbers, n)? } else { t.update_batch(v, &self.numbers, None, n)? }
+        }
+        // Asking a total for its size can take as long as it has batches, so ask less often as they pile up.
+        self.fresh += keys.len();
+        self.seen += keys.len();
+        if self.fresh * 16 < self.seen {
+            return Ok(());
+        }
+        self.fresh = 0;
+        let bytes = self.index.bytes() + self.totals.iter().map(|t| t.size()).sum::<usize>();
+        if bytes > self.bytes {
+            mem.try_grow(bytes - self.bytes)?;
+            self.bytes = bytes;
+        }
+        Ok(())
+    }
+
+    fn keys(&self) -> Int64Array {
+        let null = self.index.null;
+        if null == NONE {
+            return Int64Array::from(self.index.keys.clone());
+        }
+        self.index.keys.iter().enumerate().map(|(i, k)| (i as u32 != null).then_some(*k)).collect()
+    }
+}
+
+/// Totals can be worked out in two rounds, first by one key and then by another that follows from it. In between they
+/// are states, which can have several columns each.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Round {
+    Only,
+    First,
+    /// The states are the last columns of the rows.
+    Second,
+}
+
+/// What to group by and what to compute for each group.
+#[derive(Debug, Clone)]
+pub struct What {
+    pub key: Phys,
+    pub aggs: Vec<Arc<AggregateFunctionExpr>>,
+    pub round: Round,
+    /// The key, then a column for each of `aggs`, or for each of their states in the first round.
+    schema: SchemaRef,
+    /// The operator's own columns, computed from those.
+    pub out: Vec<Phys>,
+}
+
+impl What {
+    /// The columns each total is worked out from.
+    fn values(&self, b: &RecordBatch) -> Result<Vec<Vec<ArrayRef>>> {
+        let array = |e: &Phys| e.evaluate(b)?.into_array(b.num_rows());
+        if self.round != Round::Second {
+            return self.aggs.iter().map(|a| a.expressions().iter().map(array).collect()).collect();
+        }
+        let sizes = self.aggs.iter().map(|a| Ok(a.state_fields()?.len())).collect::<Result<Vec<_>>>()?;
+        let mut at = b.num_columns() - sizes.iter().sum::<usize>();
+        let states = sizes.iter().map(|n| {
+            at += n;
+            b.columns()[at - n..at].to_vec()
+        });
+        Ok(states.collect())
+    }
+
+    /// Whether `out` is `schema` as it is.
+    fn is_plain(&self) -> bool {
+        self.out.len() == self.schema.fields().len()
+            && self.out.iter().enumerate().all(|(i, e)| e.downcast_ref::<Column>().is_some_and(|c| c.index() == i))
+    }
+}
+
+struct Shared {
+    what: What,
+    /// Set when the key is text.
+    texts: Option<Texts>,
+    parts: Vec<Mutex<Table>>,
+    mem: MemoryReservation,
+}
+
+impl Shared {
+    fn add(&self, keys: &Int64Array, values: &[Vec<ArrayRef>], merge: bool) -> Result<()> {
+        let n = keys.len();
+        let mut runs: Vec<(usize, usize)> = vec![];
+        let mut which: Vec<u8> = Vec::with_capacity(n);
+        let mut last = (i64::MIN, NONE as usize);
+        for i in 0..n {
+            // A missing key goes to the first part, whatever number is stored under it.
+            let p = if keys.is_null(i) {
+                0
+            } else {
+                let block = keys.value(i) >> BLOCK;
+                if block != last.0 || last.1 == NONE as usize {
+                    last = (block, part(block));
+                }
+                last.1
+            };
+            if which.last() != Some(&(p as u8)) {
+                runs.push((p, i));
+            }
+            which.push(p as u8);
+        }
+        let slice = |v: &[Vec<ArrayRef>], at: usize, len: usize| -> Vec<Vec<ArrayRef>> {
+            v.iter().map(|v| v.iter().map(|a| a.slice(at, len)).collect()).collect()
+        };
+        let mut todo: Vec<(usize, Int64Array, Vec<Vec<ArrayRef>>)> = vec![];
+        if runs.len() <= n / 32 + 1 {
+            for (j, (p, at)) in runs.iter().enumerate() {
+                let len = runs.get(j + 1).map_or(n, |r| r.1) - at;
+                todo.push((*p, keys.slice(*at, len), slice(values, *at, len)));
+            }
+        } else {
+            // Neighbours belong to different parts, so bring the rows of each part together first.
+            let mut ends = [0usize; PARTS + 1];
+            which.iter().for_each(|p| ends[*p as usize + 1] += 1);
+            for p in 0..PARTS {
+                ends[p + 1] += ends[p];
+            }
+            let mut at = ends;
+            let mut order = vec![0u32; n];
+            for (i, p) in which.iter().enumerate() {
+                order[at[*p as usize]] = i as u32;
+                at[*p as usize] += 1;
+            }
+            let order = UInt32Array::from(order);
+            let keys = take(keys, &order, None)?.as_primitive::<Int64Type>().clone();
+            let values = values
+                .iter()
+                .map(|v| v.iter().map(|a| Ok(take(a, &order, None)?)).collect())
+                .collect::<Result<Vec<Vec<ArrayRef>>>>()?;
+            for p in 0..PARTS {
+                let len = ends[p + 1] - ends[p];
+                if len > 0 {
+                    todo.push((p, keys.slice(ends[p], len), slice(&values, ends[p], len)));
+                }
+            }
+        }
+        // Parts another thread is busy with can wait until the others are done.
+        let mut busy = vec![];
+        for (p, k, v) in &todo {
+            match self.parts[*p].try_lock() {
+                Ok(mut t) => t.add(k, v, merge, &self.mem)?,
+                Err(_) => busy.push((p, k, v)),
+            }
+        }
+        for (p, k, v) in busy {
+            self.parts[*p].lock().unwrap().add(k, v, merge, &self.mem)?;
+        }
+        Ok(())
+    }
+
+    /// Reads one stream of rows to its end.
+    async fn read(self: Arc<Self>, mut rows: SendableRecordBatchStream) -> Result<()> {
+        let hand_over = |t: &mut Table| -> Result<()> {
+            let state = t.totals.iter_mut().map(|a| a.state(EmitTo::All)).collect::<Result<Vec<_>>>()?;
+            self.add(&t.keys(), &state, true)?;
+            self.mem.shrink(t.bytes);
+            *t = Table::new(&self.what, 0)?;
+            Ok(())
+        };
+        let (mut own, mut seen) = (Some(Table::new(&self.what, 0)?), 0);
+        let mut words = Seen::default();
+        while let Some(b) = rows.next().await.transpose()? {
+            let n = b.num_rows();
+            if n == 0 {
+                continue;
+            }
+            let array = |e: &Phys| e.evaluate(&b)?.into_array(n);
+            let keys =
+                numbers(&array(&self.what.key)?, |a| self.texts.as_ref().map(|t| t.column(a, &mut words, true)))?;
+            if let Some(t) = &self.texts {
+                self.mem.try_grow(t.new_bytes())?;
+            }
+            let values = self.what.values(&b)?;
+            let merge = self.what.round == Round::Second;
+            let Some(t) = &mut own else {
+                self.add(&keys, &values, merge)?;
+                continue;
+            };
+            t.add(&keys, &values, merge, &self.mem)?;
+            seen += n;
+            let groups = t.index.keys.len();
+            if groups > LOCAL {
+                hand_over(t)?;
+                if seen < groups * 8 {
+                    own = None;
+                }
+                seen = 0;
+            }
+        }
+        own.as_mut().map_or(Ok(()), hand_over)
+    }
+}
+
+/// A key column as whole numbers.
+fn numbers(a: &ArrayRef, texts: impl FnOnce(&ArrayRef) -> Option<Result<Int64Array>>) -> Result<Int64Array> {
+    if a.data_type().is_string() || matches!(a.data_type(), DataType::Dictionary(..)) {
+        let n = texts(a);
+        return n.unwrap_or_else(|| datafusion::common::internal_err!("a text key among whole numbers"));
+    }
+    Ok(match a.data_type() {
+        DataType::Int64 => a.as_primitive::<Int64Type>().clone(),
+        _ => cast(a, &DataType::Int64)?.as_primitive::<Int64Type>().clone(),
+    })
+}
+fn is_key(t: &DataType) -> bool {
+    t.is_string() || matches!(t, DataType::Int64 | DataType::Int32 | DataType::Date32)
+}
+
+/// The finished groups.
+struct Groups {
+    texts: Option<Arc<Texts>>,
+    index: Vec<Index>,
+    /// For each part, the wanted output columns.
+    cols: Vec<Vec<ArrayRef>>,
+    rows: Vec<usize>,
+    /// For columns wanted as codes, every part's texts together and where each part starts.
+    texts_of: Vec<Option<(ArrayRef, Vec<usize>)>>,
+    /// The outer rows, if they were read first.
+    first: Vec<Vec<RecordBatch>>,
+    mem: MemoryReservation,
+}
+
+impl fmt::Debug for Groups {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{} groups", self.rows.iter().sum::<usize>())
+    }
+}
+
+/// Reads all rows of a plan, keeping its partitions apart.
+async fn read_all(plan: &Plan, mem: &MemoryReservation, ctx: &Arc<TaskContext>) -> Result<Vec<Vec<RecordBatch>>> {
+    let mut tasks = JoinSet::new();
+    for p in 0..plan.output_partitioning().partition_count() {
+        let rows = plan.execute(p, ctx.clone())?;
+        tasks.spawn(async move { rows.try_collect::<Vec<_>>().await.map(|b| (p, b)) });
+    }
+    let mut all = vec![vec![]; tasks.len()];
+    while let Some(r) = tasks.join_next().await {
+        let (p, b) = r.map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
+        mem.try_grow(b.iter().map(|b| b.get_array_memory_size()).sum())?;
+        all[p] = b;
+    }
+    Ok(all)
+}
+
+async fn build(
+    outer: Option<Outer>,
+    plan: Plan,
+    what: What,
+    wanted: Vec<usize>,
+    kinds: &[DataType],
+    ctx: Arc<TaskContext>,
+) -> Result<Groups> {
+    let mem = MemoryConsumer::new("Group").register(ctx.memory_pool());
+    let mut first = vec![];
+    if let Some(o) = &outer
+        && let Some(wanted) = &o.first
+    {
+        first = read_all(&o.plan, &mem, &ctx).await?;
+        let key = |b: &RecordBatch| numbers(&o.key.evaluate(b)?.into_array(b.num_rows())?, |_| None);
+        let keys = first.iter().flatten().map(key).collect::<Result<Vec<_>>>()?;
+        let set = Set::new(keys.iter(), o.nulls);
+        mem.try_grow(set.bytes())?;
+        wanted.fill(set)?;
+    }
+    let parts = (0..PARTS).map(|_| Ok(Mutex::new(Table::new(&what, PARTS.ilog2())?))).collect::<Result<_>>()?;
+    let texts = what.schema.field(0).data_type().is_string().then(Texts::new);
+    let shared = Arc::new(Shared { what, texts, parts, mem });
+    let mut tasks = JoinSet::new();
+    for p in 0..plan.output_partitioning().partition_count() {
+        tasks.spawn(shared.clone().read(plan.execute(p, ctx.clone())?));
+    }
+    while let Some(r) = tasks.join_next().await {
+        r.map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
+    }
+    let Ok(Shared { what, texts, parts, mem }) = Arc::try_unwrap(shared).map_err(|_| ()) else {
+        return datafusion::common::internal_err!("grouping is still running");
+    };
+    let mut tasks = JoinSet::new();
+    let texts = texts.map(Arc::new);
+    for (p, t) in parts.into_iter().enumerate() {
+        let (what, wanted, texts) = (what.clone(), wanted.clone(), texts.clone());
+        tasks.spawn(async move {
+            let mut t = t.into_inner().unwrap();
+            let rows = t.index.keys.len();
+            let keys = t.keys();
+            let keys: ArrayRef = if let Some(t) = texts { Arc::new(t.texts(&keys)) } else { Arc::new(keys) };
+            let mut cols: Vec<ArrayRef> = vec![cast(&keys, what.schema.field(0).data_type())?];
+            for a in &mut t.totals {
+                if what.round == Round::First {
+                    cols.extend(a.state(EmitTo::All)?);
+                } else {
+                    cols.push(a.evaluate(EmitTo::All)?);
+                }
+            }
+            let b = RecordBatch::try_new_with_options(
+                what.schema.clone(),
+                cols,
+                &RecordBatchOptions::new().with_row_count(Some(rows)),
+            )?;
+            let cols = wanted.iter().map(|i| what.out[*i].evaluate(&b)?.into_array(rows)).collect::<Result<_>>()?;
+            Ok::<_, DataFusionError>((p, t.index, cols, rows))
+        });
+    }
+    let mut done = vec![];
+    while let Some(r) = tasks.join_next().await {
+        done.push(r.map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??);
+    }
+    done.sort_by_key(|d| d.0);
+    let mut g = Groups { texts, index: vec![], cols: vec![], rows: vec![], texts_of: vec![], first, mem };
+    for (_, i, c, n) in done {
+        g.index.push(i);
+        g.cols.push(c);
+        g.rows.push(n);
+    }
+    for (c, t) in kinds.iter().enumerate() {
+        let DataType::Dictionary(_, text) = t else {
+            g.texts_of.push(None);
+            continue;
+        };
+        let from: Vec<&dyn Array> = g.cols.iter().map(|p| p[c].as_ref()).collect();
+        let all = cast(&concat(&from)?, text)?;
+        g.mem.try_grow(all.get_array_memory_size())?;
+        let starts = g.rows.iter().scan(0, |at, n| Some(std::mem::replace(at, *at + n))).collect();
+        g.texts_of.push(Some((all, starts)));
+    }
+    Ok(g)
+}
+
+/// The rows that look their groups up.
+#[derive(Debug, Clone)]
+pub struct Outer {
+    pub plan: Plan,
+    pub key: Phys,
+    /// Whether a missing key finds the group of missing keys.
+    pub nulls: bool,
+    /// Whether a row without a group is dropped.
+    pub inner: bool,
+    /// Set when these rows are few. They are read first, and only the rows with their keys after that.
+    pub first: Option<Wanted>,
+}
+
+impl Outer {
+    /// `left` and the length of `groups.cols` say which columns of either side are wanted.
+    fn join(
+        &self,
+        b: &RecordBatch,
+        g: &Groups,
+        left: &[usize],
+        types: &[DataType],
+        seen: &mut Seen,
+    ) -> Result<(Vec<ArrayRef>, usize)> {
+        let keys = self.key.evaluate(b)?.into_array(b.num_rows())?;
+        let keys = numbers(&keys, |a| g.texts.as_ref().map(|t| t.column(a, seen, false)))?;
+        let mut at: Vec<(usize, usize)> = Vec::with_capacity(keys.len());
+        let null = if self.nulls { g.index[0].null } else { NONE };
+        for from in (0..keys.len()).step_by(AHEAD) {
+            let here = from..keys.len().min(from + AHEAD);
+            let mut slots = [(0, 0); AHEAD];
+            for (s, k) in slots.iter_mut().zip(&keys.values()[here.clone()]) {
+                let p = part(k >> BLOCK);
+                *s = (p, g.index[p].slot(*k));
+            }
+            for (i, (p, slot)) in here.zip(slots) {
+                let (p, n) = if keys.is_null(i) { (0, null) } else { (p, g.index[p].find(keys.value(i), slot)) };
+                // One past the last part stands for a group that doesn't exist.
+                at.push(if n == NONE { (PARTS, 0) } else { (p, n as usize) });
+            }
+        }
+        let mut cols: Vec<ArrayRef> = left.iter().map(|i| b.column(*i).clone()).collect();
+        if self.inner && at.iter().any(|a| a.0 == PARTS) {
+            let keep: UInt32Array = (0..at.len() as u32).filter(|i| at[*i as usize].0 != PARTS).collect();
+            cols = cols.iter().map(|c| Ok(take(c, &keep, None)?)).collect::<Result<_>>()?;
+            at.retain(|a| a.0 != PARTS);
+        }
+        let there = at.iter().map(|a| a.0 != PARTS).collect::<BooleanBuffer>();
+        let there = Some(NullBuffer::new(there)).filter(|n| n.null_count() > 0);
+        for (c, t) in types.iter().enumerate() {
+            if let Some((all, starts)) = &g.texts_of[c] {
+                let code = |a: &(usize, usize)| if a.0 < PARTS { (starts[a.0] + a.1) as i32 } else { 0 };
+                let codes = Int32Array::new(at.iter().map(code).collect(), there.clone());
+                cols.push(Arc::new(Int32DictionaryArray::try_new(codes, all.clone())?));
+                continue;
+            }
+            let from: Vec<&ArrayRef> = g.cols.iter().map(|p| &p[c]).collect();
+            let whole = from.iter().all(|a| a.null_count() == 0);
+            cols.push(match (whole, t) {
+                (true, DataType::Decimal128(..)) => gather::<Decimal128Type>(&from, &at, there.clone(), t),
+                (true, DataType::Int64) => gather::<Int64Type>(&from, &at, there.clone(), t),
+                _ => {
+                    let none = new_null_array(t, 1);
+                    let from: Vec<&dyn Array> = from.iter().map(|a| a.as_ref()).chain([none.as_ref()]).collect();
+                    interleave(&from, &at)?
+                }
+            });
+        }
+        Ok((cols, at.len()))
+    }
+}
+
+/// The values at some places, for columns with nothing missing.
+fn gather<T: ArrowPrimitiveType>(
+    from: &[&ArrayRef],
+    at: &[(usize, usize)],
+    there: Option<NullBuffer>,
+    t: &DataType,
+) -> ArrayRef {
+    let from: Vec<&[T::Native]> = from.iter().map(|a| &a.as_primitive::<T>().values()[..]).collect();
+    let ahead = at.iter().skip(AHEAD / 4).map(Some).chain(std::iter::repeat(None));
+    let one = |((p, i), next): (&(usize, usize), Option<&(usize, usize)>)| {
+        if let Some((p, i)) = next
+            && *p < PARTS
+        {
+            fetch_soon(from[*p], *i);
+        }
+        if *p < PARTS { from[*p][*i] } else { T::Native::default() }
+    };
+    let values: Vec<T::Native> = at.iter().zip(ahead).map(one).collect();
+    Arc::new(PrimitiveArray::<T>::new(values.into(), there).with_data_type(t.clone()))
+}
+
+/// The groups on their way. Every partition waits for the same ones, and gets the same error if there is one, because
+/// the rows can be read only once.
+type Building = futures::future::Shared<BoxFuture<'static, Result<Arc<Groups>, Arc<DataFusionError>>>>;
+
+/// Without `outer`, gives a row for each group.
+#[derive(Debug)]
+pub struct GroupExec {
+    pub outer: Option<Outer>,
+    pub rows: Plan,
+    pub what: What,
+    /// Every column there could be: those of `outer`, then those of `what.out`.
+    /// A text column of the groups may be codes here, and is then given as such.
+    pub full: SchemaRef,
+    pub projection: Option<Vec<usize>>,
+    props: Arc<PlanProperties>,
+    groups: Arc<OnceLock<Building>>,
+}
+
+impl GroupExec {
+    fn new(
+        outer: Option<Outer>,
+        rows: Plan,
+        what: What,
+        full: SchemaRef,
+        projection: Option<Vec<usize>>,
+    ) -> Result<GroupExec> {
+        let schema = if let Some(p) = &projection { Arc::new(full.project(p)?) } else { full.clone() };
+        let from = outer.as_ref().map_or(&rows, |o| &o.plan);
+        let props = PlanProperties::new(
+            EquivalenceProperties::new(schema),
+            Partitioning::UnknownPartitioning(from.output_partitioning().partition_count()),
+            if outer.is_some() { EmissionType::Incremental } else { EmissionType::Final },
+            Boundedness::Bounded,
+        );
+        Ok(GroupExec { outer, rows, what, full, projection, props: props.into(), groups: Default::default() })
+    }
+
+    pub fn with(&self, outer: Option<Outer>, rows: Plan, full: SchemaRef) -> Result<GroupExec> {
+        GroupExec::new(outer, rows, self.what.clone(), full, self.projection.clone())
+    }
+
+    /// The wanted columns of the outer rows, and of the groups.
+    pub fn wanted(&self) -> (Vec<usize>, Vec<usize>) {
+        let split = self.outer.as_ref().map_or(0, |o| o.plan.schema().fields().len());
+        let all = || (0..self.full.fields().len()).collect();
+        let (a, b): (Vec<usize>, Vec<usize>) =
+            self.projection.clone().unwrap_or_else(all).into_iter().partition(|i| *i < split);
+        (a, b.into_iter().map(|i| i - split).collect())
+    }
+}
+
+impl EmbeddedProjection for GroupExec {
+    fn with_projection(&self, p: Option<Vec<usize>>) -> Result<Self> {
+        let p = match (&self.projection, p) {
+            (Some(old), Some(new)) => Some(new.iter().map(|i| old[*i]).collect()),
+            (old, None) => old.clone(),
+            (None, new) => new,
+        };
+        GroupExec::new(self.outer.clone(), self.rows.clone(), self.what.clone(), self.full.clone(), p)
+    }
+}
+
+impl DisplayAs for GroupExec {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        let aggs: Vec<&str> = self.what.aggs.iter().map(|a| a.name()).collect();
+        write!(f, "GroupExec: by={}, aggr=[{}]", self.what.key, aggs.join(", "))?;
+        if let Some(o) = &self.outer {
+            write!(f, ", {} on={}", if o.inner { "inner" } else { "left" }, o.key)?;
+        }
+        Ok(())
+    }
+}
+
+impl ExecutionPlan for GroupExec {
+    fn name(&self) -> &str {
+        "GroupExec"
+    }
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.props
+    }
+    fn input_distribution_requirements(&self) -> InputDistributionRequirements {
+        InputDistributionRequirements::new(vec![Distribution::UnspecifiedDistribution; self.children().len()])
+    }
+    fn children(&self) -> Vec<&Plan> {
+        self.outer.iter().map(|o| &o.plan).chain([&self.rows]).collect()
+    }
+    fn apply_expressions(&self, _: &mut dyn FnMut(&Phys) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+    fn replace_children(self: Arc<Self>, mut c: Vec<Plan>, _: ReplaceChildrenOptions) -> Result<Plan> {
+        let rows = c.pop().unwrap();
+        let outer = self.outer.clone().map(|o| Outer { plan: c.pop().unwrap(), ..o });
+        Ok(Arc::new(GroupExec::new(outer, rows, self.what.clone(), self.full.clone(), self.projection.clone())?))
+    }
+    fn with_new_children(self: Arc<Self>, c: Vec<Plan>) -> Result<Plan> {
+        self.replace_children(c, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))
+    }
+    fn try_swapping_with_projection(&self, p: &ProjectionExec) -> Result<Option<Plan>> {
+        try_embed_projection(p, self)
+    }
+    fn child_stats_requests(&self, _: Option<usize>) -> Vec<ChildStats> {
+        self.children().iter().map(|_| ChildStats::At(None)).collect()
+    }
+    fn statistics_from_inputs(&self, inputs: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
+        let mut s = Statistics::new_unknown(&self.schema());
+        if args.partition().is_none() {
+            let exact = self.outer.as_ref().is_some_and(|o| !o.inner);
+            s.num_rows = if exact { inputs[0].num_rows } else { inputs[0].num_rows.to_inexact() };
+        }
+        Ok(Arc::new(s))
+    }
+    fn execute(&self, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let (left, right) = self.wanted();
+        let (cell, rows, what) = (self.groups.clone(), self.rows.clone(), self.what.clone());
+        // Output columns come as the outer rows' and then the groups', so put them in the order asked for.
+        let split = self.full.fields().len() - what.out.len();
+        let types: Vec<DataType> = right.iter().map(|i| self.full.field(split + i).data_type().clone()).collect();
+        let mut order: Vec<usize> = vec![];
+        let (mut a, mut b) = (0, left.len());
+        for i in self.projection.clone().unwrap_or_else(|| (0..self.full.fields().len()).collect()) {
+            let next = if i < split { &mut a } else { &mut b };
+            order.push(*next);
+            *next += 1;
+        }
+        let schema = self.schema();
+        let batch = {
+            let schema = schema.clone();
+            move |cols: Vec<ArrayRef>, rows: usize| {
+                let cols = order.iter().map(|i| cols[*i].clone()).collect();
+                let rows = RecordBatchOptions::new().with_row_count(Some(rows));
+                Ok(RecordBatch::try_new_with_options(schema.clone(), cols, &rows)?)
+            }
+        };
+        let size = ctx.session_config().batch_size();
+        let of = self.props.output_partitioning().partition_count();
+        let input = self.outer.as_ref().filter(|o| o.first.is_none());
+        let input = input.map(|o| o.plan.execute(partition, ctx.clone())).transpose()?;
+        let outer = self.outer.clone();
+        let (kinds, from) = (types.clone(), self.outer.clone());
+        let out = futures::stream::once(async move {
+            let start =
+                || async move { build(from, rows, what, right, &kinds, ctx).await.map(Arc::new).map_err(Arc::new) };
+            let groups = cell.get_or_init(|| start().boxed().shared()).clone();
+            let groups = groups.await.map_err(DataFusionError::Shared)?;
+            drop(cell);
+            Ok::<_, DataFusionError>(match outer {
+                Some(outer) => {
+                    let input = input.unwrap_or_else(|| {
+                        let rows = futures::stream::iter(groups.first[partition].clone()).map(Ok);
+                        Box::pin(RecordBatchStreamAdapter::new(outer.plan.schema(), rows))
+                    });
+                    let mut seen = Seen::default();
+                    input
+                        .map(move |b| {
+                            let (cols, n) = outer.join(&b?, &groups, &left, &types, &mut seen)?;
+                            batch(cols, n)
+                        })
+                        .boxed()
+                }
+                None => {
+                    let at = (partition..PARTS).step_by(of).flat_map({
+                        let rows = groups.rows.clone();
+                        move |p| (0..rows[p]).step_by(size).map(move |i| (p, i))
+                    });
+                    let at: Vec<_> = at.collect();
+                    futures::stream::iter(at)
+                        .map(move |(p, i)| {
+                            let n = size.min(groups.rows[p] - i);
+                            batch(groups.cols[p].iter().map(|c| c.slice(i, n)).collect(), n)
+                        })
+                        .boxed()
+                }
+            })
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out.try_flatten())))
+    }
+}
+
+/// Puts [`GroupExec`] wherever it can stand in for grouping, or for grouping and then joining.
+#[derive(Debug)]
+pub struct UseGroupExec {
+    /// Act as if every table were large.
+    pub eager: bool,
+}
+
+impl PhysicalOptimizerRule for UseGroupExec {
+    fn optimize(&self, plan: Plan, _: &ConfigOptions) -> Result<Plan> {
+        total_before_following(rewrite(plan, self.eager)?, self.eager)
+    }
+    fn name(&self) -> &str {
+        "use_group_exec"
+    }
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+/// What a scan was told to leave out.
+pub fn scan_filter(p: &Plan) -> Option<Phys> {
+    let any: &dyn std::any::Any = down::<DataSourceExec>(p)?.data_source().as_ref();
+    any.downcast_ref::<FileScanConfig>()?.file_source().filter()
+}
+
+pub fn down<T: 'static>(p: &Plan) -> Option<&T> {
+    let any: &dyn std::any::Any = p.as_ref();
+    any.downcast_ref::<T>()
+}
+
+fn rewrite(plan: Plan, eager: bool) -> Result<Plan> {
+    // The best few rows by a stored column: DataFusion tells the scan which rows still have a chance, and passes
+    // their keys on to the joins below. That reads next to nothing, which grouping everything can't beat.
+    if let Some(s) = down::<SortExec>(&plan)
+        && s.fetch().is_some()
+        && down_to_scan(s.input(), &s.expr().first().expr)
+    {
+        return Ok(plan);
+    }
+    if let Some(j) = down::<HashJoinExec>(&plan)
+        && matches!(j.join_type(), JoinType::Left | JoinType::Inner)
+        && few_outer_rows(j.left(), j.right(), eager)?
+    {
+        let left = rewrite(j.left().clone(), eager)?;
+        if bottom(&left).is_some() {
+            let whole = with_children(plan.clone(), vec![left.clone(), rewrite(j.right().clone(), eager)?])?;
+            if let Some(p) = down::<HashJoinExec>(&whole).map(join).transpose()?.flatten()
+                && bottom(&p).is_some()
+            {
+                return Ok(p);
+            }
+        }
+        let wanted = Wanted::default();
+        if let [(on, key)] = j.on()
+            && on.data_type(&left.schema())? == DataType::Int64
+            && let Some(key) = key.downcast_ref::<Column>()
+            && let Some(right) = read_wanted(j.right(), key.index(), &wanted)?
+            && let Some(j) =
+                down::<HashJoinExec>(&with_children(plan.clone(), vec![left.clone(), rewrite(right, eager)?])?)
+            && let Some(p) = join(j)?
+            && let Some(g) = down::<GroupExec>(&p)
+            && let Some(o) = &g.outer
+        {
+            let outer = Outer { first: Some(wanted), ..o.clone() };
+            return Ok(Arc::new(g.with(Some(outer), g.rows.clone(), g.full.clone())?));
+        }
+        return with_children(plan.clone(), vec![left, j.right().clone()]);
+    }
+    let children = plan.children().into_iter().cloned().map(|c| rewrite(c, eager)).collect::<Result<Vec<_>>>()?;
+    let plan = if children.is_empty() { plan } else { with_children(plan, children)? };
+    if let Some(a) = down::<AggregateExec>(&plan) {
+        return Ok(group(a)?.unwrap_or(plan));
+    }
+    if let Some(j) = down::<HashJoinExec>(&plan) {
+        return Ok(join(j)?.unwrap_or(plan));
+    }
+    Ok(plan)
+}
+
+pub fn with_children(plan: Plan, children: Vec<Plan>) -> Result<Plan> {
+    datafusion::physical_plan::execution_plan::replace_children_if_necessary(plan, children)
+}
+
+/// How many rows a plan gives, as far as can be told without running it.
+pub fn row_count(p: &Plan) -> Result<Option<usize>> {
+    let s = StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new())?;
+    Ok(match s.num_rows {
+        Precision::Exact(n) | Precision::Inexact(n) => Some(n),
+        Precision::Absent => None,
+    })
+}
+
+/// With few outer rows, an ordinary join skips most of the inner ones by their keys. That takes a filter or a limit:
+/// a small table, or the distinct values of a large one, usually has every key.
+fn few_outer_rows(outer: &Plan, inner: &Plan, eager: bool) -> Result<bool> {
+    fn selects(p: &Plan) -> bool {
+        p.fetch().is_some()
+            || down::<FilterExec>(p).is_some()
+            || scan_filter(p).is_some()
+            || p.children().into_iter().any(selects)
+    }
+    if !selects(outer) {
+        return Ok(false);
+    }
+    if eager || reads_wanted(outer) {
+        return Ok(true);
+    }
+    let mut inner = inner;
+    while let Some(next) =
+        down::<ProjectionExec>(inner).map(|p| p.input()).or_else(|| down::<AggregateExec>(inner).map(|a| a.input()))
+    {
+        inner = next;
+    }
+    Ok(matches!((row_count(outer)?, row_count(inner)?), (Some(o), Some(i)) if o.saturating_mul(20) < i))
+}
+
+/// Whether some rows are already limited to the keys of a few others, so there can't be many of them.
+fn reads_wanted(p: &Plan) -> bool {
+    let test = |f: Phys| f.exists(|e| Ok(e.is::<IsWanted>())).unwrap_or(false);
+    scan_filter(p).is_some_and(test) || p.children().into_iter().next().is_some_and(reads_wanted)
+}
+
+/// Whether an expression is a stored column that reaches the scan through nothing but outer sides of joins.
+fn down_to_scan(p: &Plan, e: &Phys) -> bool {
+    let Some(c) = e.downcast_ref::<Column>() else { return false };
+    if let Some(x) = down::<ProjectionExec>(p) {
+        return down_to_scan(x.input(), &x.expr()[c.index()].expr);
+    }
+    if let Some(j) = down::<HashJoinExec>(p) {
+        return c.index() < j.left().schema().fields().len() && down_to_scan(j.left(), e);
+    }
+    if let Some(f) = down::<FilterExec>(p) {
+        return down_to_scan(f.input(), e);
+    }
+    p.children().is_empty()
+}
+
+fn group(last: &AggregateExec) -> Result<Option<Plan>> {
+    let first = match last.mode() {
+        AggregateMode::Final | AggregateMode::FinalPartitioned => match down::<AggregateExec>(last.input()) {
+            Some(a) if *a.mode() == AggregateMode::Partial => a,
+            _ => return Ok(None),
+        },
+        AggregateMode::Single | AggregateMode::SinglePartitioned => last,
+        _ => return Ok(None),
+    };
+    let by = first.group_expr();
+    let plain = first
+        .aggr_expr()
+        .iter()
+        .all(|a| !a.is_distinct() && !a.ignore_nulls() && a.order_bys().is_empty() && a.groups_accumulator_supported());
+    if !by.is_single()
+        || by.expr().len() != 1
+        || !is_key(last.schema().field(0).data_type())
+        || !plain
+        || first.filter_expr().iter().any(|f| f.is_some())
+        || last.limit_options().is_some()
+        || first.limit_options().is_some()
+    {
+        return Ok(None);
+    }
+    let schema = last.schema();
+    let out = schema.fields().iter().enumerate().map(|(i, f)| Arc::new(Column::new(f.name(), i)) as Phys).collect();
+    let what = What {
+        key: by.expr()[0].0.clone(),
+        aggs: first.aggr_expr().to_vec(),
+        round: Round::Only,
+        schema: schema.clone(),
+        out,
+    };
+    Ok(Some(Arc::new(GroupExec::new(None, first.input().clone(), what, schema, None)?)))
+}
+
+fn join(j: &HashJoinExec) -> Result<Option<Plan>> {
+    let inner = match j.join_type() {
+        JoinType::Left => false,
+        JoinType::Inner => true,
+        _ => return Ok(None),
+    };
+    let ([(left, right)], None, false) = (j.on(), j.filter(), j.contains_projection()) else { return Ok(None) };
+    let Some(mut c) = right.downcast_ref::<Column>().map(|c| c.index()) else { return Ok(None) };
+    if !is_key(&left.data_type(&j.left().schema())?) {
+        return Ok(None);
+    }
+    let nulls = j.null_equality() == NullEquality::NullEqualsNull;
+    let outer = Outer { plan: j.left().clone(), key: left.clone(), nulls, inner, first: None };
+    if let Some(what) = lookup(j.right(), c)? {
+        return Ok(Some(Arc::new(GroupExec::new(Some(outer), j.right().clone(), what, j.schema(), None)?)));
+    }
+    let (mut g, mut out) = (j.right(), None);
+    if let Some(p) = down::<ProjectionExec>(g) {
+        let Some(from) = p.expr()[c].expr.downcast_ref::<Column>() else { return Ok(None) };
+        (c, g, out) = (from.index(), p.input(), Some(p.expr().iter().map(|e| e.expr.clone()).collect()));
+    }
+    let Some(g) = down::<GroupExec>(g) else { return Ok(None) };
+    if c != 0 || g.outer.is_some() || g.projection.is_some() || !g.what.is_plain() {
+        return Ok(None);
+    }
+    let mut what = What { out: out.unwrap_or(g.what.out.clone()), ..g.what.clone() };
+    // The outer rows may be the groups themselves, one for each key in the same rows.
+    if let Some(o) = bottom(&outer.plan)
+        && o.what.is_plain()
+        && o.what.aggs.is_empty()
+        && nulls
+        && left.downcast_ref::<Column>().is_some()
+        && o.what.schema.field(0).data_type() == what.schema.field(0).data_type()
+        && same::rows(&o.rows) == same::rows(&g.rows)
+        && same::value(&o.what.key, &o.rows) == same::value(&what.key, &g.rows)
+    {
+        what.out.insert(0, Arc::new(Column::new(what.schema.field(0).name(), 0)));
+        let whole = Arc::new(GroupExec::new(None, g.rows.clone(), what, j.schema(), None)?);
+        return replace_bottom(&outer.plan, whole).map(Some);
+    }
+    Ok(Some(Arc::new(GroupExec::new(Some(outer), g.rows.clone(), what, j.schema(), None)?)))
+}
+
+/// What a plan sorts or filters, if that is groups by themselves.
+fn bottom(p: &Plan) -> Option<&GroupExec> {
+    match down::<GroupExec>(p) {
+        Some(g) => Some(g).filter(|g| g.outer.is_none() && g.projection.is_none()),
+        None => keeps_columns(p).and_then(bottom),
+    }
+}
+fn replace_bottom(p: &Plan, new: Plan) -> Result<Plan> {
+    match keeps_columns(p) {
+        Some(next) => with_children(p.clone(), vec![replace_bottom(next, new)?]),
+        None => Ok(new),
+    }
+}
+/// The input of a step that gives some of its input's rows as they are, so more columns would pass through too.
+fn keeps_columns(p: &Plan) -> Option<&Plan> {
+    down::<SortExec>(p)
+        .map(|s| s.input())
+        .or_else(|| down::<SortPreservingMergeExec>(p).map(|s| s.input()))
+        .or_else(|| down::<FilterExec>(p).filter(|f| f.projection().is_none()).map(|f| f.input()))
+}
+
+/// When rows are grouped by a field of the row they refer to, totals them by the reference first. That leaves only a
+/// row for each reference to follow. Sales by category become sales by product, then by the product's category.
+fn total_before_following(plan: Plan, eager: bool) -> Result<Plan> {
+    let children =
+        plan.children().into_iter().cloned().map(|c| total_before_following(c, eager)).collect::<Result<Vec<_>>>()?;
+    let plan = if children.is_empty() { plan } else { with_children(plan, children)? };
+    let Some(g) = down::<GroupExec>(&plan).filter(|g| g.what.round == Round::Only) else { return Ok(plan) };
+    Ok(two_rounds(g, eager)?.unwrap_or(plan))
+}
+
+fn two_rounds(g: &GroupExec, eager: bool) -> Result<Option<Plan>> {
+    let Some(p) = down::<ProjectionExec>(&g.rows) else { return Ok(None) };
+    let Some(f) = down::<GroupExec>(p.input()).filter(|f| f.projection.is_none()) else { return Ok(None) };
+    let Some(o) = f.outer.as_ref().filter(|o| o.first.is_none()) else { return Ok(None) };
+    let split = o.plan.schema().fields().len();
+    let from = |i: usize| p.expr()[i].expr.downcast_ref::<Column>().map(|c| c.index());
+    let Some(key) = column(&g.what.key).and_then(from).filter(|i| *i >= split) else { return Ok(None) };
+    let few = matches!((row_count(&f.rows)?, row_count(&o.plan)?), (Some(a), Some(b)) if a.saturating_mul(20) < b);
+    if !few && !eager {
+        return Ok(None);
+    }
+    // The rows as they were, without what comes from following the reference, and then the reference itself.
+    let mut exprs = vec![];
+    for (i, e) in p.expr().iter().enumerate() {
+        let theirs = e.expr.exists(|x| Ok(column(x).is_some_and(|c| c >= split)))?;
+        if theirs && g.what.aggs.iter().any(|a| a.expressions().iter().any(|e| uses(e, i))) {
+            return Ok(None);
+        }
+        let none = || Ok::<_, DataFusionError>(lit(ScalarValue::try_from(p.schema().field(i).data_type())?));
+        let expr = if theirs { none()? } else { e.expr.clone() };
+        exprs.push(ProjectionExpr { expr, alias: e.alias.clone() });
+    }
+    let reference = exprs.len();
+    exprs.push(ProjectionExpr { expr: o.key.clone(), alias: "#to".into() });
+    let rows: Plan = Arc::new(ProjectionExec::try_new(exprs, o.plan.clone())?);
+    let mut fields = vec![Arc::new(rows.schema().field(reference).clone())];
+    for (i, a) in g.what.aggs.iter().enumerate() {
+        for (j, s) in a.state_fields()?.iter().enumerate() {
+            fields.push(Arc::new(s.as_ref().clone().with_name(format!("#{i}.{j}")).with_nullable(true)));
+        }
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let same = |s: &SchemaRef| {
+        s.fields().iter().enumerate().map(|(i, f)| Arc::new(Column::new(f.name(), i)) as Phys).collect()
+    };
+    let to = Arc::new(Column::new("#to", reference));
+    let first =
+        What { key: to, aggs: g.what.aggs.clone(), round: Round::First, out: same(&schema), schema: schema.clone() };
+    let first = Arc::new(GroupExec::new(None, rows, first, schema.clone(), None)?);
+    // Follow the reference from there, keeping only the new key and the states.
+    let wide = schema.fields().len();
+    let full: Vec<_> = schema.fields().iter().chain(&f.full.fields()[split..]).cloned().collect();
+    let outer = Outer { plan: first, key: Arc::new(Column::new("#to", 0)), ..o.clone() };
+    let keep = [key - split + wide].into_iter().chain(1..wide).collect();
+    let followed =
+        GroupExec::new(Some(outer), f.rows.clone(), f.what.clone(), Arc::new(Schema::new(full)), Some(keep))?;
+    let key = Arc::new(Column::new(followed.schema().field(0).name(), 0));
+    let second = What { key, round: Round::Second, ..g.what.clone() };
+    let new = GroupExec::new(g.outer.clone(), Arc::new(followed), second, g.full.clone(), g.projection.clone())?;
+    Ok(Some(Arc::new(new)))
+}
+
+/// Treats a table as groups of one row, when column `c` is its key.
+fn lookup(table: &Plan, c: usize) -> Result<Option<What>> {
+    let mut below = table;
+    while let Some(next) =
+        down::<ProjectionExec>(below).map(|p| p.input()).or_else(|| down::<FilterExec>(below).map(|f| f.input()))
+    {
+        below = next;
+    }
+    let schema = table.schema();
+    if !is_unique(schema.field(c)) || !is_key(schema.field(c).data_type()) || !below.children().is_empty() {
+        return Ok(None);
+    }
+    let rest: Vec<usize> = (0..schema.fields().len()).filter(|i| *i != c).collect();
+    let aggs = rest.iter().map(|i| only(&schema, *i)).collect::<Result<_>>()?;
+    let order: Vec<usize> = [c].into_iter().chain(rest).collect();
+    let at = |i: usize| order.iter().position(|x| *x == i).unwrap();
+    let name = |i: usize| schema.field(i).name();
+    let out = (0..order.len()).map(|i| Arc::new(Column::new(name(i), at(i))) as Phys).collect();
+    let key = Arc::new(Column::new(name(c), c));
+    Ok(Some(What { key, aggs, round: Round::Only, schema: Arc::new(schema.project(&order)?), out }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_get_the_same_number_every_time() {
+        // Close together, far apart, and a mix that starts dense and has to switch.
+        let close = (0..100_000).map(|i| i * 7 % 100_000 - 5_000).collect::<Vec<i64>>();
+        let far = (0..100_000).map(|i| mix(i % 60_000) as i64).collect();
+        let mixed = close.iter().copied().chain((0..50_000).map(|i| i << 40)).chain([i64::MIN, i64::MAX]).collect();
+        for (keys, sparse) in [(close, false), (far, true), (mixed, true)] {
+            let mut index = Index::new(0);
+            let mut want = std::collections::HashMap::new();
+            for k in keys.chunks(AHEAD) {
+                let mut got = vec![];
+                index.number(k, &mut got);
+                for (k, got) in k.iter().zip(got) {
+                    let next = want.len();
+                    assert_eq!(got, *want.entry(*k).or_insert(next));
+                }
+            }
+            assert_eq!(index.sparse.is_some(), sparse);
+            assert!(want.iter().all(|(k, n)| index.find(*k, index.slot(*k)) as usize == *n));
+            assert_eq!(index.find(123_456_789, index.slot(123_456_789)), NONE);
+        }
+    }
+}

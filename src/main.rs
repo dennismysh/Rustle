@@ -22,6 +22,10 @@ fn usage(m: impl std::fmt::Display) -> Error {
     Error::Data(format!("{m}; run `rustle --help` for the options"))
 }
 
+/// Joins and grouping allocate a lot from several threads at once, which the system's allocator is slow at.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn read(p: &Path) -> Result<String> {
     std::fs::read_to_string(p).map_err(|e| Error::Data(format!("can't read {}: {e}", p.display())))
 }
