@@ -191,6 +191,50 @@ fn mistakes_are_explained() {
     }
 }
 
+#[test]
+fn totals_count_each_value_once() {
+    let shop = std::fs::read_to_string("examples/shop/schema.rustle").unwrap();
+    let items = "orders | with fee = 5 | flatten items as i";
+    let refused = [
+        // `flatten` repeats what was there before it
+        (format!("{items} | sum(fee)"), "`fee` repeats for each `i`"),
+        (format!("{items} | avg(fee)"), "`fee` repeats for each `i`"),
+        (format!("{items} | sum(i.qty * i.price - fee)"), "`fee` repeats for each `i`"),
+        (format!("{items} | with double = fee * 2 | sum(double)"), "`double` repeats for each `i`"),
+        (format!("{items} | select {{ id, i, f: fee }} | sum(f)"), "`f` repeats for each `i`"),
+        (format!("{items} | group i.product as p | select {{ p, s: rows | sum(fee) }}"), "`fee` repeats for each `i`"),
+        (format!("{items} | sort id, i.line | scan t = 0 then t + fee"), "`fee` repeats for each `i`"),
+        (format!("{items} | sum(total(this))"), "`items` repeats for each `i`"),
+        (format!("{items} | select {{ id, line: i.line, fee }} | distinct | sum(fee)"), "`fee` repeats for each `i`"),
+        // two lists side by side repeat each other
+        ("orders | flatten items as i | flatten this.payments as p | sum(p.amount)".into(), "`p.amount`"),
+        ("orders | flatten items as i | flatten this.payments as p | sum(i.qty)".into(), "`i.qty` repeats"),
+        // several rows can point at one
+        ("order_items | sum(total(order))".into(), "shared by every row with the same `order`"),
+        ("orders as o | select { id, x: items | sum(total(o)) }".into(), "same in every row"),
+    ];
+    for (q, want) in refused {
+        let e = compile(&format!("{shop}{q}")).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.starts_with("type error") && e.contains(want), "{q}\n  said: {e}\n  want: {want}");
+    }
+    let fine = [
+        format!("{items} | sum(repeated(fee))"),
+        format!("{items} | sum(i.qty * fee)"),
+        format!("{items} | max(fee)"),
+        format!("{items} | sum(i.qty)"),
+        format!("{items} | sum(1)"),
+        format!("{items} | select {{ id, fee }} | distinct | sum(fee)"),
+        format!("{items} | group id as o | select {{ o, fee: rows | max(fee) }} | sum(fee ?? 0)"),
+        "order_items | select { order, t: total(order) } | distinct | sum(t)".into(),
+        "order_items | group order | select { order, t: total(order) } | sum(t)".into(),
+        "orders | flatten customer as c | sum(total(this))".into(),
+        "customers | sum(this.orders | sum(total(this)))".into(),
+    ];
+    for q in fine {
+        assert!(compile(&format!("{shop}{q}")).is_ok(), "{q}: {:?}", compile(&format!("{shop}{q}")).err());
+    }
+}
+
 #[tokio::test]
 async fn joins_and_sorts_finish_in_little_memory() {
     let n = 200_000i64;
@@ -201,7 +245,7 @@ async fn joins_and_sorts_finish_in_little_memory() {
     let d = folder("memory", &[("t.csv", &a)]);
     let src = "table t { key id: Id  ref: t  x: Int  back: many t via ref }\n";
     for q in [
-        "t | select { id, y: ref.x, s: back | sum(x) } | sum(y + s)",
+        "t | select { id, y: ref.x, s: back | sum(x) } | sum(repeated(y) + s)",
         "t | sort x desc | scan r = 0 then r + x | max(r)",
     ] {
         let full =

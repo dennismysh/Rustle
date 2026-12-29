@@ -1280,6 +1280,7 @@ impl Planner<'_> {
                     }
                 }
             }
+            Core::Func(Func::Repeated, args) => self.ev(&args[0])?,
             Core::Func(func, args) => {
                 let a = args.iter().map(|x| self.scalar(x)).collect::<R<Vec<_>>>()?;
                 if let Func::Divide(scale) = func {
@@ -1298,7 +1299,7 @@ impl Planner<'_> {
                     Func::Contains => (sf::contains(x(0), x(1)), DataType::Boolean),
                     Func::StartsWith => (sf::starts_with(x(0), x(1)), DataType::Boolean),
                     Func::EndsWith => (sf::ends_with(x(0), x(1)), DataType::Boolean),
-                    Func::Divide(_) => unreachable!("returned above"),
+                    Func::Divide(_) | Func::Repeated => unreachable!("returned above"),
                 };
                 let s = Scalar { e, dt, tag: Tag::Plain, risky };
                 if s.dt == DataType::Utf8 { s.cast_to_text().into() } else { s.into() }

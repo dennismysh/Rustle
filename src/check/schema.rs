@@ -107,9 +107,15 @@ impl Schema {
         Ok(match t {
             TypeExpr::Option(t) => self.ty(t)?.opt(),
             TypeExpr::Set(t) => Ty::set(self.ty(t)?, []),
-            TypeExpr::List(t) => {
-                Coll { list: true, elem: self.ty(t)?, keys: Default::default(), det: None, via: None }.into()
+            TypeExpr::List(t) => Coll {
+                list: true,
+                elem: self.ty(t)?,
+                keys: Default::default(),
+                det: None,
+                via: None,
+                repeats: Default::default(),
             }
+            .into(),
             TypeExpr::Record(fs, _) => Ty::Record(Record {
                 fields: fs.iter().map(|(n, t)| Ok((n.clone(), self.ty(t)?))).collect::<Result<_>>()?,
                 virt: Fields::new(),
@@ -148,6 +154,7 @@ impl Schema {
                         keys: [self.table(of)?.key_set()].into(),
                         det: Some(t.key_set()),
                         via: Some((via.clone(), t.key[0].clone())),
+                        repeats: Default::default(),
                     };
                     r.fields.push((f.clone(), many.into()));
                     r.virt.insert(f.clone());

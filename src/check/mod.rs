@@ -1,9 +1,12 @@
 //! Name resolution, types and key tracking. Turns a parsed program into core.
+mod repeat;
 mod schema;
 mod types;
 
 pub use schema::{Schema, Table};
 pub use types::{Coll, Fields, Record, Ty};
+
+use repeat::{Finder, Repeats, Source};
 
 use crate::core::{Core, Expand, Func, Slot};
 use crate::error::{Error, Pos, Result};
@@ -471,6 +474,10 @@ impl Checker<'_> {
                 cs.pop();
                 (Ty::Decimal.opt(), Func::Divide(digits))
             }
+            ("repeated", [a]) => {
+                self.number(a, args[0].pos, "`repeated`")?;
+                (a.clone(), Func::Repeated)
+            }
             ("month", [Ty::Date]) => (Ty::Date, Func::Month),
             ("year", [Ty::Date]) => (Ty::Date, Func::Year),
             ("lower", [Ty::Text]) => (Ty::Text, Func::Lower),
@@ -620,6 +627,11 @@ impl Checker<'_> {
             }
             Ok(())
         };
+        let once = |s: Source, pos: Pos| {
+            let Source::Shared(what, r) = s else { return Ok(()) };
+            let fix = "add it up where each value stands once, or wrap it in `repeated(...)` if you mean this";
+            err(pos, format!("`{word}` would count a value more than once: {what} {}; {fix}", r.why))
+        };
         let must_be_set = || {
             if k.list { err(pos, format!("`{word}` needs a set, not a list")) } else { Ok(()) }
         };
@@ -642,7 +654,8 @@ impl Checker<'_> {
                 need_rec()?;
                 let (u, x, _) = self.expr(e, &inner)?;
                 ends_in(n, &u)?;
-                Ok((like(ext(n, u)?), Core::With(src, row, n.clone(), x.into())))
+                let repeats = Finder::new(row, &k).extended(n, &x);
+                Ok((Coll { elem: ext(n, u)?, repeats, ..k.clone() }.into(), Core::With(src, row, n.clone(), x.into())))
             }
             StageKind::Select(fs) => {
                 need_rec()?;
@@ -669,7 +682,12 @@ impl Checker<'_> {
                 let keys: std::collections::BTreeSet<Fields> = k.keys.iter().filter_map(all).collect();
                 let mut r = Record::default();
                 let mut cs = vec![];
+                let mut repeats = Repeats::new();
                 for (n, u, x, _) in &out {
+                    for (p, mut r) in Finder::new(row, &k).field(n, x) {
+                        r.by = r.by.and_then(|by| all(&by));
+                        repeats.insert(p, r);
+                    }
                     let mut u = u.clone();
                     if let Ty::Coll(c) = &mut u {
                         c.via = c.via.take().and_then(|(a, b)| Some((a, moved(&b)?)));
@@ -679,7 +697,7 @@ impl Checker<'_> {
                     cs.push((n.clone(), x.clone()));
                 }
                 let det = if keys.is_empty() { None } else { k.det.clone() };
-                let t = Coll { list: k.list, elem: Ty::Record(r), keys, det, via: None };
+                let t = Coll { list: k.list, elem: Ty::Record(r), keys, det, via: None, repeats };
                 Ok((t.into(), Core::Select(src, row, cs)))
             }
             StageKind::Group(e, n) => {
@@ -698,11 +716,12 @@ impl Checker<'_> {
                 must_be_set()?;
                 need_rec()?;
                 let (u, x, _) = self.expr(e, &inner)?;
-                let core = |opt| Core::Flatten(src, row, x.into(), n.clone(), opt);
+                let core = |x: Core, opt| Core::Flatten(src, row, x.into(), n.clone(), opt);
                 match u {
                     Ty::Option(u) => {
                         let elem = ext(n, *u)?;
-                        Ok((Coll { elem, det: None, via: None, ..k.clone() }.into(), core(true)))
+                        let repeats = Finder::new(row, &k).extended(n, &x);
+                        Ok((Coll { elem, det: None, via: None, repeats, ..k.clone() }.into(), core(x, true)))
                     }
                     Ty::Coll(u) => {
                         let mut keys = std::collections::BTreeSet::new();
@@ -725,7 +744,9 @@ impl Checker<'_> {
                                 keys.insert(c);
                             }
                         }
-                        Ok((Ty::set(ext(n, u.elem)?, keys), core(false)))
+                        let repeats = Finder::new(row, &k).flattened(n, &x, &u, &need_rec()?.fields);
+                        let elem = ext(n, u.elem)?;
+                        Ok((Coll { list: false, elem, keys, det: None, via: None, repeats }.into(), core(x, false)))
                     }
                     u => err(e.pos, format!("`flatten` needs a set, list or option, found `{u}`")),
                 }
@@ -757,8 +778,9 @@ impl Checker<'_> {
                 let mut c = k.clone();
                 match &rec {
                     Some(r) => {
-                        c.keys
-                            .insert(r.fields.iter().filter(|f| !r.virt.contains(&f.0)).map(|f| f.0.clone()).collect());
+                        let real: Vec<_> = r.fields.iter().map(|f| &f.0).filter(|f| !r.virt.contains(*f)).collect();
+                        c.repeats = repeat::distinct(&c.repeats, &real);
+                        c.keys.insert(real.into_iter().cloned().collect());
                     }
                     None => {
                         c.keys.insert([String::new()].into());
@@ -773,7 +795,14 @@ impl Checker<'_> {
                 if !self.schema.same(&me, &u) {
                     return err(pos, format!("`{word}` needs two sets of the same type, found `{me}` and `{u}`"));
                 }
-                let t = if *op == SetOp::Union { Ty::set(k.elem.clone(), []) } else { me };
+                let t = match (op, u) {
+                    (SetOp::Union, Ty::Coll(u)) => {
+                        let mut repeats = k.repeats.clone();
+                        repeats.extend(u.repeats);
+                        Coll { keys: Default::default(), det: None, via: None, repeats, ..k.clone() }.into()
+                    }
+                    _ => me,
+                };
                 Ok((t, Core::Set(*op, src, x.into())))
             }
             StageKind::Sort(keys) => {
@@ -799,7 +828,10 @@ impl Checker<'_> {
             }
             StageKind::Lag(n) => {
                 must_be_list()?;
-                Ok((like(ext(n, k.elem.clone().opt())?), Core::Lag(src, n.clone())))
+                let mut c = k.clone();
+                c.elem = ext(n, k.elem.clone().opt())?;
+                c.repeats.extend(k.repeats.iter().map(|(p, r)| (join_path(n, p), r.clone())));
+                Ok((c.into(), Core::Lag(src, n.clone())))
             }
             StageKind::Scan(n, a, e) => {
                 must_be_list()?;
@@ -817,6 +849,7 @@ impl Checker<'_> {
                     };
                     (acc, step) = (j, x);
                 }
+                once(Finder::new(row, &k).added(&step, s), e.pos)?;
                 Ok((like(ext(n, acc)?), Core::Scan(src, row, s, n.clone(), start.into(), step.into())))
             }
             StageKind::Agg(a, e) => {
@@ -835,6 +868,7 @@ impl Checker<'_> {
                     }
                     Agg::Sum | Agg::Avg => {
                         self.number(&u, e.pos, &format!("`{word}`"))?;
+                        once(Finder::new(row, &k).source(&x), e.pos)?;
                         if *a == Agg::Sum { u } else { Ty::Decimal.opt() }
                     }
                     _ => {

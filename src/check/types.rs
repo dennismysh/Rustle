@@ -1,3 +1,4 @@
+use super::repeat::Repeats;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -42,6 +43,8 @@ pub struct Coll {
     pub det: Option<Fields>,
     /// A path in the element, and the path in the enclosing row it always equals.
     pub via: Option<(String, String)>,
+    /// Fields whose value can stand in several elements, so a total would count it more than once.
+    pub repeats: Repeats,
 }
 
 impl Ty {
@@ -49,7 +52,8 @@ impl Ty {
         Ty::Option(Box::new(self))
     }
     pub fn set(elem: Ty, keys: impl IntoIterator<Item = Fields>) -> Ty {
-        Coll { list: false, elem, keys: keys.into_iter().collect(), det: None, via: None }.into()
+        Coll { list: false, elem, keys: keys.into_iter().collect(), det: None, via: None, repeats: Repeats::new() }
+            .into()
     }
     pub fn is_num(&self) -> bool {
         matches!(self, Ty::Int | Ty::Decimal)
