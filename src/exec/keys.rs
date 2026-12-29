@@ -5,6 +5,7 @@
 //! keys count up from one, so a bit for each number in the range answers the same question in one step.
 use super::codes::{column, with_filter};
 use super::group::{Phys, Plan, down, mix, with_children};
+use crate::store::scan::RemoteExec;
 use datafusion::arrow::array::*;
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::datatypes::*;
@@ -94,6 +95,10 @@ impl Set {
         let ends = (all.iter().min().copied().unwrap_or(0), all.iter().max().copied().unwrap_or(0));
         Set { numbers: Numbers::new(&all), ends, all, null }
     }
+    /// The keys, and whether a missing one is wanted.
+    pub fn list(&self) -> (&[i64], bool) {
+        (&self.all, self.null)
+    }
     pub fn bytes(&self) -> usize {
         self.numbers.bytes() + self.all.len() * 8
     }
@@ -111,6 +116,9 @@ pub struct Place {
 pub type Wanted = Arc<Place>;
 
 impl Place {
+    pub fn keys(&self) -> Option<&Set> {
+        self.set.get()
+    }
     pub fn fill(&self, set: Set) -> Result<()> {
         for (key, schema, filter) in self.ends.lock().unwrap().iter().filter(|_| !set.null) {
             let end = |op, x: i64| Arc::new(BinaryExpr::new(key.clone(), op, lit(x))) as Phys;
@@ -213,6 +221,9 @@ pub fn read_wanted(p: &Plan, i: usize, wanted: &Wanted) -> Result<Option<Plan>> 
         && i < j.left().schema().fields().len()
     {
         return first_child(p, i, wanted);
+    }
+    if let Some(r) = down::<RemoteExec>(p) {
+        return Ok(r.with_wanted(i, wanted).map(|r| Arc::new(r) as Plan));
     }
     if p.children().is_empty() && *p.schema().field(i).data_type() == DataType::Int64 {
         return with_filter(p, i, |key, schema| wanted.test(key, schema));

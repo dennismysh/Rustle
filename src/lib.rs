@@ -22,10 +22,10 @@ use syntax::ast::Lit;
 
 pub use exec::Options;
 
-/// A folder of files to query.
+/// Folders of files and databases to query.
 pub struct Database {
     engine: exec::Engine,
-    dir: PathBuf,
+    places: Vec<PathBuf>,
     /// Look for repeated keys, missing values and broken references before the first query.
     pub check: bool,
 }
@@ -36,8 +36,14 @@ pub fn compile(src: &str) -> Result<Checked> {
 }
 
 impl Database {
+    /// Opens a folder of files, or a database by its address: `postgres://`, `mysql://`, `sqlite:` or a `.db` file.
     pub fn open(dir: impl Into<PathBuf>, options: Options) -> Result<Database> {
-        Ok(Database { engine: exec::Engine::new(options)?, dir: dir.into(), check: true })
+        Ok(Database { engine: exec::Engine::new(options)?, places: vec![dir.into()], check: true })
+    }
+
+    /// Looks for tables here as well. Each table has to be in one place only.
+    pub fn also(&mut self, place: impl Into<PathBuf>) {
+        self.places.push(place.into());
     }
 
     /// Plans a query, opening the tables it needs. Parameters are given as text.
@@ -56,7 +62,7 @@ impl Database {
         if let Some(n) = params.keys().find(|n| !q.params.iter().any(|p| p.0 == **n)) {
             return Err(Error::Data(format!("this query has no parameter `{n}`")));
         }
-        let mut store = store::Store::new(&self.dir);
+        let mut store = store::Store::new(self.places.clone());
         let mut open = HashMap::new();
         loop {
             match plan::plan(&q.schema, &open, &given, &q.main, &q.ty) {

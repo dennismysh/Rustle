@@ -152,6 +152,8 @@ pub struct Table {
     /// Field, the table it lists, and that table's reference back.
     pub many: Vec<(String, String, String)>,
     pub from: Option<String>,
+    /// Fields whose stored column has another name, and that name.
+    pub columns: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]

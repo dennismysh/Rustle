@@ -1,4 +1,7 @@
 //! Opening files as tables: finding them, giving columns their Rustle types, and checking the data.
+pub mod remote;
+pub mod scan;
+
 use crate::check::{Schema, Table, Ty};
 use crate::error::{Error, Result};
 use crate::exec::Engine;
@@ -11,21 +14,37 @@ use datafusion::functions_aggregate::expr_fn as af;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::*;
 use datafusion::prelude::{CsvReadOptions, ParquetReadOptions};
+use remote::{Promises, Remote};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Where tables can be.
+enum Place {
+    Folder(PathBuf),
+    Database(Arc<Remote>),
+}
+
+/// A table as it's stored, before its columns get their Rustle types.
+#[derive(Clone)]
+struct Raw {
+    plan: LogicalPlan,
+    /// Whether everything is text, as in a CSV.
+    text: bool,
+    remote: Option<(Arc<Remote>, Arc<Promises>)>,
+}
+
 pub struct Store {
-    dir: PathBuf,
+    places: Vec<PathBuf>,
+    /// The same, once they're needed. Databases stay connected until the query is done.
+    ready: Vec<Place>,
+    raw: HashMap<String, Raw>,
     /// Types of ID columns, by table.
     ids: HashMap<String, DataType>,
 }
 
 fn col(n: &str) -> Expr {
     Expr::Column(datafusion::common::Column::from_name(n))
-}
-fn is_missing(n: &str, t: &Table) -> Error {
-    Error::Data(format!("table `{}` has no column `{n}` in its file", t.name))
 }
 fn plain(t: &Ty) -> (&Ty, bool) {
     if let Ty::Option(t) = t { (t, true) } else { (t, false) }
@@ -45,47 +64,83 @@ fn is_int(e: &Expr) -> Expr {
 }
 
 impl Store {
-    pub fn new(dir: impl Into<PathBuf>) -> Store {
-        Store { dir: dir.into(), ids: HashMap::new() }
+    pub fn new(places: Vec<PathBuf>) -> Store {
+        Store { places, ready: vec![], raw: HashMap::new(), ids: HashMap::new() }
     }
 
-    fn find(&self, t: &Table) -> Option<PathBuf> {
+    fn find(dir: &Path, t: &Table) -> Option<PathBuf> {
         if let Some(f) = &t.from {
-            return Some(self.dir.join(f)).filter(|p| p.exists());
+            return Some(dir.join(f)).filter(|p| p.exists());
         }
         ["parquet", "csv"]
             .iter()
-            .map(|x| self.dir.join(format!("{}.{x}", t.name)))
-            .chain([self.dir.join(&t.name)])
+            .map(|x| dir.join(format!("{}.{x}", t.name)))
+            .chain([dir.join(&t.name)])
             .find(|p| p.exists())
     }
 
-    /// The file as it is, with text columns for a CSV.
-    async fn raw(&self, e: &Engine, t: &Table) -> Result<(LogicalPlan, bool)> {
-        let Some(p) = self.find(t) else {
-            let name = t.from.clone().unwrap_or(format!("{}.parquet or {}.csv", t.name, t.name));
-            return Err(Error::Data(format!(
-                "no file for table `{}`: looked for {name} in {}",
-                t.name,
-                self.dir.display()
-            )));
-        };
+    /// The table as it is, if there is one.
+    async fn raw(&mut self, e: &Engine, t: &Table) -> Result<Option<Raw>> {
+        if let Some(r) = self.raw.get(&t.name) {
+            return Ok(Some(r.clone()));
+        }
+        while let Some(p) = self.places.get(self.ready.len()) {
+            self.ready.push(match p.to_str().filter(|p| remote::is_database(p)) {
+                Some(p) => Place::Database(Remote::connect(p).await?.into()),
+                None => Place::Folder(p.clone()),
+            });
+        }
+        let mut found: Option<(Raw, String)> = None;
+        for p in &self.ready {
+            let (raw, place) = match p {
+                Place::Folder(dir) => match Self::find(dir, t) {
+                    Some(p) => (Self::file(e, t, &p).await?, p.display().to_string()),
+                    None => continue,
+                },
+                Place::Database(r) => match r.table(t).await? {
+                    Some((plan, p)) => {
+                        (Raw { plan, text: false, remote: Some((r.clone(), p.into())) }, r.place.clone())
+                    }
+                    None => continue,
+                },
+            };
+            if let Some((_, before)) = found {
+                return Err(Error::Data(format!("table `{}` is in two places: {before} and {place}", t.name)));
+            }
+            found = Some((raw, place));
+        }
+        let Some((raw, _)) = found else { return Ok(None) };
+        self.raw.insert(t.name.clone(), raw.clone());
+        Ok(Some(raw))
+    }
+
+    async fn file(e: &Engine, t: &Table, p: &Path) -> Result<Raw> {
         let path = p.to_str().ok_or_else(|| Error::Data("file names must be valid text".into()))?;
-        match p.extension().and_then(|x| x.to_str()) {
+        let (plan, text) = match p.extension().and_then(|x| x.to_str()) {
             Some("csv") => {
                 let found = e.context().read_csv(path, CsvReadOptions::new().schema_infer_max_records(0)).await?;
                 let text: Vec<Field> =
                     found.schema().fields().iter().map(|f| Field::new(f.name(), DataType::Utf8, true)).collect();
                 let schema = ArrowSchema::new(text);
                 let df = e.context().read_csv(path, CsvReadOptions::new().schema(&schema)).await?;
-                Ok((df.into_unoptimized_plan(), true))
+                (df.into_unoptimized_plan(), true)
             }
-            Some("parquet") | None => Ok((
-                e.context().read_parquet(path, ParquetReadOptions::default()).await?.into_unoptimized_plan(),
-                false,
-            )),
-            _ => Err(Error::Unsupported(format!("reading {}; use a .csv or .parquet file", Path::new(path).display()))),
+            Some("parquet") | None => {
+                (e.context().read_parquet(path, ParquetReadOptions::default()).await?.into_unoptimized_plan(), false)
+            }
+            _ => return Err(Error::Unsupported(format!("reading {path}; use a .csv or .parquet file"))),
+        };
+        let has = |n: &str| plan.schema().has_column_with_unqualified_name(n);
+        let stored = || t.fields.iter().filter(|f| f.1 != Ty::Auto).map(|f| &f.0);
+        if let Some(n) = stored().find(|n| !has(t.column(n))) {
+            return Err(Error::Data(format!("table `{}` has no column `{}` in its file", t.name, t.column(n))));
         }
+        let mut raw = Raw { plan, text, remote: None };
+        if !t.columns.is_empty() {
+            let cols = stored().map(|n| col(t.column(n)).alias(n));
+            raw.plan = LogicalPlanBuilder::from(raw.plan).project(cols.collect::<Vec<_>>())?.build()?;
+        }
+        Ok(raw)
     }
 
     /// The type of a table's key column. A reference has the type of the key it points at.
@@ -104,13 +159,7 @@ impl Store {
                 name = next.clone();
                 continue;
             }
-            if self.find(t).is_none() {
-                return Ok(None);
-            }
-            let (plan, text) = self.raw(e, t).await?;
-            if !plan.schema().has_column_with_unqualified_name(key) {
-                return Err(is_missing(key, t));
-            }
+            let Some(Raw { plan, text, .. }) = self.raw(e, t).await? else { return Ok(None) };
             let dt = match ty {
                 Ty::Int | Ty::Auto => DataType::Int64,
                 Ty::Text if text || !col(key).get_type(plan.schema())?.is_string() => DataType::Utf8,
@@ -131,12 +180,20 @@ impl Store {
     /// Opens a table. Its plan has one column per stored field, named after it.
     pub async fn open(&mut self, e: &Engine, schema: &Schema, table: &str, check: bool) -> Result<Source> {
         let t = schema.table(table).unwrap();
-        let (raw, text) = self.raw(e, t).await?;
-        for (n, ty) in &t.fields {
-            if *ty != Ty::Auto && !raw.schema().has_column_with_unqualified_name(n) {
-                return Err(is_missing(n, t));
-            }
-        }
+        let Some(Raw { plan: raw, text, remote }) = self.raw(e, t).await? else {
+            let mut place = |p: &PathBuf| match p.to_str().filter(|p| remote::is_database(p)) {
+                Some(p) => remote::shown(p),
+                None => p.display().to_string(),
+            };
+            let places = self.places.iter().map(&mut place).collect::<Vec<_>>().join(" or ");
+            let files = self.ready.iter().any(|p| matches!(p, Place::Folder(_)));
+            let name = match &t.from {
+                Some(f) => f.clone(),
+                None if files => format!("{0}.parquet or {0}.csv", t.name),
+                None => t.name.clone(),
+            };
+            return Err(Error::Data(format!("no data for table `{}`: looked for {name} in {places}", t.name)));
+        };
         let widths = if text { decimal_widths(e, t, &raw).await? } else { HashMap::new() };
         let (mut cols, mut tests) = (vec![], vec![]);
         for (n, ty) in &t.fields {
@@ -162,6 +219,7 @@ impl Store {
                         c.clone().is_not_null().and(k.clone().is_null()),
                         format!("a value that isn't one of `{name}`'s cases"),
                         n,
+                        Some(schema.cases(name)),
                     ));
                     k
                 }
@@ -196,26 +254,31 @@ impl Store {
                 _ => return Err(Error::Unsupported(format!("a stored `{ty}`"))),
             };
             if !opt {
-                tests.push((c.is_null(), "nothing in a required field".into(), n));
+                tests.push((c.is_null(), "nothing in a required field".into(), n, None));
             }
             cols.push(x.alias(n));
         }
-        if check {
-            let counts = tests
-                .iter()
-                .enumerate()
-                .map(|(i, x)| Ok(count_if(x.0.clone())?.alias(format!("t{i}"))))
-                .collect::<Result<Vec<_>>>()?;
-            if !counts.is_empty() {
+        if let Some((_, p)) = &remote {
+            tests.retain(|(.., n, cases)| cases.is_some() || !p.present.contains(*n));
+        }
+        if check && !tests.is_empty() {
+            let counts = if let Some((r, _)) = &remote {
+                r.count(t, &tests.iter().map(|(.., n, cases)| (n.as_str(), *cases)).collect::<Vec<_>>()).await?
+            } else {
+                let sums = tests
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| Ok(count_if(x.0.clone())?.alias(format!("t{i}"))))
+                    .collect::<Result<Vec<_>>>()?;
                 let b = e
-                    .collect(LogicalPlanBuilder::from(raw.clone()).aggregate(Vec::<Expr>::new(), counts)?.build()?)
+                    .collect(LogicalPlanBuilder::from(raw.clone()).aggregate(Vec::<Expr>::new(), sums)?.build()?)
                     .await?;
-                for (i, (_, what, n)) in tests.iter().enumerate() {
-                    let k = number(&b, i);
-                    if k > 0 {
-                        let rows = if k == 1 { "1 row has".into() } else { format!("{k} rows have") };
-                        return Err(Error::Data(format!("`{table}.{n}`: {rows} {what}")));
-                    }
+                (0..tests.len()).map(|i| number(&b, i)).collect()
+            };
+            for (k, (_, what, n, _)) in counts.into_iter().zip(&tests) {
+                if k > 0 {
+                    let rows = if k == 1 { "1 row has".into() } else { format!("{k} rows have") };
+                    return Err(Error::Data(format!("`{table}.{n}`: {rows} {what}")));
                 }
             }
         }
@@ -238,7 +301,7 @@ impl Store {
             let schema = rows.first().map_or(schema, |b| b.schema());
             let mem = MemTable::try_new(schema, vec![rows])?;
             plan = LogicalPlanBuilder::scan(table, provider_as_source(Arc::new(mem)), None)?.build()?;
-        } else if check {
+        } else if check && !remote.is_some_and(|(_, p)| p.unique.iter().any(|u| u.iter().all(|c| t.key.contains(c)))) {
             let keys: Vec<Expr> = t.key.iter().map(|k| col(k)).collect();
             let twice = LogicalPlanBuilder::from(plan.clone())
                 .aggregate(keys, vec![af::count(lit(1i64)).alias("#n")])?
@@ -257,6 +320,13 @@ impl Store {
         Ok(Source { plan })
     }
 
+    /// Whether a database already makes sure that a reference finds its row.
+    fn promised(&self, table: &str, field: &str, to: &str, key: &str) -> bool {
+        let of = |t: &str| self.raw.get(t).and_then(|r| r.remote.as_ref());
+        let (Some((r, from)), Some((s, to))) = (of(table), of(to)) else { return false };
+        Arc::ptr_eq(r, s) && from.refers.iter().any(|x| x.0 == field && x.1 == to.id && x.2 == key)
+    }
+
     /// Every required reference between open tables has to find its row.
     pub async fn check_references(&self, e: &Engine, schema: &Schema, open: &HashMap<String, Source>) -> Result<()> {
         for (name, src) in open {
@@ -267,6 +337,9 @@ impl Store {
                     continue;
                 };
                 let key = &schema.table(to).unwrap().key[0];
+                if self.promised(name, n, to, schema.table(to).unwrap().column(key)) {
+                    continue;
+                }
                 let left = LogicalPlanBuilder::from(src.plan.clone())
                     .project(vec![col(n).alias("#from")])?
                     .filter(col("#from").is_not_null())?;

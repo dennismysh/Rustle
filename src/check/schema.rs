@@ -9,6 +9,8 @@ pub struct Table {
     pub key: Vec<String>,
     pub many: Vec<(String, String, String)>,
     pub from: Option<String>,
+    /// Fields whose stored column has another name, and that name.
+    pub columns: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -25,6 +27,11 @@ impl Table {
     pub fn key_set(&self) -> Fields {
         self.key.iter().cloned().collect()
     }
+
+    /// The name a field has where it's stored.
+    pub fn column<'a>(&'a self, field: &'a str) -> &'a str {
+        self.columns.iter().find(|c| c.0 == field).map_or(field, |c| &c.1)
+    }
 }
 
 impl Schema {
@@ -38,6 +45,7 @@ impl Schema {
                 key: t.key.clone(),
                 many: t.many.clone(),
                 from: t.from.clone(),
+                columns: t.columns.clone(),
             });
         }
         for (i, t) in d.tables.iter().enumerate() {

@@ -1,6 +1,8 @@
 """Shared by the comparison tests: random shops as files, and answers in a form that can be compared.
-PARQUET=1 writes Parquet instead of CSV, and EAGER=1 makes Rustle use the shortcuts it keeps for large tables."""
-import collections, csv, decimal, datetime as dt, json, os, random, subprocess, sys
+PARQUET=1 writes Parquet instead of CSV. DATABASE=sqlite, or the address of a Postgres or MySQL server to write to,
+puts each shop in a database there; the server's own client has to be installed. All of them start with `test_`.
+EAGER=1 makes Rustle use the shortcuts it keeps for large tables."""
+import collections, csv, decimal, datetime as dt, json, os, random, sqlite3, subprocess, sys, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal as D
 import simulator as sim
@@ -39,6 +41,7 @@ COLUMNS = dict(customers='id name email city', products='sku name category', ord
 
 def write(folder, data, columns=COLUMNS):
     os.makedirs(folder, exist_ok=True)
+    if 'DATABASE' in os.environ: PLACES[folder] = write_database(folder, data, columns); return
     if 'PARQUET' in os.environ: return write_parquet(folder, data, columns)
     for t, rows in data.items():
         with open(f'{folder}/{t}.csv', 'w', newline='') as f:
@@ -46,6 +49,47 @@ def write(folder, data, columns=COLUMNS):
             cols = columns[t].split()
             w.writerow(cols)
             w.writerows(['' if x[c] is None else x[c] for c in cols] for x in rows)
+
+
+PLACES = {}
+
+
+def write_database(folder, data, columns):
+    """Every other shop declares its keys and references, so both what a database promises and what it doesn't are tested."""
+    to = os.environ['DATABASE']
+    name, strict = f'test_{os.path.basename(folder)}', os.path.basename(folder)[-1] in '02468'
+    mysql, pg = to.startswith('mysql'), to.startswith('postgres')
+    q = '`' if mysql else '"'
+    types = dict(placed='date', price='decimal(12, 2)', amount='decimal(12, 2)' if strict or mysql else 'numeric')
+    kind = lambda c: types.get(c) or ('bigint' if c in ('order', 'customer', 'line', 'qty', 'id', 'manager', 'mentor') else 'varchar(40)')
+    value = lambda x: 'NULL' if x is None else str(x) if isinstance(x, (int, D)) else f"'{x}'"
+    keys = dict(order_items='order line'.split(), products=['sku'])
+    points = dict(orders=dict(customer='customers'), order_items=dict(order='orders', product='products'), payments=dict(order='orders'))
+    sql = [f'DROP SCHEMA IF EXISTS {name} CASCADE', f'CREATE SCHEMA {name}', f'SET search_path = {name}'] if pg else []
+    if mysql: sql = [f'DROP DATABASE IF EXISTS {name}', f'CREATE DATABASE {name}', f'USE {name}']
+    for t in sorted(data, key=lambda t: (t in points, t != 'orders')):
+        cols, key = columns[t].split(), keys.get(t, ['id'])
+        lines = [f'{q}{c}{q} {kind(c)}' + (' NOT NULL' if strict and all(x[c] is not None for x in data[t]) else '') for c in cols]
+        if strict:
+            lines.append(f"PRIMARY KEY ({', '.join(q + k + q for k in key)})")
+            for c, to_table in points.get(t, {}).items():
+                lines.append(f"FOREIGN KEY ({q}{c}{q}) REFERENCES {to_table} ({q}{keys.get(to_table, ['id'])[0]}{q})")
+        sql.append(f"CREATE TABLE {t} ({', '.join(lines)})")
+        rows = ['(' + ', '.join(value(x[c]) for c in cols) + ')' for x in data[t]]
+        if rows: sql.append(f"INSERT INTO {t} VALUES {', '.join(rows)}")
+    text = ';\n'.join(sql) + ';\n'
+    if pg:
+        subprocess.run(['psql', '-qX', '-v', 'ON_ERROR_STOP=1', to], input=text, text=True, check=True, stderr=subprocess.DEVNULL)
+        return f'{to}?options=-csearch_path%3D{name}'
+    if mysql:
+        u = urllib.parse.urlparse(to)
+        cmd = ['mysql', f'-h{u.hostname}', f'-P{u.port or 3306}', f'-u{u.username}']
+        subprocess.run(cmd, input=text, text=True, check=True, env=dict(os.environ, MYSQL_PWD=u.password or ''))
+        return to.rstrip('/') + '/' + name
+    db = sqlite3.connect(f'{folder}/shop.db')
+    db.executescript(text)
+    db.close()
+    return f'{folder}/shop.db'
 
 
 def write_parquet(folder, data, columns):
@@ -100,6 +144,8 @@ def from_json(v, t, top=False):
 
 def rust(jobs, workers=4):
     """Runs jobs through the Rust build, split over a few processes."""
+    jobs = [dict(j, data=PLACES.get(j['data'], j['data'])) for j in jobs]
+
     def part(js):
         p = subprocess.run([BATCH], input='\n'.join(map(json.dumps, js)) + '\n', capture_output=True, text=True)
         out = [json.loads(x, parse_float=D) for x in p.stdout.splitlines()]
