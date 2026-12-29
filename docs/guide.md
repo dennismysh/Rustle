@@ -1,0 +1,175 @@
+# Writing Rustle
+
+Rustle is a typed query language. It only reads. A query starts from a table and passes its rows through stages, each
+after a `|`. The schema below is used throughout.
+
+```rustle schema
+enum Status { Placed, Paid, Shipped, Cancelled }
+table customers {
+  key id: Id
+  name:   Text
+  city:   Text?                     // `?`: the value may be missing
+  orders: many orders via customer  // the rows of `orders` whose `customer` is this one
+}
+table products    { key sku: Text  name: Text  category: Text }
+table orders {
+  key id: Id
+  customer: customers?              // a reference to a row, not a number
+  placed:   Date
+  status:   Status
+  items:    many order_items via order
+}
+table order_items { key (order, line)  order: orders  line: Int  product: products  qty: Int  price: Decimal }
+```
+
+## Stages
+
+```rustle
+orders
+| where status == Paid && placed >= @2026-01-31
+| select {
+    id,
+    who: customer?.name ?? "Guest",
+    total: items | sum(qty * price)
+  }
+| sort total desc, id
+| take 10
+```
+
+| Stage | Result |
+| --- | --- |
+| `where condition` | the rows that pass |
+| `select { id, total: … }` | records with only these fields; a computed field needs a name |
+| `with total = …` | the same rows with one more field |
+| `group status` or `group month(placed) as m` | one record per value: the key, and `rows`, the set of its rows |
+| `sort a desc, b` then `take 5` or `first` | a list; `first` gives an option; both need a `sort` before them |
+| `distinct` | each value once |
+| `flatten items as i` | one row per item, with the item in `i` |
+| `a \| union b`, `minus`, `intersect` | sets of the same type |
+| `count`, `empty`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)`, `any(c)`, `all(c)` | one value |
+| `scan r = 0 then r + x` | running total over a sorted list; `lag as prev` adds the row before, as an option |
+| `expand reports as depth to 5` | the rows, the rows they lead to, and so on; it ends even on a cycle |
+
+## There are no joins
+
+Follow a reference with `.`, and a `many` field for the rows on the other side. A field is a query like any other.
+
+```rustle
+order_items | where product.category == "Coffee" | select { order, line, city: order.customer?.city }
+```
+
+```rustle
+customers | select { id, name, paid: this.orders | where status == Paid | count }
+```
+
+`orders` is both a table and a field of `customers`, so the field is written `this.orders` and the table `db.orders`.
+Rows with no match stay, with a count of 0 or an empty set. To drop them, say so: `| where !(this.orders | empty)`.
+
+Without a reference between them, name the outer row with `as` and compare:
+
+```rustle
+customers as a | select { id, neighbours: customers | where city is some && city == a.city && id != a.id | count }
+```
+
+## Totals
+
+An aggregate is a stage, so it follows the set it adds up. After `group`, that set is `rows`.
+
+```rustle
+orders
+| group status
+| select { status, n: rows | count, newest: rows | max(placed) }
+| where n > 2
+```
+
+```rustle
+order_items
+| group product.category as category
+| select {
+    category,
+    sales: rows | sum(qty * price),
+    top: rows | group product as p | select { p, sold: rows | sum(qty) } | sort sold desc | take 3
+  }
+```
+
+- Results can hold sets and lists, as `top` does. That replaces window functions such as `row_number`.
+- `where` after `group` does what `having` does.
+- A total that would count a value more than once is an error, as in `order_items | sum(order.fee)`. Add it up from the
+  table that has it once, here `orders`. Write `repeated(x)` only if counting it many times is what you mean.
+- `sum` of nothing is 0. `avg`, `min` and `max` of nothing are `none`.
+
+## Missing values
+
+There is no NULL. A value that may be missing has a type ending in `?`, and is `none` or `some(x)`.
+
+| To do | Write |
+| --- | --- |
+| Give a default | `city ?? "unknown"` |
+| Ask if it is there | `city is some`, `city is none` |
+| Read a field through it | `customer?.name`, which may be missing too |
+| Compare it | `city == some("Oslo")`, or `(city ?? "") == "Oslo"` |
+| Order by comparing it | give a default first: `(score ?? 0) > 10` |
+| Handle both cases | `match city { some(c) => upper(c), none => "?" }` |
+
+Dividing gives an option, because the divisor may be 0: `(a / b) ?? 0`.
+
+## Values
+
+| Kind | How it looks |
+| --- | --- |
+| Text | `"Oslo"`, double quotes only; `+` joins |
+| Date, Instant | `@2026-01-31`, `@2026-01-31T09:30:00Z`; `placed + 30.days`; `month(d)` and `year(d)` give its first day |
+| Enum case | `Paid`, a plain word, not text |
+| Conditions | `==`, `!=`, `<`, `&&`, `\|\|` and `!(…)`; there is no `and`, `or`, `not`, `=` |
+| Choice | `if qty > 5 then "bulk" else "single"`; `match status { Paid, Shipped => 1, Placed, Cancelled => 0 }` names all cases |
+| Functions | `divide(a, b, digits)`, `lower`, `upper`, `trim`, `contains(text, part)`, `starts_with`, `ends_with` |
+
+`in` looks for a record in a set of records: `{ c: city } in (db.customers | select { c: city })`. Following a `many`
+field is usually simpler. There is no list of values to use with `in`; write `(status == Paid || status == Shipped)`.
+
+## Parameters and names
+
+A parameter has a type and is used by its plain name. An id is only comparable with an id of the same table, so to look
+one up, take the table as the type and pass the key as the value.
+
+```rustle with buyer=1
+param buyer: customers
+param since: Date = @2020-01-01
+orders | where customer == some(buyer) && placed >= since
+```
+
+`let` names a query and `fn` a calculation. They go before the query.
+
+```rustle
+fn total(o: orders) = o.items | sum(qty * price)
+let paid = orders | where status == Paid
+paid | group month(placed) as m | select { m, sales: rows | sum(total(this)) } | sort m
+```
+
+## Indentation instead of braces
+
+`select`, `match` and `where` can be followed by an indented block. If a stage or field after a nested block could
+belong to it, close the block with `end` and its name.
+
+```rustle
+customers
+| select
+  id
+  latest: this.orders
+    | sort placed desc
+    | first
+  paid: this.orders
+    | where status == Paid
+    | select
+      id
+      placed
+  end paid
+  city
+```
+
+Braces are the safer choice when the text is generated.
+
+## When a query is refused
+
+The error has a line, a column and often a `fix` or a `corrected` query. A correction checks against the schema, but
+read it before you use it: a misspelled name was matched to the closest one that fits.

@@ -21,12 +21,11 @@ hashbrown = "0.17"
 async-trait = "0.1"
 mimalloc = "0.1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "mysql-rsa", "sqlite"] }
+serde_json = "1"
+rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
 
 [profile.dev]
 debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 opt-level = 1
-
-[dev-dependencies]
-serde_json = "1"

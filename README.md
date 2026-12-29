@@ -77,6 +77,43 @@ table orders {
   The others are, each time a query uses the table. `--no-check` skips that.
 - Times without a zone are read as UTC.
 
+## Use it from an AI assistant
+
+`rustle mcp` is a server for assistants that speak the [Model Context Protocol](https://modelcontextprotocol.io). Most
+clients take a configuration like this:
+
+```json
+{
+  "mcpServers": {
+    "shop": {
+      "command": "rustle",
+      "args": ["mcp", "--schema", "/path/to/shop.rustle", "--data", "env:SHOP"],
+      "env": { "SHOP": "postgres://reader:secret@host/shop" }
+    }
+  }
+}
+```
+
+The assistant gets five tools: `guide` (how to write Rustle), `schema`, `check`, `explain` and `run`. Without `--schema`,
+the server drafts one when it starts. It only reads, only from the tables in the schema, and gives at most 1,000 rows at
+a time. There is no time limit on a query yet. Rows that the assistant reads go to whoever runs its model, so leave out
+of the schema what it shouldn't see.
+
+**The guide** is [docs/guide.md](docs/guide.md), about 1,200 words. `rustle guide` prints it, for an assistant without MCP.
+
+**Mistakes come with a repair,** for people and for programs:
+
+```
+$ rustle check late.rustle --schema shop.rustle
+syntax error at 2:16: unexpected `=` after the query
+  fix: at 2:16, write `==` instead of `=`
+```
+
+`--json-errors` prints the same as JSON, with the `line`, `column`, `message`, `fix`, and the whole `corrected` query when
+every mistake in it could be repaired. A repair is only offered after trying it: the query has to check with it, or get
+further than before. It covers habits from SQL (`=`, `and`, `is null`, `'text'`, `limit`), misspelled names, missing
+values and layout. Where two repairs would mean different things, it offers neither.
+
 ## How it works
 
 | Folder | Job |
@@ -86,6 +123,8 @@ table orders {
 | `src/core.rs` | What a checked query means, with no trace of syntax or engine |
 | `src/plan` | Core to a DataFusion plan. Nested queries become grouped joins |
 | `src/exec` | Checked arithmetic, grouping and joining in one step, `expand`, and running within a memory limit |
+| `src/problem.rs` | Errors as data, and finding a repair that works |
+| `src/mcp.rs` | The server for AI assistants |
 | `src/store` | Opening files and database tables, checking the data, and drafting schemas |
 
 - **Overflow never wraps.** Arithmetic that doesn't fit gives NULL, which no required value can otherwise be. The
@@ -118,6 +157,7 @@ python3 tests/differential/spec_queries.py      # the spec's queries against the
 python3 tests/differential/random_queries.py    # random queries against the simulator
 python3 tests/differential/draft.py             # reads tables back through schemas from `rustle init`
 python3 tests/differential/expand.py            # recursion on random graphs, some with cycles
+python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables
 DATABASE=sqlite python3 tests/differential/random_queries.py      # the same from a database; common.py has the others
 ```

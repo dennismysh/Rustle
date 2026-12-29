@@ -179,3 +179,38 @@ pub struct Program {
     pub lets: Vec<(String, Expr)>,
     pub main: Option<Expr>,
 }
+
+impl Expr {
+    /// How deep expressions stand inside each other here. In `a + b + c`, `a` is two deep.
+    pub fn depth(&self) -> usize {
+        use ExprKind::*;
+        let most = |v: &[Expr]| v.iter().map(Expr::depth).max().unwrap_or(0);
+        1 + match &self.kind {
+            Lit(_) | Name(_) | None => 0,
+            Some(a) | Get(a, ..) | Not(a) | Neg(a) | Is(a, _) => a.depth(),
+            Method(a, _, v) => a.depth().max(most(v)),
+            Record(v) => v.iter().map(|f| f.1.depth()).max().unwrap_or(0),
+            In(a, b) | Bin(_, a, b) => a.depth().max(b.depth()),
+            If(a, b, c) => a.depth().max(b.depth()).max(c.depth()),
+            Match(a, arms) => arms.iter().map(|x| x.body.depth()).fold(a.depth(), usize::max),
+            Call(_, v) => most(v),
+            // Each stage holds the ones before it.
+            Pipe(a, _, stages) => stages.iter().fold(a.depth(), |d, s| 1 + d.max(s.kind.depth())),
+        }
+    }
+}
+
+impl StageKind {
+    fn depth(&self) -> usize {
+        use StageKind::*;
+        match self {
+            Where(a) | With(_, a) | Group(a, _) | Flatten(a, _) | Set(_, a) | Take(a) | Agg(_, Some(a)) => a.depth(),
+            Select(v) => v.iter().map(|f| f.1.depth()).max().unwrap_or(0),
+            Sort(v) => v.iter().map(|k| k.0.depth()).max().unwrap_or(0),
+            Scan(_, a, b) | Expand(a, _, Some(b)) => a.depth().max(b.depth()),
+            Expand(a, _, None) => a.depth(),
+            Call(_, v) => v.iter().map(Expr::depth).max().unwrap_or(0),
+            Distinct | First | Lag(_) | Agg(_, None) => 0,
+        }
+    }
+}

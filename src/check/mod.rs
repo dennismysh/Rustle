@@ -352,7 +352,11 @@ impl Checker<'_> {
             Op::Eq | Op::Ne | Op::Lt | Op::Gt | Op::Le | Op::Ge => {
                 if self.schema.join(&a, &b).is_none() {
                     let opt = matches!(a, Ty::Option(_)) != matches!(b, Ty::Option(_));
-                    let hint = if opt { "; wrap the value in `some(...)`" } else { "" };
+                    let hint = match op {
+                        _ if !opt => "",
+                        Op::Eq | Op::Ne => "; wrap the value in `some(...)`",
+                        _ => "; give the option a default with `??`",
+                    };
                     return err(pos, format!("cannot compare `{a}` with `{b}`{hint}"));
                 }
                 let plain = !matches!(a, Ty::Option(_) | Ty::Coll(_) | Ty::Record(_) | Ty::Row(_));

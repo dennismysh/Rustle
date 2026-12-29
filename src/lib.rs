@@ -7,20 +7,26 @@ pub mod check;
 pub mod core;
 pub mod error;
 pub mod exec;
+pub mod mcp;
 pub mod plan;
+pub mod problem;
 pub mod store;
 pub mod syntax;
 
 use check::{Checked, Schema, Ty};
 use core::Core;
 use datafusion::arrow::array::RecordBatch;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use error::{Error, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use syntax::ast::Lit;
 
 pub use exec::Options;
+pub use problem::{Problem, Program};
+
+/// A short guide to the language, for people and for AI assistants.
+pub const GUIDE: &str = include_str!("../docs/guide.md");
 
 /// Folders of files and databases to query.
 pub struct Database {
@@ -60,7 +66,7 @@ impl Database {
                 (None, Some(c)) => given.insert(n.clone(), c.clone()),
                 (None, None) if matches!(ty, Ty::Option(_)) => given.insert(n.clone(), Core::None),
                 (None, None) => {
-                    return Err(Error::Data(format!("the parameter `{n}` has no value; add `--{n} VALUE`")));
+                    return Err(Error::Data(format!("the parameter `{n}` needs a value")));
                 }
             };
         }
@@ -98,6 +104,21 @@ impl Database {
         Ok(String::from_utf8(out).expect("JSON is valid text"))
     }
 
+    /// Runs a plan for its first rows, as JSON, stopping at `rows` of them or `bytes` of text.
+    /// Also says whether there are more.
+    pub async fn first(&self, plan: LogicalPlan, rows: usize, bytes: usize) -> Result<(Vec<String>, bool)> {
+        let text = self.json(LogicalPlanBuilder::from(plan).limit(0, Some(rows + 1))?.build()?).await?;
+        let (mut out, mut size) = (vec![], 0);
+        for line in text.lines() {
+            size += line.len();
+            if out.len() == rows || size > bytes {
+                return Ok((out, true));
+            }
+            out.push(line.to_string());
+        }
+        Ok((out, false))
+    }
+
     pub async fn explain(&self, plan: LogicalPlan) -> Result<String> {
         self.engine.explain(plan).await
     }
@@ -111,7 +132,7 @@ pub fn write_json(b: &RecordBatch, out: &mut impl std::io::Write) -> Result<()> 
 
 fn parameter(schema: &Schema, name: &str, ty: &Ty, text: &str) -> Result<Core> {
     use syntax::literal::*;
-    let bad = || Error::Data(format!("`--{name}` must be a `{ty}`, not `{text}`"));
+    let bad = || Error::Data(format!("the parameter `{name}` must be a `{ty}`, not `{text}`"));
     let int = || text.parse::<i64>().ok().filter(|n| n.to_string() == text);
     let l = match ty {
         Ty::Option(t) => return Ok(Core::Some(parameter(schema, name, t, text)?.into())),

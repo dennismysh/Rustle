@@ -1,0 +1,186 @@
+//! A server for AI assistants, over the Model Context Protocol on standard input and output.
+//!
+//! An assistant can read the guide and the schema, and check, explain and run queries. Nothing here writes, and a query
+//! can only use the tables of the schema the server was started with.
+use crate::error::{Error, Result};
+use crate::{Database, GUIDE, Problem, Program};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, JsonObject, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+const ROWS: usize = 100;
+const MOST_ROWS: usize = 1000;
+/// About 25,000 tokens, more than an assistant wants to read at once.
+const BYTES: usize = 100_000;
+const LONGEST_QUERY: usize = 20_000;
+
+const INSTRUCTIONS: &str = "Rustle is a typed, read-only query language. It isn't SQL, so call `guide` once before \
+writing a query, then `schema` for the tables. `run` checks a query before it reads any data. When a query is refused, \
+the answer says where and why, often with a `corrected` query; see that it still means what you want before running it.";
+
+struct Shared {
+    db: Database,
+    schema: String,
+}
+
+#[derive(Clone)]
+struct Server(Arc<Shared>);
+
+/// Answers requests until the client hangs up.
+pub async fn serve(db: Database, schema: String) -> Result<()> {
+    if let Err(p) = Program::new(&schema, "1").compile() {
+        // The query is fine, so what is wrong is the schema.
+        return Err(p.error);
+    }
+    let broken = |e: String| Error::Engine(format!("the MCP connection failed: {e}"));
+    let server = Server(Arc::new(Shared { db, schema }));
+    let running = server.serve(rmcp::transport::stdio()).await.map_err(|e| broken(e.to_string()))?;
+    running.waiting().await.map(|_| ()).map_err(|e| broken(e.to_string()))
+}
+
+fn tools() -> Vec<Tool> {
+    let query = json!({ "type": "string", "description": "A query in Rustle, without the schema" });
+    let params = json!({
+        "type": "object",
+        "description": "Values for the query's `param`s, by name. Dates are text such as \"2026-01-31\".",
+        "additionalProperties": { "type": ["string", "number", "boolean", "null"] }
+    });
+    let limit = json!({
+        "type": "integer", "minimum": 1, "maximum": MOST_ROWS, "default": ROWS,
+        "description": "The most rows to return"
+    });
+    let tool = |name: &'static str, about: &'static str, fields: Value| {
+        let required: Vec<&str> = fields.get("query").map(|_| "query").into_iter().collect();
+        let schema = json!({
+            "type": "object", "properties": fields, "required": required, "additionalProperties": false
+        });
+        let Value::Object(schema) = schema else { unreachable!() };
+        let hints = ToolAnnotations::new().read_only(true).destructive(false).idempotent(true).open_world(false);
+        Tool::new(name, about, schema).with_annotations(hints)
+    };
+    vec![
+        tool("guide", "How to write Rustle, in about 1,200 words. Read it once before writing a query.", json!({})),
+        tool("schema", "The tables, with their fields, keys and references, as Rustle declares them.", json!({})),
+        tool(
+            "check",
+            "Checks a query without reading data. Gives the type of its result, or what is wrong and how to fix it.",
+            json!({ "query": query }),
+        ),
+        tool(
+            "explain",
+            "Shows how a query would run, including any SQL sent to a database.",
+            json!({ "query": query, "params": params }),
+        ),
+        tool(
+            "run",
+            "Checks and runs a query. Gives the first rows as JSON; `more` says whether there are others.",
+            json!({ "query": query, "params": params, "limit": limit }),
+        ),
+    ]
+}
+
+impl Shared {
+    async fn answer(&self, tool: &str, args: &JsonObject) -> std::result::Result<String, Box<Problem>> {
+        match tool {
+            "guide" => return Ok(GUIDE.into()),
+            "schema" => return Ok(self.schema.clone()),
+            _ => {}
+        }
+        let wrong = |m: &str| Box::<Problem>::from(Error::Data(m.into()));
+        let query = args.get("query").and_then(Value::as_str).ok_or_else(|| wrong("`query` must be text"))?;
+        if query.len() > LONGEST_QUERY {
+            return Err(wrong("this query is too long"));
+        }
+        let checked = Program::new(&self.schema, query).compile_guarded()?;
+        let ty = checked.ty.to_string();
+        if tool == "check" {
+            return Ok(json!({ "ok": true, "type": ty }).to_string());
+        }
+        let mut params = HashMap::new();
+        match args.get("params") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(given)) => {
+                for (n, v) in given {
+                    match v {
+                        Value::Null => continue,
+                        Value::String(s) => params.insert(n.clone(), s.clone()),
+                        v => params.insert(n.clone(), v.to_string()),
+                    };
+                }
+            }
+            Some(_) => return Err(wrong("`params` must be an object")),
+        }
+        let limit = match args.get("limit") {
+            None | Some(Value::Null) => ROWS,
+            Some(n) => match n.as_u64() {
+                Some(n) if (1..=MOST_ROWS as u64).contains(&n) => n as usize,
+                _ => return Err(wrong(&format!("`limit` must be a whole number from 1 to {MOST_ROWS}"))),
+            },
+        };
+        let plan = self.db.plan(&checked, &params).await?;
+        if tool == "explain" {
+            return Ok(self.db.explain(plan).await?);
+        }
+        let (rows, more) = self.db.first(plan, limit, BYTES).await?;
+        // Rows stay text, because reading them back would round long decimals.
+        let mut out = format!("{{\"type\":{},\"more\":{more},", json!(ty));
+        if more && rows.len() < limit {
+            let note = "cut short because the answer is long; select fewer fields, or fewer rows inside each row";
+            out += &format!("\"note\":{},", json!(note));
+        }
+        Ok(out + "\"rows\":[" + &rows.join(",\n") + "]}")
+    }
+}
+
+impl ServerHandler for Server {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("rustle", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(tools()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<CallToolResponse, ErrorData> {
+        if !tools().iter().any(|t| t.name == request.name) {
+            return Err(ErrorData::invalid_params(format!("there is no tool `{}`", request.name), None));
+        }
+        let shared = self.0.clone();
+        // A task of its own, so that a fault in one query ends neither the server nor the wait for an answer.
+        let mut work = tokio::spawn(async move {
+            let args = request.arguments.unwrap_or_default();
+            shared.answer(&request.name, &args).await
+        });
+        let done = tokio::select! {
+            r = &mut work => r,
+            _ = context.ct.cancelled() => {
+                work.abort();
+                return Err(ErrorData::internal_error("cancelled", None));
+            }
+        };
+        let r = done.unwrap_or_else(|_| Err(Error::Engine("Rustle failed on this query; that is a bug".into()).into()));
+        let result = match r {
+            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Err(p) => {
+                CallToolResult::error(vec![ContentBlock::text(json!({ "ok": false, "error": p.json() }).to_string())])
+            }
+        };
+        Ok(result.into())
+    }
+}

@@ -89,7 +89,10 @@ pub fn apply(toks: Vec<Token>) -> Result<Vec<Token>> {
                 } else {
                     shut.last().filter(|b| b.parent == i).and_then(|b| b.name.clone())
                 };
-                if shut.is_empty() || want.as_ref() != Some(&line[1].text) {
+                if shut.is_empty() {
+                    return err("no block ends here, so this `end` isn't needed".into());
+                }
+                if want.as_ref() != Some(&line[1].text) {
                     let hint = want.map_or(String::new(), |w| format!(", which is `{w}`"));
                     return err(format!("this `end` does not match the block above{hint}"));
                 }
