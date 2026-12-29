@@ -57,6 +57,14 @@ async fn overflow_stops_the_query() {
 }
 
 #[tokio::test]
+async fn a_check_on_no_rows_finds_nothing() {
+    let d = folder("no-rows", &[("days.csv", "id,day\n1,2026-01-01\n"), ("b.csv", "id,a,x\n1,1,5\n")]);
+    let schema = "table days { key id: Id  day: Date }\ntable b { key id: Id  a: days  x: Int }\n";
+    let q = "b | where a.day > @2030-01-01 | select { y: if a.day + 40.days == @2026-01-01 then x + x else x }";
+    assert_eq!(run(&d, &format!("{schema}{q}")).await, Ok(vec![]));
+}
+
+#[tokio::test]
 async fn overflow_in_rows_nobody_needs_is_ignored() {
     let d = numbers("unneeded");
     let cases = [

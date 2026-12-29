@@ -175,6 +175,10 @@ impl ScalarUDFImpl for CheckFn {
         Ok(t[0].clone())
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        // With no rows, a `CASE` answers with a single NULL that stands for none of them.
+        if args.number_rows == 0 {
+            return Ok(args.args[0].clone());
+        }
         let v = ColumnarValue::values_to_arrays(&args.args[..2])?;
         let needed = v[1].as_boolean();
         if v[0].null_count() > 0 && (0..v[0].len()).any(|i| v[0].is_null(i) && needed.is_valid(i) && needed.value(i)) {

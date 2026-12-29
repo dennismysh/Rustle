@@ -28,6 +28,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            Error::Type(p, m) if p.line == 0 => write!(f, "type error: {m}"),
             Error::Parse(p, m) => write!(f, "syntax error at {}:{}: {m}", p.line, p.col),
             Error::Type(p, m) => write!(f, "type error at {}:{}: {m}", p.line, p.col),
             Error::Unsupported(m) => write!(f, "not supported yet: {m}"),
