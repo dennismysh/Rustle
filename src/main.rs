@@ -10,6 +10,7 @@ Rustle: a typed relational query language
   rustle run QUERY.rustle [options]      run a query, printing one JSON object per row
   rustle check QUERY.rustle [options]    print the type of the result without reading data
   rustle explain QUERY.rustle [options]  print the plan DataFusion would run
+  rustle init --data PLACE               draft a schema for the tables there, to save as a .rustle file
 
   --schema FILE     read this file before the query
   --data PLACE      where the tables are (default: the query's folder); repeat it for several places
@@ -55,7 +56,7 @@ async fn go(args: Vec<String>) -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    if !matches!(command.as_str(), "run" | "check" | "explain") {
+    if !matches!(command.as_str(), "run" | "check" | "explain" | "init") {
         return Err(usage(format!("unknown command `{command}`")));
     }
     let (mut query, mut schema, mut data): (Option<PathBuf>, Option<PathBuf>, Vec<PathBuf>) = (None, None, vec![]);
@@ -87,6 +88,16 @@ async fn go(args: Vec<String>) -> Result<()> {
                 params.insert(name.replace('-', "_"), v);
             }
         }
+    }
+    if command == "init" {
+        if query.is_some() || schema.is_some() || !params.is_empty() {
+            return Err(usage("`init` only takes `--data`, `--memory` and `--threads`"));
+        }
+        let mut data = data.into_iter();
+        let mut db = Database::open(data.next().unwrap_or(".".into()), options)?;
+        data.for_each(|p| db.also(p));
+        print!("{}", db.draft().await?);
+        return Ok(());
     }
     let query = query.ok_or_else(|| usage("which query?"))?;
     let mut src = String::new();

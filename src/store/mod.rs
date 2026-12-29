@@ -1,4 +1,6 @@
 //! Opening files as tables: finding them, giving columns their Rustle types, and checking the data.
+mod draft;
+pub use draft::draft;
 pub mod remote;
 pub mod scan;
 
@@ -79,17 +81,22 @@ impl Store {
             .find(|p| p.exists())
     }
 
-    /// The table as it is, if there is one.
-    async fn raw(&mut self, e: &Engine, t: &Table) -> Result<Option<Raw>> {
-        if let Some(r) = self.raw.get(&t.name) {
-            return Ok(Some(r.clone()));
-        }
+    async fn connect(&mut self) -> Result<()> {
         while let Some(p) = self.places.get(self.ready.len()) {
             self.ready.push(match p.to_str().filter(|p| remote::is_database(p)) {
                 Some(p) => Place::Database(Remote::connect(p).await?.into()),
                 None => Place::Folder(p.clone()),
             });
         }
+        Ok(())
+    }
+
+    /// The table as it is, if there is one.
+    async fn raw(&mut self, e: &Engine, t: &Table) -> Result<Option<Raw>> {
+        if let Some(r) = self.raw.get(&t.name) {
+            return Ok(Some(r.clone()));
+        }
+        self.connect().await?;
         let mut found: Option<(Raw, String)> = None;
         for p in &self.ready {
             let (raw, place) = match p {
@@ -181,11 +188,7 @@ impl Store {
     pub async fn open(&mut self, e: &Engine, schema: &Schema, table: &str, check: bool) -> Result<Source> {
         let t = schema.table(table).unwrap();
         let Some(Raw { plan: raw, text, remote }) = self.raw(e, t).await? else {
-            let mut place = |p: &PathBuf| match p.to_str().filter(|p| remote::is_database(p)) {
-                Some(p) => remote::shown(p),
-                None => p.display().to_string(),
-            };
-            let places = self.places.iter().map(&mut place).collect::<Vec<_>>().join(" or ");
+            let places = self.places.iter().map(|p| remote::place(p)).collect::<Vec<_>>().join(" or ");
             let files = self.ready.iter().any(|p| matches!(p, Place::Folder(_)));
             let name = match &t.from {
                 Some(f) => f.clone(),

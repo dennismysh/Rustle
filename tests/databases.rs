@@ -135,3 +135,47 @@ async fn a_failed_connection_keeps_the_password_to_itself() {
         assert!(e.contains("127.0.0.1:1/x") && !e.contains("hun") && !e.contains("ter2"), "{e}");
     }
 }
+
+async fn draft(place: &Path) -> String {
+    Database::open(place, Options::default()).unwrap().draft().await.unwrap()
+}
+
+#[tokio::test]
+async fn a_draft_has_what_the_database_declares_and_what_the_data_shows() {
+    let sql = r#"
+        create table people (id integer primary key, "Full Name" text not null, boss_id int, joined datetime, photo blob);
+        insert into people values (1, 'Ann', null, '2026-01-31 09:30:00', x'00'), (2, 'Bo', 1, null, null);
+        create table visits (person_id int not null, day date not null, place_id int, primary key (person_id, day));
+        insert into visits values (1, '2026-01-01', 1), (1, '2026-01-02', 1), (2, '2026-01-01', 2), (2, '2026-01-02', 1),
+          (2, '2026-01-03', 1), (2, '2026-01-04', 9);
+        create table places (id int, name text, fee decimal(9, 2));
+        insert into places values (1, 'Durham', 1.5), (2, 'Boone', 2);
+        create table many_ (a text, b text); insert into many_ values ('x', 'y'), ('x', 'y');"#;
+    let f = database("draft", sql).await;
+    let d = draft(&f).await;
+    for want in [
+        "table people {\n  key id: Id\n  full_name: Text from \"Full Name\"\n  boss: people? from \"boss_id\"\n  joined: Instant?\n",
+        "  people: many people via boss\n",
+        "  // left out photo: holds raw bytes, which Rustle can't read\n",
+        "table visits {\n  key (person, day)\n  person: people from \"person_id\"\n  day: Date\n",
+        "  place: loose places from \"place_id\"  // 1 of 6 aren't in places\n",
+        "table places {\n  key id: Id\n  name: Text\n  fee: Decimal\n",
+        "table many_ {\n  key row: Auto  // no key found, so rows are numbered\n",
+    ] {
+        assert!(d.contains(want), "{want}\nin\n{d}");
+    }
+    let q = format!("{d}\nvisits | where place?.name == some(\"Boone\") | select {{ who: person.full_name }}");
+    assert_eq!(run(&f, &q).await.unwrap(), "{\"who\":\"Bo\"}\n");
+}
+
+#[tokio::test]
+async fn a_draft_of_files_keeps_codes_as_text() {
+    let dir = std::env::temp_dir().join(format!("rustle-{}-draft-files", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Order List.csv"), "No,zip,total,when\n1,02134,1.50,2026-01-31\n2,28202,2,2026-02-01\n")
+        .unwrap();
+    let d = draft(&dir).await;
+    let want = "table order_list {\n  key No: Int  // no two rows share one so far\n  zip: Text\n  total: Decimal\n  \
+        when: Date\n} from \"Order List.csv\"\n";
+    assert!(d.contains(want), "{d}");
+}

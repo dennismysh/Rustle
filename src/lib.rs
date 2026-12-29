@@ -46,6 +46,11 @@ impl Database {
         self.places.push(place.into());
     }
 
+    /// Drafts a schema for everything stored here, as text to save in a `.rustle` file.
+    pub async fn draft(&self) -> Result<String> {
+        store::draft(&self.engine, self.places.clone()).await
+    }
+
     /// Plans a query, opening the tables it needs. Parameters are given as text.
     pub async fn plan(&self, q: &Checked, params: &HashMap<String, String>) -> Result<LogicalPlan> {
         let mut given = HashMap::new();
