@@ -1,0 +1,2 @@
+// Distinct cities
+customers | select { city }

@@ -1,0 +1,38 @@
+// The shop used throughout the spec.
+enum Status { Placed, Paid, Shipped, Cancelled }
+table customers {
+  key id: Id
+  name:   Text
+  email:  Text?
+  city:   Text?
+  orders: many orders via customer
+}
+table products {
+  key sku:  Text
+  name:     Text
+  category: Text
+  items:    many order_items via product
+}
+table orders {
+  key id: Id
+  customer: customers?          // guest orders have none
+  placed:   Date
+  status:   Status
+  items:    many order_items via order
+  payments: many payments via order
+}
+table order_items {
+  key (order, line)
+  order:   orders
+  line:    Int
+  product: products
+  qty:     Int
+  price:   Decimal
+}
+table payments {
+  key id: Id
+  order:  orders
+  amount: Decimal
+}
+
+fn total(o: orders) = o.items | sum(qty * price)

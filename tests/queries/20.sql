@@ -1,0 +1,1 @@
+select category,sku,sold from (select *,row_number() over(partition by category order by sold desc,sku) n from (select category,sku,coalesce(sum(qty),0) sold from products left join order_items on product=sku group by sku)) where n<=3

@@ -1,0 +1,14 @@
+// Month-over-month change
+orders
+| group month(placed) as month
+| select
+  month
+  sales: rows | sum(total(this))
+| sort month
+| lag as prev
+| select
+  month
+  sales
+  change: match prev
+    some(p) => some(sales - p.sales)
+    none => none

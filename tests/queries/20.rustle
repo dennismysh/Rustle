@@ -1,0 +1,11 @@
+// Top three products in each category
+products
+| group category
+| select
+  category
+  top: rows
+    | select
+      sku
+      sold: items | sum(qty)
+    | sort sold desc
+    | take 3

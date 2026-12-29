@@ -1,0 +1,2 @@
+// Orders with the customer's name, or "Guest"
+orders | select { id, name: customer?.name ?? "Guest" }

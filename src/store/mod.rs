@@ -1,0 +1,331 @@
+//! Opening files as tables: finding them, giving columns their Rustle types, and checking the data.
+use crate::check::{Schema, Table, Ty};
+use crate::error::{Error, Result};
+use crate::exec::Engine;
+use crate::plan::Source;
+use datafusion::arrow::array::{Array, AsArray, RecordBatch};
+use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema as ArrowSchema, TimeUnit};
+use datafusion::datasource::{MemTable, provider_as_source};
+use datafusion::functions::expr_fn as sf;
+use datafusion::functions_aggregate::expr_fn as af;
+use datafusion::functions_window::expr_fn::row_number;
+use datafusion::logical_expr::*;
+use datafusion::prelude::{CsvReadOptions, ParquetReadOptions};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub struct Store {
+    dir: PathBuf,
+    /// Types of ID columns, by table.
+    ids: HashMap<String, DataType>,
+}
+
+fn col(n: &str) -> Expr {
+    Expr::Column(datafusion::common::Column::from_name(n))
+}
+fn is_missing(n: &str, t: &Table) -> Error {
+    Error::Data(format!("table `{}` has no column `{n}` in its file", t.name))
+}
+fn plain(t: &Ty) -> (&Ty, bool) {
+    if let Ty::Option(t) = t { (t, true) } else { (t, false) }
+}
+fn number(b: &[RecordBatch], c: usize) -> i64 {
+    let a = b[0].column(c).as_primitive::<Int64Type>();
+    if a.is_null(0) { 0 } else { a.value(0) }
+}
+fn count_if(e: Expr) -> Result<Expr> {
+    Ok(af::sum(when(e, lit(1i64)).otherwise(lit(0i64))?))
+}
+
+/// Text that is a whole number written the usual way, so `7` but not `007`.
+fn is_int(e: &Expr) -> Expr {
+    let again = cast(try_cast(e.clone(), DataType::Int64), DataType::Utf8);
+    binary_expr(again, Operator::IsNotDistinctFrom, e.clone())
+}
+
+impl Store {
+    pub fn new(dir: impl Into<PathBuf>) -> Store {
+        Store { dir: dir.into(), ids: HashMap::new() }
+    }
+
+    fn find(&self, t: &Table) -> Option<PathBuf> {
+        if let Some(f) = &t.from {
+            return Some(self.dir.join(f)).filter(|p| p.exists());
+        }
+        ["parquet", "csv"]
+            .iter()
+            .map(|x| self.dir.join(format!("{}.{x}", t.name)))
+            .chain([self.dir.join(&t.name)])
+            .find(|p| p.exists())
+    }
+
+    /// The file as it is, with text columns for a CSV.
+    async fn raw(&self, e: &Engine, t: &Table) -> Result<(LogicalPlan, bool)> {
+        let Some(p) = self.find(t) else {
+            let name = t.from.clone().unwrap_or(format!("{}.parquet or {}.csv", t.name, t.name));
+            return Err(Error::Data(format!(
+                "no file for table `{}`: looked for {name} in {}",
+                t.name,
+                self.dir.display()
+            )));
+        };
+        let path = p.to_str().ok_or_else(|| Error::Data("file names must be valid text".into()))?;
+        match p.extension().and_then(|x| x.to_str()) {
+            Some("csv") => {
+                let found = e.context().read_csv(path, CsvReadOptions::new().schema_infer_max_records(0)).await?;
+                let text: Vec<Field> =
+                    found.schema().fields().iter().map(|f| Field::new(f.name(), DataType::Utf8, true)).collect();
+                let schema = ArrowSchema::new(text);
+                let df = e.context().read_csv(path, CsvReadOptions::new().schema(&schema)).await?;
+                Ok((df.into_unoptimized_plan(), true))
+            }
+            Some("parquet") | None => Ok((
+                e.context().read_parquet(path, ParquetReadOptions::default()).await?.into_unoptimized_plan(),
+                false,
+            )),
+            _ => Err(Error::Unsupported(format!("reading {}; use a .csv or .parquet file", Path::new(path).display()))),
+        }
+    }
+
+    /// The type of a table's key column. A reference has the type of the key it points at.
+    async fn id_type(&mut self, e: &Engine, schema: &Schema, table: &str) -> Result<Option<DataType>> {
+        let mut name = table.to_string();
+        loop {
+            if let Some(t) = self.ids.get(&name) {
+                return Ok(Some(t.clone()));
+            }
+            let t = schema.table(&name).unwrap();
+            let key = &t.key[0];
+            let ty = &t.fields.iter().find(|f| f.0 == *key).unwrap().1;
+            if let Ty::Id(next) | Ty::Loose(next) = ty
+                && *next != name
+            {
+                name = next.clone();
+                continue;
+            }
+            if self.find(t).is_none() {
+                return Ok(None);
+            }
+            let (plan, text) = self.raw(e, t).await?;
+            if !plan.schema().has_column_with_unqualified_name(key) {
+                return Err(is_missing(key, t));
+            }
+            let dt = match ty {
+                Ty::Int | Ty::Auto => DataType::Int64,
+                Ty::Text => DataType::Utf8,
+                _ if text => {
+                    let odd = count_if(not(is_int(&col(key))))?.alias("odd");
+                    let b = e
+                        .collect(LogicalPlanBuilder::from(plan).aggregate(Vec::<Expr>::new(), vec![odd])?.build()?)
+                        .await?;
+                    if number(&b, 0) == 0 { DataType::Int64 } else { DataType::Utf8 }
+                }
+                _ => native(col(key).get_type(plan.schema())?),
+            };
+            self.ids.insert(name, dt.clone());
+            return Ok(Some(dt));
+        }
+    }
+
+    /// Opens a table. Its plan has one column per stored field, named after it.
+    pub async fn open(&mut self, e: &Engine, schema: &Schema, table: &str, check: bool) -> Result<Source> {
+        let t = schema.table(table).unwrap();
+        let (raw, text) = self.raw(e, t).await?;
+        for (n, ty) in &t.fields {
+            if *ty != Ty::Auto && !raw.schema().has_column_with_unqualified_name(n) {
+                return Err(is_missing(n, t));
+            }
+        }
+        let widths = if text { decimal_widths(e, t, &raw).await? } else { HashMap::new() };
+        let (mut cols, mut tests) = (vec![], vec![]);
+        for (n, ty) in &t.fields {
+            let (ty, opt) = plain(ty);
+            if *ty == Ty::Auto {
+                cols.push(cast(row_number(), DataType::Int64).alias(n));
+                continue;
+            }
+            let mut c = col(n);
+            if text {
+                let empty = lit("");
+                c = if *ty == Ty::Text && !opt { sf::coalesce(vec![c, empty]) } else { sf::nullif(c, empty) };
+            }
+            let from = col(n).get_type(raw.schema())?;
+            let x = match ty {
+                Ty::Enum(name) => {
+                    let mut k = case(cast(c.clone(), DataType::Utf8));
+                    for (i, x) in schema.cases(name).iter().enumerate() {
+                        k.when(lit(x.as_str()), lit(i as i32));
+                    }
+                    let k = k.end()?;
+                    tests.push((
+                        c.clone().is_not_null().and(k.clone().is_null()),
+                        format!("a value that isn't one of `{name}`'s cases"),
+                        n,
+                    ));
+                    k
+                }
+                Ty::Decimal => match (&from, widths.get(n)) {
+                    (_, Some((p, s))) => cast(c.clone(), DataType::Decimal128(*p, *s)),
+                    (DataType::Decimal128(..), _) => c.clone(),
+                    (DataType::Decimal32(p, s) | DataType::Decimal64(p, s), _) => {
+                        cast(c.clone(), DataType::Decimal128(*p, *s))
+                    }
+                    (f, _) if f.is_integer() => cast(c.clone(), DataType::Decimal128(20, 0)),
+                    (f, _) => {
+                        return Err(Error::Data(format!(
+                            "`{table}.{n}` is stored as {f}, which can't hold a Decimal exactly"
+                        )));
+                    }
+                },
+                Ty::Id(to) | Ty::Loose(to) => match self.id_type(e, schema, to).await? {
+                    Some(dt) => cast(c.clone(), dt),
+                    None => cast(c.clone(), native(from)),
+                },
+                Ty::Text => {
+                    if from.is_string() {
+                        c.clone()
+                    } else {
+                        cast(c.clone(), DataType::Utf8)
+                    }
+                }
+                Ty::Bool => cast(c.clone(), DataType::Boolean),
+                Ty::Int | Ty::Duration => cast(c.clone(), DataType::Int64),
+                Ty::Date => cast(c.clone(), DataType::Date32),
+                Ty::Instant => cast(c.clone(), DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))),
+                _ => return Err(Error::Unsupported(format!("a stored `{ty}`"))),
+            };
+            if !opt {
+                tests.push((c.is_null(), "nothing in a required field".into(), n));
+            }
+            cols.push(x.alias(n));
+        }
+        if check {
+            let counts = tests
+                .iter()
+                .enumerate()
+                .map(|(i, x)| Ok(count_if(x.0.clone())?.alias(format!("t{i}"))))
+                .collect::<Result<Vec<_>>>()?;
+            if !counts.is_empty() {
+                let b = e
+                    .collect(LogicalPlanBuilder::from(raw.clone()).aggregate(Vec::<Expr>::new(), counts)?.build()?)
+                    .await?;
+                for (i, (_, what, n)) in tests.iter().enumerate() {
+                    let k = number(&b, i);
+                    if k > 0 {
+                        let rows = if k == 1 { "1 row has".into() } else { format!("{k} rows have") };
+                        return Err(Error::Data(format!("`{table}.{n}`: {rows} {what}")));
+                    }
+                }
+            }
+        }
+        let auto = t.fields.iter().any(|f| f.1 == Ty::Auto);
+        let mut plan = LogicalPlanBuilder::from(raw);
+        if auto {
+            let rows = row_number().alias("#row");
+            plan = plan.window(vec![rows])?;
+            for (c, f) in cols.iter_mut().zip(&t.fields) {
+                if f.1 == Ty::Auto {
+                    *c = cast(col("#row"), DataType::Int64).alias(&f.0);
+                }
+            }
+        }
+        let mut plan = plan.project(cols)?.build()?;
+        if auto {
+            // Numbers given out twice could differ, so the numbered rows are kept.
+            let schema: Arc<ArrowSchema> = plan.schema().as_arrow().clone().into();
+            let rows = e.collect(plan).await?;
+            let schema = rows.first().map_or(schema, |b| b.schema());
+            let mem = MemTable::try_new(schema, vec![rows])?;
+            plan = LogicalPlanBuilder::scan(table, provider_as_source(Arc::new(mem)), None)?.build()?;
+        } else if check {
+            let keys: Vec<Expr> = t.key.iter().map(|k| col(k)).collect();
+            let twice = LogicalPlanBuilder::from(plan.clone())
+                .aggregate(keys, vec![af::count(lit(1i64)).alias("#n")])?
+                .filter(col("#n").gt(lit(1i64)))?
+                .limit(0, Some(1))?
+                .build()?;
+            if let Some(b) = e.collect(twice).await?.first() {
+                let k: Vec<String> = (0..t.key.len())
+                    .map(|i| {
+                        datafusion::arrow::util::display::array_value_to_string(b.column(i), 0).unwrap_or_default()
+                    })
+                    .collect();
+                return Err(Error::Data(format!("`{table}`: more than one row has the key {}", k.join(", "))));
+            }
+        }
+        Ok(Source { plan })
+    }
+
+    /// Every required reference between open tables has to find its row.
+    pub async fn check_references(&self, e: &Engine, schema: &Schema, open: &HashMap<String, Source>) -> Result<()> {
+        for (name, src) in open {
+            for (n, ty) in &schema.table(name).unwrap().fields {
+                let Ty::Id(to) = plain(ty).0 else { continue };
+                let (Some(target), true) = (open.get(to), to != name || schema.table(to).unwrap().key != [n.clone()])
+                else {
+                    continue;
+                };
+                let key = &schema.table(to).unwrap().key[0];
+                let left = LogicalPlanBuilder::from(src.plan.clone())
+                    .project(vec![col(n).alias("#from")])?
+                    .filter(col("#from").is_not_null())?;
+                let right =
+                    LogicalPlanBuilder::from(target.plan.clone()).project(vec![col(key).alias("#to")])?.build()?;
+                let lost = left
+                    .join(right, JoinType::LeftAnti, (vec!["#from"], vec!["#to"]), None)?
+                    .limit(0, Some(1))?
+                    .build()?;
+                if let Some(b) = e.collect(lost).await?.first() {
+                    let v = datafusion::arrow::util::display::array_value_to_string(b.column(0), 0).unwrap_or_default();
+                    return Err(Error::Data(format!(
+                        "`{name}.{n}` refers to {v}, which isn't in `{to}`; declare it `loose {to}` if rows may be missing"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn native(t: DataType) -> DataType {
+    if t.is_integer() {
+        DataType::Int64
+    } else if t.is_string() {
+        DataType::Utf8
+    } else {
+        t
+    }
+}
+
+/// The digits each decimal column of a CSV needs, so no value is rounded.
+async fn decimal_widths(e: &Engine, t: &Table, raw: &LogicalPlan) -> Result<HashMap<String, (u8, i8)>> {
+    let names: Vec<&String> = t.fields.iter().filter(|f| *plain(&f.1).0 == Ty::Decimal).map(|f| &f.0).collect();
+    if names.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut aggs = vec![];
+    for (i, n) in names.iter().enumerate() {
+        let len = |k: i64| {
+            let digits = sf::split_part(sf::ltrim(vec![col(n), lit("-")]), lit("."), lit(k));
+            af::max(cast(sf::character_length(digits), DataType::Int64))
+        };
+        aggs.push(len(1).alias(format!("a{i}")));
+        aggs.push(len(2).alias(format!("b{i}")));
+        let odd = sf::translate(col(n), lit("0123456789.-"), lit("")).not_eq(lit(""));
+        aggs.push(count_if(odd)?.alias(format!("c{i}")));
+    }
+    let b = e.collect(LogicalPlanBuilder::from(raw.clone()).aggregate(Vec::<Expr>::new(), aggs)?.build()?).await?;
+    let mut out = HashMap::new();
+    for (i, n) in names.iter().enumerate() {
+        let (whole, frac, odd) = (number(&b, i * 3).max(1), number(&b, i * 3 + 1), number(&b, i * 3 + 2));
+        if odd > 0 {
+            return Err(Error::Data(format!("`{}.{n}`: {odd} values aren't plain decimals like 12.50", t.name)));
+        }
+        if whole + frac > 38 {
+            return Err(Error::Data(format!("`{}.{n}` needs more than 38 digits", t.name)));
+        }
+        out.insert(n.to_string(), ((whole + frac) as u8, frac as i8));
+    }
+    Ok(out)
+}

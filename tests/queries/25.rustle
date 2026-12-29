@@ -1,0 +1,6 @@
+// A CSV with no key and two identical rows: both must count
+table raw_payments {
+  key row: Auto
+  amount:  Decimal
+} from "payments.csv"
+raw_payments | sum(amount)

@@ -1,0 +1,6 @@
+table employees {
+  key id: Id
+  manager: employees?
+  reports: many employees via manager
+}
+param boss: employees

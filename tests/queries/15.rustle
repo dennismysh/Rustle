@@ -1,0 +1,7 @@
+// Revenue by category, without cancelled orders
+order_items
+| where order.status != Cancelled
+| group product.category
+| select
+  category
+  revenue: rows | sum(qty * price)

@@ -1,0 +1,2 @@
+// One flat row per line item
+orders | flatten items as i | select { id, line: i.line, name: i.product.name }

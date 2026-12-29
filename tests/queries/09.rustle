@@ -1,0 +1,2 @@
+// Non-empty orders where every line has two or more units
+orders | where !(items | empty) && (items | all(qty >= 2))

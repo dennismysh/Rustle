@@ -1,0 +1,2 @@
+// Underpaid orders: two sums that a SQL join would inflate
+orders | where (this.payments | sum(amount)) < total(this)

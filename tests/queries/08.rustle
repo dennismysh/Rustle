@@ -1,0 +1,2 @@
+// Orders containing coffee
+orders | where (items | any(product.category == "Coffee"))

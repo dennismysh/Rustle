@@ -1,0 +1,32 @@
+//! Runs many queries in one process, for the comparison tests in `tests/differential`.
+//! Each line of input is a JSON object with `src`, `data` and `params`; each line of output has `rows` or `error`.
+use rustle_lang::{Database, Options, compile};
+use std::collections::HashMap;
+use std::io::BufRead;
+
+async fn one(job: &serde_json::Value) -> rustle_lang::error::Result<String> {
+    let q = compile(job["src"].as_str().unwrap())?;
+    let params: HashMap<String, String> = serde_json::from_value(job["params"].clone()).unwrap();
+    let memory = job["memory"].as_u64().map(|m| m as usize);
+    let db = Database::open(job["data"].as_str().unwrap(), Options { memory, threads: Some(2) })?;
+    let plan = db.plan(&q, &params).await?;
+    db.json(plan).await
+}
+
+fn main() {
+    let work = || {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();
+        for line in std::io::stdin().lock().lines() {
+            let job = serde_json::from_str(&line.unwrap()).unwrap();
+            // Rows pass through as text, because parsing them would round the decimals.
+            let run = std::panic::AssertUnwindSafe(|| rt.block_on(one(&job)));
+            let result = std::panic::catch_unwind(run)
+                .unwrap_or_else(|_| Err(rustle_lang::error::Error::Engine("panicked".into())));
+            match result {
+                Ok(rows) => println!("{{\"rows\": [{}]}}", rows.trim_end().replace('\n', ",")),
+                Err(e) => println!("{}", serde_json::json!({ "error": e.to_string() })),
+            }
+        }
+    };
+    std::thread::Builder::new().stack_size(64 << 20).spawn(work).unwrap().join().unwrap();
+}

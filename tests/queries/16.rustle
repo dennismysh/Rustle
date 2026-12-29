@@ -1,0 +1,6 @@
+// Lifetime spend, including customers at zero
+customers
+| select
+  id
+  name
+  spent: this.orders | sum(total(this))

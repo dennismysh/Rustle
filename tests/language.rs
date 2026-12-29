@@ -1,0 +1,211 @@
+//! Rules of the language, each on a few rows of data.
+use rustle_lang::{Database, Options, compile};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+fn folder(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rustle-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (f, text) in files {
+        std::fs::write(dir.join(f), text).unwrap();
+    }
+    dir
+}
+
+async fn run_with(dir: &PathBuf, src: &str, params: &[(&str, &str)], options: Options) -> Result<Vec<String>, String> {
+    let q = compile(src).map_err(|e| e.to_string())?;
+    let db = Database::open(dir, options).map_err(|e| e.to_string())?;
+    let params: HashMap<_, _> = params.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let plan = db.plan(&q, &params).await.map_err(|e| e.to_string())?;
+    let mut rows: Vec<String> = db.json(plan).await.map_err(|e| e.to_string())?.lines().map(String::from).collect();
+    if !q.ty.to_string().starts_with('[') {
+        rows.sort();
+    }
+    Ok(rows)
+}
+async fn run(dir: &PathBuf, src: &str) -> Result<Vec<String>, String> {
+    run_with(dir, src, &[], Options::default()).await
+}
+
+const NUMBERS: &str = "table n { key id: Id  g: Int  a: Int  b: Int  d: Decimal }\n";
+
+fn numbers(name: &str) -> PathBuf {
+    let max = i64::MAX;
+    let rows = format!("id,g,a,b,d\n1,1,{max},1,1.5\n2,1,5,2,2.25\n3,2,7,0,0.125\n");
+    folder(name, &[("n.csv", &rows)])
+}
+
+#[tokio::test]
+async fn overflow_stops_the_query() {
+    let d = numbers("overflow");
+    for q in [
+        "n | select { id, x: a + b }",
+        "n | select { id, x: a * 2 }",
+        "n | where a + b > 0",
+        "n | sum(a)",
+        "n | group g | select { g, s: rows | sum(a) }",
+        "n | sort id | scan t = 0 then t + a",
+        "n | select { x: a + 1 }",
+        "n | sort a + b | select { id }",
+        "n | select { id, x: some(a + b) }",
+        "n | any(a + b < 0)",
+        "n | max(a + b)",
+    ] {
+        let r = run(&d, &format!("{NUMBERS}{q}")).await;
+        assert!(r.as_ref().is_err_and(|e| e.starts_with("overflow")), "{q}: {r:?}");
+    }
+}
+
+#[tokio::test]
+async fn overflow_in_rows_nobody_needs_is_ignored() {
+    let d = numbers("unneeded");
+    let cases = [
+        ("n | where b != 1 | select { x: a + b }", vec![r#"{"x":7}"#]),
+        ("n | where b != 1 && a + b > 0 | select { id }", vec![r#"{"id":2}"#, r#"{"id":3}"#]),
+        ("n | where a + b > 0 && b != 1 | select { id }", vec![r#"{"id":2}"#, r#"{"id":3}"#]),
+        (
+            "n | select { id, x: if b == 1 then 0 else a + b }",
+            vec![r#"{"id":1,"x":0}"#, r#"{"id":2,"x":7}"#, r#"{"id":3,"x":7}"#],
+        ),
+        ("n | group g | where g == 2 | select { g, s: rows | sum(a) }", vec![r#"{"g":2,"s":7}"#]),
+        (
+            "n | group g | where g == 2 | select { g, s: rows | select { id, x: a + 1 } }",
+            vec![r#"{"g":2,"s":[{"id":3,"x":8}]}"#],
+        ),
+        ("n | group g | where g == 2 | select { g, s: rows | where a + 1 > 0 | count }", vec![r#"{"g":2,"s":1}"#]),
+        (
+            "n as p | where p.b != 1 | flatten (db.n | where id == p.id) as q | where q.a + 1 > 0 | count",
+            vec![r#"{"value":2}"#],
+        ),
+        // The total is too large along the way, and fits at the end.
+        ("n | sum(if b == 2 then -5 else if b == 0 then 0 else a)", vec![r#"{"value":9223372036854775802}"#]),
+    ];
+    for (q, want) in cases {
+        assert_eq!(run(&d, &format!("{NUMBERS}{q}")).await.unwrap(), want, "{q}");
+    }
+}
+
+#[tokio::test]
+async fn decimals_are_exact() {
+    let d = numbers("decimals");
+    let cases = [
+        ("n | sum(d)", r#"{"value":3.875}"#),
+        ("n | sum(d * d)", r#"{"value":7.328125}"#),
+        ("n | where d == 2.25000 | sum(d + 1)", r#"{"value":3.250}"#),
+        ("0.1 + 0.2 == 0.3", r#"{"value":true}"#),
+    ];
+    for (q, want) in cases {
+        assert_eq!(run(&d, &format!("{NUMBERS}{q}")).await.unwrap(), [want], "{q}");
+    }
+}
+
+#[tokio::test]
+async fn identical_rows_both_count() {
+    let d = folder("auto", &[("payments.csv", "amount\n5.00\n5.00\n1.50\n")]);
+    let q = std::fs::read_to_string("tests/queries/25.rustle").unwrap();
+    assert_eq!(run(&d, &q).await.unwrap(), [r#"{"value":11.50}"#]);
+}
+
+const PEOPLE: &str =
+    "table people { key id: Id  boss: people?  born: Date  mentor: loose people\n  team: many people via boss }\n";
+
+fn people(name: &str) -> PathBuf {
+    // 1 and 2 are each other's boss; nobody has the ID 9
+    folder(
+        name,
+        &[(
+            "people.csv",
+            "id,boss,born,mentor\n1,2,1990-01-31,9\n2,1,1985-06-01,1\n3,1,2001-12-31,2\n4,3,1999-02-28,3\n",
+        )],
+    )
+}
+
+#[tokio::test]
+async fn expand_finishes_on_a_cycle() {
+    let d = people("cycle");
+    let q = "people | where born == @1990-01-31 | expand team as depth | select { id, depth }";
+    let want = [r#"{"id":1,"depth":0}"#, r#"{"id":2,"depth":1}"#, r#"{"id":3,"depth":1}"#, r#"{"id":4,"depth":2}"#];
+    assert_eq!(run(&d, &format!("{PEOPLE}{q}")).await.unwrap(), want);
+    let q = format!("{PEOPLE}param who: people\npeople | where id == who | expand team to 1 | count");
+    assert_eq!(run_with(&d, &q, &[("who", "3")], Options::default()).await.unwrap(), [r#"{"value":2}"#]);
+}
+
+#[tokio::test]
+async fn loose_references_and_membership() {
+    let d = people("loose");
+    let q = "people | select { id, m: mentor?.born }";
+    let want = [
+        r#"{"id":1,"m":null}"#,
+        r#"{"id":2,"m":"1990-01-31"}"#,
+        r#"{"id":3,"m":"1985-06-01"}"#,
+        r#"{"id":4,"m":"2001-12-31"}"#,
+    ];
+    assert_eq!(run(&d, &format!("{PEOPLE}{q}")).await.unwrap(), want);
+    let q = "people | where { b: born } in (db.people | sort born desc | take 2 | select { b: born }) | select { id }";
+    assert_eq!(run(&d, &format!("{PEOPLE}{q}")).await.unwrap(), [r#"{"id":3}"#, r#"{"id":4}"#]);
+    let q = "people | select { id, next: month(born + 1.days) }";
+    let want = [
+        r#"{"id":1,"next":"1990-02-01"}"#,
+        r#"{"id":2,"next":"1985-06-01"}"#,
+        r#"{"id":3,"next":"2002-01-01"}"#,
+        r#"{"id":4,"next":"1999-03-01"}"#,
+    ];
+    assert_eq!(run(&d, &format!("{PEOPLE}{q}")).await.unwrap(), want);
+}
+
+#[tokio::test]
+async fn bad_data_is_refused() {
+    let cases = [
+        ("id,boss,born,mentor\n1,,1990-01-31,1\n1,,1990-01-31,1\n", "more than one row has the key 1"),
+        ("id,boss,born,mentor\n1,7,1990-01-31,1\n", "`people.boss` refers to 7"),
+        ("id,boss,born,mentor\n1,,,1\n", "`people.born`: 1 row has nothing in a required field"),
+        ("id,boss,mentor\n1,,1\n", "has no column `born`"),
+    ];
+    for (i, (csv, want)) in cases.into_iter().enumerate() {
+        let d = folder(&format!("bad{i}"), &[("people.csv", csv)]);
+        let e = run(&d, &format!("{PEOPLE}people | select {{ id, boss: boss?.born }}")).await.unwrap_err();
+        assert!(e.starts_with("bad data") && e.contains(want), "{e}");
+    }
+}
+
+#[test]
+fn mistakes_are_explained() {
+    let shop = std::fs::read_to_string("examples/shop/schema.rustle").unwrap();
+    let cases = [
+        ("orders | select { total: total(this) } | sum(total)", "after the key was lost"),
+        ("orders | select { id, n: customer.name }", "use `?.name`"),
+        ("customers | where city == \"Durham\"", "wrap the value in `some(...)`"),
+        ("customers | where (orders | empty)", "write `this.orders` or `db.orders`"),
+        ("customers | select { id, x: db.orders | where city is some }", "belongs to an outer row"),
+        ("orders | select { id, s: match status { Paid => 1, Placed => 2 } }", "missing `Shipped`, `Cancelled`"),
+        ("orders | where placed + 5.hours > placed", "moves only by whole days"),
+        ("orders | take 3", "add `sort` first"),
+        ("orders\n| select\n  id\n  items: items\n    | select\n      line\n  status", "write `end items` first"),
+        ("orders\n\t| count", "indent with spaces"),
+        ("orders | wher id", "unknown stage `wher`"),
+        ("orders | select { id, id }", "appears twice"),
+    ];
+    for (q, want) in cases {
+        let e = compile(&format!("{shop}{q}")).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(want), "{q}\n  said: {e}\n  want: {want}");
+    }
+}
+
+#[tokio::test]
+async fn joins_and_sorts_finish_in_little_memory() {
+    let n = 200_000i64;
+    let mut a = String::from("id,ref,x\n");
+    for i in 0..n {
+        a += &format!("{i},{},{}\n", (i * 7919) % n, (i * 104_729) % 1_000_003);
+    }
+    let d = folder("memory", &[("t.csv", &a)]);
+    let src = "table t { key id: Id  ref: t  x: Int  back: many t via ref }\n";
+    for q in [
+        "t | select { id, y: ref.x, s: back | sum(x) } | sum(y + s)",
+        "t | sort x desc | scan r = 0 then r + x | max(r)",
+    ] {
+        let full = run_with(&d, &format!("{src}{q}"), &[], Options { threads: Some(4), memory: None }).await.unwrap();
+        let tight = Options { threads: Some(4), memory: Some(12 << 20) };
+        assert_eq!(run_with(&d, &format!("{src}{q}"), &[], tight).await.unwrap(), full, "{q}");
+    }
+}

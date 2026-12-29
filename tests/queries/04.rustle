@@ -1,0 +1,2 @@
+// Customers in Charlotte
+customers | where city == some("Charlotte")

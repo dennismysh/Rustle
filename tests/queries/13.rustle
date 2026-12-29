@@ -1,0 +1,2 @@
+// Orders by status
+orders | group status | select { status, n: rows | count }

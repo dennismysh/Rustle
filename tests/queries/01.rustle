@@ -1,0 +1,2 @@
+// Paid orders since January
+orders | where status == Paid && placed >= @2026-01-01

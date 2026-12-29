@@ -1,0 +1,2 @@
+// Order totals
+orders | select { id, total: total(this) }
