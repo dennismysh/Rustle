@@ -153,7 +153,9 @@ pub fn apply(toks: Vec<Token>) -> Result<Vec<Token>> {
         } else if open_match {
             ("{", ("}", Block::Match, i, Some("match".to_string())))
         } else if end.is("where") || end.is("flatten") || end.is("=") {
-            let name = (end.is("=") && line.len() > 1).then(|| line[line.len() - 2].text.clone());
+            // `metric name "what it means" =` has a text before the sign.
+            let named = line[..line.len() - 1].iter().rfind(|t| t.kind != Kind::Str);
+            let name = named.filter(|_| end.is("=")).map(|t| t.text.clone());
             ("(", (")", Block::Paren, i, name))
         } else {
             continue;

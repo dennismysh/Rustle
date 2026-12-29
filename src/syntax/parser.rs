@@ -3,6 +3,33 @@ use super::lexer::{Kind, Token};
 use super::literal::{parse_date, parse_decimal, parse_instant};
 use crate::error::{Error, Pos, Result};
 
+/// Words that start a stage.
+pub(crate) const STAGES: [&str; 23] = [
+    "where",
+    "with",
+    "select",
+    "group",
+    "flatten",
+    "union",
+    "minus",
+    "intersect",
+    "sort",
+    "take",
+    "first",
+    "distinct",
+    "expand",
+    "scan",
+    "lag",
+    "count",
+    "empty",
+    "sum",
+    "min",
+    "max",
+    "avg",
+    "any",
+    "all",
+];
+
 struct Parser {
     toks: Vec<Token>,
     at: usize,
@@ -67,7 +94,8 @@ impl Parser {
                     || d.tables.iter().any(|x| x.name == n)
                     || d.params.iter().any(|x| x.name == n)
                     || d.functions.iter().any(|x| x.name == n)
-                    || d.lets.iter().any(|x| x.0 == n);
+                    || d.lets.iter().any(|x| x.0 == n)
+                    || d.metrics.iter().any(|x| x.name == n);
                 if used { Err(Error::Parse(pos, format!("`{n}` is defined twice"))) } else { Ok(()) }
             };
             if self.at("enum") && word {
@@ -117,6 +145,18 @@ impl Parser {
                 self.need("=")?;
                 let e = self.pipe()?;
                 d.lets.push((n, e));
+            } else if self.at("metric") && word && (self.peek(2).is("=") || self.peek(2).kind == Kind::Str) {
+                self.next();
+                let pos = self.pos();
+                let name = self.ident()?;
+                taken(&name, &d)?;
+                if STAGES.contains(&name.as_str()) || ["this", "rows", "db"].contains(&name.as_str()) {
+                    return Err(Error::Parse(pos, format!("`{name}` already means something; pick another name")));
+                }
+                let text = self.tok().kind == Kind::Str;
+                let about = text.then(|| self.next().text.trim_matches('"').to_string());
+                self.need("=")?;
+                d.metrics.push(Metric { pos, name, about, body: self.pipe()? });
             } else if d.main.is_none() {
                 d.main = Some(self.pipe()?);
             } else {

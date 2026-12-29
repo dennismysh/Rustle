@@ -77,6 +77,26 @@ table orders {
   The others are, each time a query uses the table. `--no-check` skips that.
 - Times without a zone are read as UTC.
 
+## Give a number one definition
+
+```
+metric revenue "Money from orders that were paid" =
+  orders | where status == Paid || status == Shipped | sum(total(this))
+metric average_order "Revenue per order" = divide(revenue, orders | count, 2)
+```
+
+A metric belongs in the schema file. It gives one value for the rows it measures, so the same definition works for a
+month, a customer or everything:
+
+```
+orders | group month(placed) as m | select { m, sales: rows | revenue }
+customers | select { name, sales: this.orders | revenue }
+```
+
+It only measures whole rows of its table, each once. After a `flatten` that repeats orders, `rows | revenue` is refused,
+and so is a bare `revenue` beside other fields, which would be the same total in every row. The text in quotes is
+optional. `rustle metrics --schema FILE` lists them, and an AI assistant is told to use them.
+
 ## Use it from an AI assistant
 
 `rustle mcp` is a server for assistants that speak the [Model Context Protocol](https://modelcontextprotocol.io). Most
@@ -99,7 +119,7 @@ the server drafts one when it starts. It only reads, only from the tables in the
 a time. There is no time limit on a query yet. Rows that the assistant reads go to whoever runs its model, so leave out
 of the schema what it shouldn't see.
 
-**The guide** is [docs/guide.md](docs/guide.md), about 1,200 words. `rustle guide` prints it, for an assistant without MCP.
+**The guide** is [docs/guide.md](docs/guide.md), about 1,400 words. `rustle guide` prints it, for an assistant without MCP.
 
 **Mistakes come with a repair,** for people and for programs:
 
@@ -157,6 +177,7 @@ python3 tests/differential/spec_queries.py      # the spec's queries against the
 python3 tests/differential/random_queries.py    # random queries against the simulator
 python3 tests/differential/draft.py             # reads tables back through schemas from `rustle init`
 python3 tests/differential/expand.py            # recursion on random graphs, some with cycles
+python3 tests/differential/metrics.py           # metrics against their definitions written out
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables
 DATABASE=sqlite python3 tests/differential/random_queries.py      # the same from a database; common.py has the others

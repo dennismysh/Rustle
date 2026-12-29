@@ -170,6 +170,16 @@ pub struct Function {
     pub body: Expr,
 }
 
+/// A number with one agreed meaning, worked out from the rows of one table.
+#[derive(Clone, Debug)]
+pub struct Metric {
+    pub pos: Pos,
+    pub name: String,
+    /// What it means, in the author's words.
+    pub about: Option<String>,
+    pub body: Expr,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub enums: Vec<(String, Vec<String>)>,
@@ -177,6 +187,7 @@ pub struct Program {
     pub params: Vec<Param>,
     pub functions: Vec<Function>,
     pub lets: Vec<(String, Expr)>,
+    pub metrics: Vec<Metric>,
     pub main: Option<Expr>,
 }
 
