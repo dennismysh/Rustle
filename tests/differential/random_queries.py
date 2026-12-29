@@ -53,13 +53,13 @@ class Gen:
                     q = s.coll(row, d - 1, b)
                     if q: return f'({q[0]} | {r.choice(["min", "max"] if b == "int" else ["min", "max", "avg"])}({s.expr(q[1], b, 0)}))'
                 if k < .9 and d > 0 and b == 'dec':
-                    return f'({s.expr(row, r.choice(["int", "dec"]), d - 1)} / {s.expr(row, r.choice(["int", "dec"]), d - 1)})'
+                    return s.quotient(row, d)
                 return f'some({s.expr(row, b, d)})'
             f = s.pick(row, b)
             return f'some({f})' if f else 'none'
         if t == 'dec' and d > 0 and r.random() < .2:
             q = s.coll(row, d - 1, 'dec') if r.random() < .5 else None
-            e = f'({q[0]} | avg({s.expr(q[1], "dec", 0)}))' if q else f'{s.expr(row, r.choice(["int", "dec"]), d - 1)} / {s.expr(row, r.choice(["int", "dec"]), d - 1)}'
+            e = f'({q[0]} | avg({s.expr(q[1], "dec", 0)}))' if q else s.quotient(row, d)
             return f'({e} ?? {s.expr(row, "dec", 0)})'
         f = s.pick(row, t)
         if f and k < .45: return f
@@ -75,6 +75,10 @@ class Gen:
             return f'(if {s.cond(row, d - 1)} then {s.expr(row, t, 0)} else {s.expr(row, t, d - 1)})'
         if t == 'date' and f and k < .97: return r.choice([f'month({f})', f'{f} + {r.randint(1, 40)}.days'])
         return f or r.choice(LIT.get(t, ['none']))
+
+    def quotient(s, row, d):
+        a, b = (s.expr(row, s.r.choice(['int', 'dec']), d - 1) for _ in 'ab')
+        return f'({a} / {b})' if s.r.random() < .5 else f'divide({a}, {b}, {s.r.choice([0, 2, 11, 20, 30])})'
 
     def cond(s, row, d):
         r = s.r

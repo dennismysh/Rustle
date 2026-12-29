@@ -294,8 +294,8 @@ def ck(n):
     if isinstance(n, int) and not isinstance(n, bool) and not -LIM <= n < LIM: raise Overflow('Int overflow')
     if isinstance(n, D) and len(n.as_tuple().digits) > 38: raise Overflow('Decimal overflow')
     return n
-def quotient(a, b):
-    return ck((D(a) / D(b)).quantize(D(1).scaleb(-12), decimal.ROUND_HALF_EVEN))
+def quotient(a, b, digits=12):
+    return ck((D(a) / D(b)).quantize(D(1).scaleb(-digits), decimal.ROUND_HALF_EVEN))
 def pre(p, x): return x if p == '' else f'{p}.{x}'
 class Row:
     def __init__(s, t, slot): s.t, s.slot = t, slot
@@ -493,6 +493,11 @@ class Program:
         if n in ('contains', 'starts_with', 'ends_with', 'matches') and ks == ['Text', 'Text']:
             f = {'contains': lambda p, q: q in p, 'starts_with': str.startswith, 'ends_with': str.endswith, 'matches': lambda p, q: bool(re.search(q, p))}[n]
             return BOOL, (lambda v: f(r[0](v), r[1](v))), None
+        if n == 'divide' and len(args) == 3:
+            s.num(a[0][0], '`divide`'); s.num(a[1][0], '`divide`')
+            k = args[2][2] if args[2][0] == 'lit' and args[2][1] == INT else None
+            if k is None or not 0 <= k <= 30: raise TypeErr('the digits in `divide` must be a whole number from 0 to 30, written out')
+            return Opt(DEC), (lambda v: None if (q := r[1](v)) == 0 else Some(quotient(r[0](v), q, k))), None
         if n == 'date' and ks == ['Instant', 'Text']: return DATE, (lambda v: r[0](v).astimezone(ZoneInfo(r[1](v))).date()), None
         raise TypeErr(f'no function `{n}` for ({", ".join(show(x[0]) for x in a)})')
     def fits(s, t, pt, fn, p):
