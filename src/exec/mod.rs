@@ -3,7 +3,7 @@ mod codes;
 mod expand;
 pub mod functions;
 mod group;
-mod keys;
+pub mod keys;
 pub mod only;
 mod same;
 mod texts;

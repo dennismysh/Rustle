@@ -12,7 +12,10 @@ Rustle: a typed relational query language
   rustle explain QUERY.rustle [options]  print the plan DataFusion would run
 
   --schema FILE     read this file before the query
-  --data DIR        where TABLE.parquet and TABLE.csv are (default: the query's folder)
+  --data PLACE      where the tables are (default: the query's folder); repeat it for several places
+                      DIR                      a folder with TABLE.parquet and TABLE.csv
+                      postgres://user@host/db  a database; also mysql:// and sqlite:FILE
+                      env:NAME                 an address kept in the environment variable NAME
   --memory SIZE     memory for joins, sorts and grouping, such as 500MB or 2GB
   --threads N       how many threads to use (default: one per core)
   --no-check        skip checking keys, references and missing values
@@ -55,7 +58,7 @@ async fn go(args: Vec<String>) -> Result<()> {
     if !matches!(command.as_str(), "run" | "check" | "explain") {
         return Err(usage(format!("unknown command `{command}`")));
     }
-    let (mut query, mut schema, mut data): (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) = (None, None, None);
+    let (mut query, mut schema, mut data): (Option<PathBuf>, Option<PathBuf>, Vec<PathBuf>) = (None, None, vec![]);
     let (mut options, mut check, mut params) = (Options::default(), true, HashMap::new());
     while let Some(a) = args.next() {
         let Some(name) = a.strip_prefix("--") else {
@@ -71,7 +74,10 @@ async fn go(args: Vec<String>) -> Result<()> {
         let v = args.next().ok_or_else(|| usage(format!("`--{name}` needs a value")))?;
         match name {
             "schema" => schema = Some(v.into()),
-            "data" => data = Some(v.into()),
+            "data" => data.push(match v.strip_prefix("env:") {
+                Some(n) => std::env::var(n).map_err(|_| usage(format!("the variable `{n}` isn't set")))?.into(),
+                None => v.into(),
+            }),
             "memory" => options.memory = Some(size(&v)?),
             "threads" => {
                 let n = v.parse().ok().filter(|n| *n > 0);
@@ -111,7 +117,9 @@ async fn go(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let here = query.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut db = Database::open(data.unwrap_or(here.into()), options)?;
+    let mut data = data.into_iter();
+    let mut db = Database::open(data.next().unwrap_or(here.into()), options)?;
+    data.for_each(|p| db.also(p));
     db.check = check;
     let plan = db.plan(&checked, &params).await?;
     if command == "explain" {

@@ -46,6 +46,11 @@ pub const OVERFLOW: &str = "rustle-overflow";
 
 impl From<datafusion::error::DataFusionError> for Error {
     fn from(e: datafusion::error::DataFusionError) -> Self {
+        if let datafusion::error::DataFusionError::External(x) = e.find_root()
+            && let Some(e) = x.downcast_ref::<Error>()
+        {
+            return e.clone();
+        }
         let text = e.to_string();
         if text.contains(OVERFLOW) {
             return Error::Overflow("a number in this query is too large to represent".into());

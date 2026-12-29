@@ -23,8 +23,38 @@ This is an early prototype.
 cargo run -- run tests/queries/16.rustle --schema examples/shop/schema.rustle --data examples/shop
 ```
 
-`--data` is a folder with a `TABLE.csv` or `TABLE.parquet` for each table. The result is one JSON object per row.
+`--data` is a folder with a `TABLE.csv` or `TABLE.parquet` for each table, or a database (below). The result is one JSON object per row.
 `rustle check` prints the type of a query without reading data, and `rustle explain` prints the plan.
+
+## Query a database in place
+
+```
+export SHOP=postgres://me:secret@host/shop
+rustle run QUERY.rustle --schema shop.rustle --data env:SHOP
+```
+
+`--data` also takes the address itself, `mysql://` and `mariadb://` addresses, and a SQLite file (`shop.db` or
+`sqlite:FILE`). Repeat it to join tables from several places, such as a database and a folder of files.
+
+Where the names differ, the schema says so. This works for files too:
+
+```
+table orders {
+  key id: Id from "Order No"
+  placed: Date
+} from "sales.Order List"
+```
+
+- **Rustle only reads.** Each query runs in one read-only transaction, so it sees all tables of a database as they
+  were at one moment. MySQL guarantees that for InnoDB tables.
+- **Filters run in the database.** So do lookups by key: a query that starts from a few customers asks for the orders of
+  those customers only. `rustle explain` prints the SQL. Rustle does the joins, totals, grouping and sorting itself, so
+  a query that needs every row of a large table fetches every row, and the rows it fetches have to fit in memory.
+- **Nothing is rounded.** Columns are read as whole numbers, exact decimals and text. A `float` or `double` column is
+  refused; cast it to an exact type in a view. SQLite stores decimals as floats, so more than 15 digits are refused.
+- **The database's own promises count.** Keys, references and required columns that it enforces aren't checked again.
+  The others are, each time a query uses the table. `--no-check` skips that.
+- Times without a zone are read as UTC.
 
 ## How it works
 
@@ -35,7 +65,7 @@ cargo run -- run tests/queries/16.rustle --schema examples/shop/schema.rustle --
 | `src/core.rs` | What a checked query means, with no trace of syntax or engine |
 | `src/plan` | Core to a DataFusion plan. Nested queries become grouped joins |
 | `src/exec` | Checked arithmetic, grouping and joining in one step, `expand`, and running within a memory limit |
-| `src/store` | Opening files as tables and checking the data |
+| `src/store` | Opening files and database tables, and checking the data |
 
 - **Overflow never wraps.** Arithmetic that doesn't fit gives NULL, which no required value can otherwise be. The
   query stops if a row it needs holds one, and ignores it in rows it drops.
@@ -67,6 +97,7 @@ python3 tests/differential/spec_queries.py      # the spec's queries against the
 python3 tests/differential/random_queries.py    # random queries against the simulator
 python3 tests/differential/expand.py            # recursion on random graphs, some with cycles
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables
+DATABASE=sqlite python3 tests/differential/random_queries.py      # the same from a database; common.py has the others
 ```
 
 To compare speed with DuckDB, which also checks the answers on large data:

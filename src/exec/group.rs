@@ -12,6 +12,7 @@ use super::keys::{IsWanted, Set, Wanted, read_wanted};
 use super::only::{is_unique, only};
 use super::same;
 use super::texts::{Seen, Texts};
+use crate::store::scan::RemoteExec;
 use datafusion::arrow::array::*;
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::compute::{cast, concat, interleave, take};
@@ -36,6 +37,7 @@ use datafusion::physical_plan::execution_plan::{
     Boundedness, ChildrenPropertiesMode, EmissionType, ReplaceChildrenOptions,
 };
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::{EmbeddedProjection, ProjectionExec, ProjectionExpr, try_embed_projection};
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -810,6 +812,23 @@ impl ExecutionPlan for GroupExec {
     fn try_swapping_with_projection(&self, p: &ProjectionExec) -> Result<Option<Plan>> {
         try_embed_projection(p, self)
     }
+    /// A join above may find out which outer rows it needs. Their groups stay the same without the others.
+    fn gather_filters_for_pushdown(
+        &self,
+        phase: FilterPushdownPhase,
+        filters: Vec<Phys>,
+        _: &ConfigOptions,
+    ) -> Result<FilterDescription> {
+        let none = || ChildFilterDescription::all_unsupported(&filters);
+        let Some(o) = self.outer.as_ref().filter(|_| matches!(phase, FilterPushdownPhase::Post)) else {
+            return Ok(FilterDescription::all_unsupported(&filters, &self.children()));
+        };
+        let split = o.plan.schema().fields().len();
+        let from = self.projection.clone().unwrap_or_else(|| (0..split).collect());
+        let from = from.into_iter().enumerate().filter(|x| x.1 < split).collect();
+        let outer = ChildFilterDescription::from_child_with_column_mapping(&filters, from, &o.plan)?;
+        Ok(FilterDescription::new().with_child(outer).with_child(none()))
+    }
     fn child_stats_requests(&self, _: Option<usize>) -> Vec<ChildStats> {
         self.children().iter().map(|_| ChildStats::At(None)).collect()
     }
@@ -1001,13 +1020,17 @@ fn few_outer_rows(outer: &Plan, inner: &Plan, eager: bool) -> Result<bool> {
     {
         inner = next;
     }
-    Ok(matches!((row_count(outer)?, row_count(inner)?), (Some(o), Some(i)) if o.saturating_mul(20) < i))
+    // A database can look rows up by key, and sending the others is slow.
+    Ok(down::<RemoteExec>(inner).is_some()
+        || matches!((row_count(outer)?, row_count(inner)?), (Some(o), Some(i)) if o.saturating_mul(20) < i))
 }
 
 /// Whether some rows are already limited to the keys of a few others, so there can't be many of them.
 fn reads_wanted(p: &Plan) -> bool {
     let test = |f: Phys| f.exists(|e| Ok(e.is::<IsWanted>())).unwrap_or(false);
-    scan_filter(p).is_some_and(test) || p.children().into_iter().next().is_some_and(reads_wanted)
+    scan_filter(p).is_some_and(test)
+        || down::<RemoteExec>(p).is_some_and(RemoteExec::reads_wanted)
+        || p.children().into_iter().next().is_some_and(reads_wanted)
 }
 
 /// Whether an expression is a stored column that reaches the scan through nothing but outer sides of joins.

@@ -129,7 +129,8 @@ impl Parser {
     fn table(&mut self) -> Result<Table> {
         let pos = self.pos();
         self.next();
-        let mut t = Table { pos, name: self.ident()?, fields: vec![], key: vec![], many: vec![], from: None };
+        let mut t =
+            Table { pos, name: self.ident()?, fields: vec![], key: vec![], many: vec![], from: None, columns: vec![] };
         self.need("{")?;
         while !self.eat("}") {
             let here = self.pos();
@@ -161,7 +162,12 @@ impl Parser {
                 self.need("via")?;
                 t.many.push((n, of, self.ident()?));
             } else {
-                t.fields.push((n, self.ty()?));
+                t.fields.push((n.clone(), self.ty()?));
+                // `from` can also be the next field.
+                if self.at("from") && self.peek(1).kind == Kind::Str {
+                    self.next();
+                    t.columns.push((n, self.next().text.trim_matches('"').to_string()));
+                }
             }
         }
         if self.eat("from") {
