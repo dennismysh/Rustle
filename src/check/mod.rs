@@ -1,0 +1,888 @@
+//! Name resolution, types and key tracking. Turns a parsed program into core.
+mod schema;
+mod types;
+
+pub use schema::{Schema, Table};
+pub use types::{Coll, Fields, Record, Ty};
+
+use crate::core::{Core, Expand, Func, Slot};
+use crate::error::{Error, Pos, Result};
+use crate::syntax::ast::*;
+
+/// A checked program, ready to be planned.
+pub struct Checked {
+    pub schema: Schema,
+    pub params: Vec<(String, Ty, Option<Core>)>,
+    pub ty: Ty,
+    pub main: Core,
+}
+
+/// Where a value came from: a field path in the current row, with `Some("")` for the row itself.
+type Path = Option<String>;
+
+#[derive(Clone)]
+enum Scope {
+    Row(Ty, Slot),
+    /// A name, and whether it stands for the row in the same slot.
+    Var(String, Ty, Slot, bool),
+}
+
+struct Checker<'a> {
+    d: &'a Program,
+    schema: Schema,
+    params: Vec<(String, Ty)>,
+    slots: Slot,
+    /// Functions and lets being expanded, to catch definitions that use themselves.
+    stack: Vec<String>,
+}
+
+fn err<T>(pos: Pos, m: impl Into<String>) -> Result<T> {
+    Err(Error::Type(pos, m.into()))
+}
+
+fn join_path(p: &str, f: &str) -> String {
+    if p.is_empty() { f.to_string() } else { format!("{p}.{f}") }
+}
+
+pub fn check(d: &Program) -> Result<Checked> {
+    let schema = Schema::new(d)?;
+    let mut c = Checker { d, schema, params: vec![], slots: 0, stack: vec![] };
+    let mut params = vec![];
+    for p in &d.params {
+        let ty = c.schema.ty(&p.ty)?;
+        let default = match &p.default {
+            None => None,
+            Some(e) => {
+                let (t, x, _) = c.expr(e, &[])?;
+                c.assignable(&t, &ty, e.pos, &format!("the default of `{}`", p.name))?;
+                Some(x)
+            }
+        };
+        params.push((p.name.clone(), ty.clone(), default));
+        c.params.push((p.name.clone(), ty));
+    }
+    let Some(main) = &d.main else { return err(Pos::default(), "there is no query here, only definitions") };
+    let (ty, main, _) = c.expr(main, &[])?;
+    Ok(Checked { schema: c.schema, params, ty, main })
+}
+
+impl Checker<'_> {
+    fn slot(&mut self) -> Slot {
+        self.slots += 1;
+        self.slots
+    }
+
+    fn want(&self, t: &Ty, u: &Ty, pos: Pos, what: &str) -> Result<()> {
+        if self.schema.same(t, u) { Ok(()) } else { err(pos, format!("{what} must be `{u}`, found `{t}`")) }
+    }
+    fn number(&self, t: &Ty, pos: Pos, what: &str) -> Result<()> {
+        if t.is_num() { Ok(()) } else { err(pos, format!("{what} needs a number, found `{t}`")) }
+    }
+    fn assignable(&self, t: &Ty, u: &Ty, pos: Pos, what: &str) -> Result<()> {
+        if self.schema.join(t, u).is_none_or(|j| !self.schema.same(&j, u)) {
+            return err(pos, format!("{what} must be `{u}`, found `{t}`"));
+        }
+        Ok(())
+    }
+
+    fn name(&mut self, n: &str, sc: &[Scope], pos: Pos) -> Result<(Ty, Core, Path)> {
+        let cur = sc.iter().rev().find_map(|x| if let Scope::Row(t, s) = x { Some((t, *s)) } else { None });
+        let mut outer = false;
+        for x in sc.iter().rev() {
+            match x {
+                Scope::Var(m, t, s, row) if m == n => {
+                    let here = *row && cur.is_some_and(|c| c.1 == *s);
+                    return Ok((t.clone(), Core::Var(*s), here.then(String::new)));
+                }
+                Scope::Row(t, s) => {
+                    let mine = cur.is_some_and(|c| c.1 == *s);
+                    let Some(r) = self.schema.record(t) else { continue };
+                    if n == "this" && mine {
+                        return Ok((t.clone(), Core::Var(*s), Some(String::new())));
+                    }
+                    if let Some((_, ft)) = r.fields.iter().find(|f| f.0 == n) {
+                        if mine && self.schema.table(n).is_some() {
+                            let m =
+                                format!("`{n}` is both a field of this row and a table; write `this.{n}` or `db.{n}`");
+                            return err(pos, m);
+                        }
+                        if mine {
+                            return Ok((ft.clone(), Core::Get(Core::Var(*s).into(), n.into()), Some(n.into())));
+                        }
+                        outer = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // `this` for a row that isn't a record, such as a set of numbers
+        if n == "this"
+            && let Some((t, s)) = cur
+        {
+            return Ok((t.clone(), Core::Var(s), Some(String::new())));
+        }
+        if let Some((_, t)) = self.params.iter().find(|p| p.0 == n) {
+            return Ok((t.clone(), Core::Param(n.into()), None));
+        }
+        let d = self.d;
+        if let Some((_, e)) = d.lets.iter().find(|l| l.0 == n) {
+            if self.stack.iter().any(|x| x == n) {
+                return err(pos, format!("`{n}` is defined in terms of itself"));
+            }
+            self.stack.push(n.into());
+            let r = self.expr(e, &[]);
+            self.stack.pop();
+            return r.map(|(t, c, _)| (t, c, None));
+        }
+        if let Some(t) = self.schema.table(n) {
+            return Ok((Ty::set(Ty::Row(n.into()), [t.key_set()]), Core::Table(n.into()), None));
+        }
+        if outer {
+            return err(pos, format!("`{n}` belongs to an outer row; name that row with `as`"));
+        }
+        let owners: Vec<_> = self.schema.enums.iter().filter(|e| e.1.iter().any(|c| c == n)).collect();
+        match owners[..] {
+            [(e, cases)] => {
+                let i = cases.iter().position(|c| c == n).unwrap();
+                Ok((Ty::Enum(e.clone()), Core::Case(e.clone(), i as u32), None))
+            }
+            [(a, _), (b, _), ..] => err(pos, format!("`{n}` is a case of both `{a}` and `{b}`")),
+            [] => {
+                let hint = cur
+                    .and_then(|c| self.schema.record(c.0))
+                    .map_or(String::new(), |r| format!("; this row has {}", names(&r)));
+                err(pos, format!("unknown name `{n}`{hint}"))
+            }
+        }
+    }
+
+    /// Field access on a value that is present.
+    fn field(&self, t: &Ty, c: Core, p: Path, f: &str, pos: Pos) -> Result<(Ty, Core, Path)> {
+        if let Some(r) = self.schema.record(t) {
+            let Some((_, u)) = r.fields.iter().find(|x| x.0 == f) else {
+                return err(pos, format!("no field `{f}`; this row has {}", names(&r)));
+            };
+            let mut u = u.clone();
+            if let Ty::Coll(k) = &mut u
+                && p.as_deref() != Some("")
+            {
+                k.det = k.det.take().zip(p.as_ref()).map(|(d, p)| d.iter().map(|x| join_path(p, x)).collect());
+                k.via = k.via.take().zip(p.as_ref()).map(|((a, b), p)| (a, join_path(p, &b)));
+            }
+            return Ok((u, Core::Get(c.into(), f.into()), p.map(|p| join_path(&p, f))));
+        }
+        match (t, f) {
+            (Ty::Id(tab), _) => {
+                let r = self.schema.record(&Ty::Row(tab.clone())).unwrap();
+                let Some((_, u)) = r.fields.iter().find(|x| x.0 == f) else {
+                    return err(pos, format!("`{tab}` has no field `{f}`"));
+                };
+                let mut u = u.clone();
+                if let Ty::Coll(k) = &mut u {
+                    (k.det, k.via) = (None, None);
+                }
+                let is_key = self.schema.table(tab).unwrap().key == [f];
+                let q = p.map(|p| if is_key { p } else { join_path(&p, f) });
+                Ok((u, Core::Get(Core::Deref(c.into(), tab.clone()).into(), f.into()), q))
+            }
+            (Ty::Int, "days") => Ok((Ty::Duration, Core::Duration(c.into(), 86_400_000_000), None)),
+            (Ty::Int, "hours") => Ok((Ty::Duration, Core::Duration(c.into(), 3_600_000_000), None)),
+            (Ty::Int, "minutes") => Ok((Ty::Duration, Core::Duration(c.into(), 60_000_000), None)),
+            _ => err(pos, format!("`{t}` has no field `{f}`")),
+        }
+    }
+
+    fn expr(&mut self, e: &Expr, sc: &[Scope]) -> Result<(Ty, Core, Path)> {
+        let pos = e.pos;
+        let plain = |t, c| Ok((t, c, None));
+        match &e.kind {
+            ExprKind::Lit(l) => {
+                let t = match l {
+                    Lit::Bool(_) => Ty::Bool,
+                    Lit::Int(_) => Ty::Int,
+                    Lit::Decimal(..) => Ty::Decimal,
+                    Lit::Text(_) => Ty::Text,
+                    Lit::Date(_) => Ty::Date,
+                    Lit::Instant(_) => Ty::Instant,
+                };
+                plain(t, Core::Lit(l.clone()))
+            }
+            ExprKind::None => plain(Ty::Never.opt(), Core::None),
+            ExprKind::Some(x) => {
+                let (t, c, _) = self.expr(x, sc)?;
+                plain(t.opt(), Core::Some(c.into()))
+            }
+            ExprKind::Name(n) => self.name(n, sc, pos),
+            ExprKind::Get(x, f, opt) => {
+                if let ExprKind::Name(db) = &x.kind
+                    && db == "db"
+                {
+                    let Some(t) = self.schema.table(f) else { return err(pos, format!("no table `{f}`")) };
+                    return plain(Ty::set(Ty::Row(f.clone()), [t.key_set()]), Core::Table(f.clone()));
+                }
+                let (mut t, mut c, mut p) = self.expr(x, sc)?;
+                if let Ty::Loose(tab) = &t {
+                    if !opt {
+                        return err(pos, format!("the `{tab}` row may be missing; use `?.{f}`"));
+                    }
+                    c = Core::DerefLoose(c.into(), tab.clone());
+                    t = Ty::Row(tab.clone()).opt();
+                    p = None;
+                }
+                match (t, opt) {
+                    (Ty::Option(t), true) => {
+                        let s = self.slot();
+                        // A loose reference inside an option has two ways to be missing.
+                        let (t, v) = match *t {
+                            Ty::Loose(tab) => {
+                                let row = Core::DerefLoose(Core::Var(s).into(), tab.clone());
+                                let s2 = self.slot();
+                                let (u, g, _) = self.field(&Ty::Row(tab), Core::Var(s2), None, f, pos)?;
+                                let (u, g) = lift(u, g);
+                                (u, Core::CaseOption(row.into(), Core::None.into(), s2, g.into()))
+                            }
+                            t => {
+                                let (u, g, _) = self.field(&t, Core::Var(s), None, f, pos)?;
+                                lift(u, g)
+                            }
+                        };
+                        let c = Core::CaseOption(c.into(), Core::None.into(), s, v.into());
+                        Ok((t, c, p.map(|p| join_path(&p, f))))
+                    }
+                    (_, true) => err(pos, format!("`?.{f}` is only for options; use `.`")),
+                    (Ty::Option(_), false) => err(pos, format!("value may be `none`; use `?.{f}`")),
+                    (t, false) => self.field(&t, c, p, f, pos),
+                }
+            }
+            ExprKind::Method(x, f, a) => {
+                let mut all = vec![(**x).clone()];
+                all.extend(a.iter().cloned());
+                self.builtin(f, &all, sc, pos)
+            }
+            ExprKind::Call(f, a) => {
+                if self.d.functions.iter().any(|x| x.name == *f) {
+                    let a = a.iter().map(|x| self.expr(x, sc).map(|r| (r.0, r.1))).collect::<Result<_>>()?;
+                    let (t, c) = self.call(f, a, pos)?;
+                    return plain(t, c);
+                }
+                self.builtin(f, a, sc, pos)
+            }
+            ExprKind::Record(fs) => {
+                let (mut ts, mut cs) = (vec![], vec![]);
+                for (n, x) in fs {
+                    let (t, c, _) = self.expr(x, sc)?;
+                    ts.push((n.clone(), t));
+                    cs.push((n.clone(), c));
+                }
+                plain(Ty::Record(Record { fields: ts, virt: Fields::new() }), Core::Record(cs))
+            }
+            ExprKind::Not(x) => {
+                let (t, c, _) = self.expr(x, sc)?;
+                self.want(&t, &Ty::Bool, pos, "the value after `!`")?;
+                plain(Ty::Bool, Core::Not(c.into()))
+            }
+            ExprKind::Neg(x) => {
+                let (t, c, _) = self.expr(x, sc)?;
+                self.number(&t, pos, "`-`")?;
+                plain(t, Core::Neg(c.into()))
+            }
+            ExprKind::Is(x, some) => {
+                let (t, c, _) = self.expr(x, sc)?;
+                if !matches!(t, Ty::Option(_)) {
+                    let w = if *some { "some" } else { "none" };
+                    return err(pos, format!("`is {w}` needs an option, found `{t}`"));
+                }
+                let b = |b| Box::new(Core::Lit(Lit::Bool(b)));
+                plain(Ty::Bool, Core::CaseOption(c.into(), b(!some), self.slot(), b(*some)))
+            }
+            ExprKind::In(x, s) => {
+                let (a, x, _) = self.expr(x, sc)?;
+                let (b, s, _) = self.expr(s, sc)?;
+                let Ty::Coll(k) = &b else {
+                    return err(pos, format!("`in` needs a set on the right, found `{b}`"));
+                };
+                if self.schema.join(&a, &k.elem).is_none() {
+                    return err(pos, format!("cannot look for `{a}` in `{b}`"));
+                }
+                let (v, row) = (self.slot(), self.slot());
+                let eq = Core::Bin(Op::Eq, Core::Var(v).into(), Core::Var(row).into());
+                let any = Core::Fold(Agg::Any, s.into(), row, Some(eq.into()));
+                plain(Ty::Bool, Core::Let(v, x.into(), any.into()))
+            }
+            ExprKind::Bin(op, a, b) => {
+                let (t, c) = self.binary(*op, a, b, sc, pos)?;
+                plain(t, c)
+            }
+            ExprKind::If(c, a, b) => {
+                let (t, c, _) = self.expr(c, sc)?;
+                self.want(&t, &Ty::Bool, pos, "the condition of `if`")?;
+                let (ta, a, _) = self.expr(a, sc)?;
+                let (tb, b, _) = self.expr(b, sc)?;
+                let Some(t) = self.schema.join(&ta, &tb) else {
+                    return err(pos, format!("the branches of `if` differ: `{ta}` and `{tb}`"));
+                };
+                plain(drop_keys(t), Core::If(c.into(), a.into(), b.into()))
+            }
+            ExprKind::Match(x, arms) => self.matches(x, arms, sc, pos),
+            ExprKind::Pipe(x, alias, stages) => {
+                let (mut t, mut c, _) = self.expr(x, sc)?;
+                for s in stages {
+                    (t, c) = self.stage(s, t, c, sc, alias.as_deref())?;
+                }
+                plain(t, c)
+            }
+        }
+    }
+
+    fn binary(&mut self, op: Op, l: &Expr, r: &Expr, sc: &[Scope], pos: Pos) -> Result<(Ty, Core)> {
+        let (a, x, _) = self.expr(l, sc)?;
+        let (b, y, _) = self.expr(r, sc)?;
+        let o = op.text();
+        let bin = |op, x: Core, y: Core| Core::Bin(op, x.into(), y.into());
+        match op {
+            Op::And | Op::Or => {
+                self.want(&a, &Ty::Bool, l.pos, &format!("each side of `{o}`"))?;
+                self.want(&b, &Ty::Bool, r.pos, &format!("each side of `{o}`"))?;
+                Ok((Ty::Bool, bin(op, x, y)))
+            }
+            Op::Eq | Op::Ne | Op::Lt | Op::Gt | Op::Le | Op::Ge => {
+                if self.schema.join(&a, &b).is_none() {
+                    let opt = matches!(a, Ty::Option(_)) != matches!(b, Ty::Option(_));
+                    let hint = if opt { "; wrap the value in `some(...)`" } else { "" };
+                    return err(pos, format!("cannot compare `{a}` with `{b}`{hint}"));
+                }
+                let plain = !matches!(a, Ty::Option(_) | Ty::Coll(_) | Ty::Record(_) | Ty::Row(_));
+                if !matches!(op, Op::Eq | Op::Ne) && !plain {
+                    return err(pos, format!("`{a}` has no `{o}`"));
+                }
+                Ok((Ty::Bool, bin(op, x, y)))
+            }
+            Op::Default => {
+                let Ty::Option(t) = a else {
+                    return err(pos, format!("`??` needs an option on the left, found `{a}`"));
+                };
+                let Some(j) = self.schema.join(&t, &b) else {
+                    return err(r.pos, format!("the default is `{b}` but the value is `{t}`"));
+                };
+                let s = self.slot();
+                Ok((drop_keys(j), Core::CaseOption(x.into(), y.into(), s, Core::Var(s).into())))
+            }
+            _ => {
+                match (&a, &b, op) {
+                    (Ty::Date, Ty::Duration, Op::Add | Op::Sub) => {
+                        if !matches!(&r.kind, ExprKind::Get(_, f, _) if f == "days") {
+                            return err(r.pos, "a `Date` moves only by whole days; use an `Instant` for hours");
+                        }
+                        return Ok((a, bin(op, x, y)));
+                    }
+                    (Ty::Instant, Ty::Duration, Op::Add | Op::Sub) => return Ok((a, bin(op, x, y))),
+                    (Ty::Date, Ty::Date, Op::Sub) | (Ty::Instant, Ty::Instant, Op::Sub) => {
+                        return Ok((Ty::Duration, bin(op, x, y)));
+                    }
+                    (Ty::Text, Ty::Text, Op::Add) => return Ok((Ty::Text, bin(op, x, y))),
+                    _ => {}
+                }
+                self.number(&a, l.pos, &format!("`{o}`"))?;
+                self.number(&b, r.pos, &format!("`{o}`"))?;
+                if op == Op::Div {
+                    return Ok((Ty::Decimal.opt(), bin(op, x, y)));
+                }
+                Ok((self.schema.join(&a, &b).unwrap(), bin(op, x, y)))
+            }
+        }
+    }
+
+    fn matches(&mut self, x: &Expr, arms: &[Arm], sc: &[Scope], pos: Pos) -> Result<(Ty, Core, Path)> {
+        let (t, c, _) = self.expr(x, sc)?;
+        let cases: Vec<String> = match &t {
+            Ty::Option(_) => vec!["none".into(), "some".into()],
+            Ty::Enum(n) => self.schema.cases(n).to_vec(),
+            _ => return err(pos, format!("cannot match on `{t}`")),
+        };
+        let mut seen: Vec<u32> = vec![];
+        let mut out: Vec<(Vec<u32>, Slot, Core)> = vec![];
+        let mut tt = Ty::Never;
+        for arm in arms {
+            let mut which = vec![];
+            let mut bind = None;
+            for (n, b) in &arm.cases {
+                let Some(i) = cases.iter().position(|c| c == n).map(|i| i as u32) else {
+                    return err(arm.body.pos, format!("`{n}` is not a case of `{t}`"));
+                };
+                if seen.contains(&i) {
+                    return err(arm.body.pos, format!("the case `{n}` appears twice"));
+                }
+                if b.is_some() && (n != "some" || !matches!(t, Ty::Option(_)) || arm.cases.len() > 1) {
+                    return err(arm.body.pos, "only `some(x)` on its own can name its value");
+                }
+                seen.push(i);
+                which.push(i);
+                bind = b.clone();
+            }
+            let s = self.slot();
+            let mut inner = sc.to_vec();
+            if let (Some(b), Ty::Option(v)) = (bind, &t) {
+                inner.push(Scope::Var(b, (**v).clone(), s, false));
+            }
+            let (bt, bc, _) = self.expr(&arm.body, &inner)?;
+            let Some(j) = self.schema.join(&tt, &bt) else {
+                return err(arm.body.pos, format!("the match arms differ: `{tt}` and `{bt}`"));
+            };
+            tt = j;
+            out.push((which, s, bc));
+        }
+        let missing: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !seen.contains(&(*i as u32)))
+            .map(|c| format!("`{}`", c.1))
+            .collect();
+        if !missing.is_empty() {
+            return err(pos, format!("this match is missing {}", missing.join(", ")));
+        }
+        let core = if matches!(t, Ty::Option(_)) {
+            let none = out.iter().find(|a| a.0.contains(&0)).unwrap().2.clone();
+            let (_, s, some) = out.iter().find(|a| a.0.contains(&1)).unwrap().clone();
+            Core::CaseOption(c.into(), none.into(), s, some.into())
+        } else {
+            Core::CaseEnum(c.into(), out.into_iter().map(|(w, _, c)| (w, c)).collect())
+        };
+        Ok((drop_keys(tt), core, None))
+    }
+
+    fn builtin(&mut self, n: &str, args: &[Expr], sc: &[Scope], pos: Pos) -> Result<(Ty, Core, Path)> {
+        let (mut ts, mut cs) = (vec![], vec![]);
+        for a in args {
+            let (t, c, _) = self.expr(a, sc)?;
+            ts.push(t);
+            cs.push(c);
+        }
+        let (t, f) = match (n, &ts[..]) {
+            ("month", [Ty::Date]) => (Ty::Date, Func::Month),
+            ("year", [Ty::Date]) => (Ty::Date, Func::Year),
+            ("lower", [Ty::Text]) => (Ty::Text, Func::Lower),
+            ("upper", [Ty::Text]) => (Ty::Text, Func::Upper),
+            ("trim", [Ty::Text]) => (Ty::Text, Func::Trim),
+            ("contains", [Ty::Text, Ty::Text]) => (Ty::Bool, Func::Contains),
+            ("starts_with", [Ty::Text, Ty::Text]) => (Ty::Bool, Func::StartsWith),
+            ("ends_with", [Ty::Text, Ty::Text]) => (Ty::Bool, Func::EndsWith),
+            ("matches", [Ty::Text, Ty::Text]) => return Err(Error::Unsupported("`matches`".into())),
+            ("date", [Ty::Instant, Ty::Text]) => return Err(Error::Unsupported("`date` with a time zone".into())),
+            _ => {
+                let given: Vec<_> = ts.iter().map(|t| t.to_string()).collect();
+                return err(pos, format!("no function `{n}` for ({})", given.join(", ")));
+            }
+        };
+        Ok((t, Core::Func(f, cs), None))
+    }
+
+    /// Checks an argument against a declared parameter. Returns the table whose row must be looked up first.
+    fn fits(&self, t: &Ty, want: &TypeExpr, pos: Pos, what: &str) -> Result<Option<String>> {
+        match want {
+            TypeExpr::Name(_, n) if self.schema.table(n).is_some() => {
+                if *t == Ty::Id(n.clone()) {
+                    return Ok(Some(n.clone()));
+                }
+                let Some(r) = self.schema.record(t) else {
+                    return err(pos, format!("{what} must be a row of `{n}`, found `{t}`"));
+                };
+                for (f, ft) in self.schema.record(&Ty::Row(n.clone())).unwrap().fields {
+                    if r.fields.iter().any(|x| x.0 == f && !self.schema.same(&x.1, &ft)) {
+                        return err(pos, format!("{what}: field `{f}` has the wrong type"));
+                    }
+                }
+            }
+            TypeExpr::Record(fs, open) => {
+                let Some(r) = self.schema.record(t) else {
+                    return err(pos, format!("{what} must be a record, found `{t}`"));
+                };
+                for (f, w) in fs {
+                    let Some((_, ft)) = r.fields.iter().find(|x| x.0 == *f) else {
+                        return err(pos, format!("{what} needs field `{f}`"));
+                    };
+                    if self.fits(ft, w, pos, what)?.is_some() {
+                        return err(pos, format!("{what}: `{f}` is a reference, not a row"));
+                    }
+                }
+                if !open && r.fields.iter().any(|x| !r.virt.contains(&x.0) && !fs.iter().any(|f| f.0 == x.0)) {
+                    return err(pos, format!("{what} has extra fields; add `..` to accept them"));
+                }
+            }
+            TypeExpr::Set(w) | TypeExpr::List(w) => {
+                let list = matches!(want, TypeExpr::List(_));
+                match t {
+                    Ty::Coll(c) if c.list == list => {
+                        if self.fits(&c.elem, w, pos, what)?.is_some() {
+                            return err(pos, format!("{what} holds references, not rows"));
+                        }
+                    }
+                    _ => {
+                        let k = if list { "list" } else { "set" };
+                        return err(pos, format!("{what} must be a {k}, found `{t}`"));
+                    }
+                }
+            }
+            _ => self.assignable(t, &self.schema.ty(want)?, pos, what)?,
+        }
+        Ok(None)
+    }
+
+    fn call(&mut self, n: &str, args: Vec<(Ty, Core)>, pos: Pos) -> Result<(Ty, Core)> {
+        let d = self.d;
+        let f = d.functions.iter().find(|f| f.name == n).unwrap();
+        if self.stack.iter().any(|x| x == n) {
+            return err(pos, format!("`{n}` calls itself; recursion is not allowed"));
+        }
+        if f.params.len() != args.len() {
+            return err(pos, format!("`{n}` takes {} arguments, got {}", f.params.len(), args.len()));
+        }
+        let (mut sc, mut lets) = (vec![], vec![]);
+        for ((p, want), (mut t, mut c)) in f.params.iter().zip(args) {
+            if let Some(tab) = self.fits(&t, want, pos, &format!("`{n}`: `{p}`"))? {
+                c = Core::Deref(c.into(), tab.clone());
+                t = Ty::Row(tab);
+            }
+            let s = self.slot();
+            sc.push(Scope::Var(p.clone(), t, s, false));
+            lets.push((s, c));
+        }
+        self.stack.push(n.into());
+        let r = self.expr(&f.body, &sc);
+        self.stack.pop();
+        let (t, body, _) = r.map_err(|e| match e {
+            Error::Type(_, m) if !m.starts_with("in `") => Error::Type(pos, format!("in `{n}`: {m}")),
+            Error::Type(_, m) => Error::Type(pos, m),
+            e => e,
+        })?;
+        let t = match t {
+            Ty::Coll(c) => Coll { det: None, via: None, ..*c }.into(),
+            t => t,
+        };
+        Ok((t, lets.into_iter().rev().fold(body, |b, (s, c)| Core::Let(s, c.into(), b.into()))))
+    }
+
+    fn stage(&mut self, st: &Stage, t: Ty, c: Core, sc: &[Scope], alias: Option<&str>) -> Result<(Ty, Core)> {
+        let pos = st.pos;
+        if let StageKind::Call(n, args) = &st.kind {
+            if !self.d.functions.iter().any(|f| f.name == *n) {
+                return err(pos, format!("unknown stage `{n}`"));
+            }
+            let mut a = vec![(t, c)];
+            for x in args {
+                let (t, c, _) = self.expr(x, sc)?;
+                a.push((t, c));
+            }
+            return self.call(n, a, pos);
+        }
+        let word = stage_name(&st.kind);
+        let Ty::Coll(k) = t else { return err(pos, format!("`{word}` needs a set or list, found `{t}`")) };
+        let k = *k;
+        let src = Box::new(c);
+        let row = self.slot();
+        let mut inner = sc.to_vec();
+        inner.push(Scope::Row(k.elem.clone(), row));
+        if let Some(a) = alias {
+            inner.push(Scope::Var(a.into(), k.elem.clone(), row, true));
+        }
+        let like = |elem: Ty| -> Ty { Coll { elem, ..k.clone() }.into() };
+        let rec = self.schema.record(&k.elem);
+        let need_rec = || match &rec {
+            Some(r) => Ok(r),
+            None => err(pos, format!("`{word}` needs records, found `{}`", k.elem)),
+        };
+        let ext = |n: &str, t: Ty| -> Result<Ty> {
+            let mut r = need_rec()?.clone();
+            if r.fields.iter().any(|f| f.0 == n) {
+                return err(pos, format!("field `{n}` already exists"));
+            }
+            r.fields.push((n.into(), t));
+            Ok(Ty::Record(r))
+        };
+        let keyed = || {
+            if k.keys.is_empty() {
+                let m = format!(
+                    "`{word}` after the key was lost, so equal rows may have merged; keep the key or add `distinct`"
+                );
+                return err(pos, m);
+            }
+            Ok(())
+        };
+        let must_be_set = || {
+            if k.list { err(pos, format!("`{word}` needs a set, not a list")) } else { Ok(()) }
+        };
+        let must_be_list = || {
+            if k.list { Ok(()) } else { err(pos, format!("`{word}` needs a sorted list; add `sort` first")) }
+        };
+        let ends_in = |name: &str, t: &Ty| {
+            if st.dedent && matches!(t, Ty::Coll(_)) {
+                return err(pos, format!("the next stage could belong to `{name}`; write `end {name}` before it"));
+            }
+            Ok(())
+        };
+        match &st.kind {
+            StageKind::Where(p) => {
+                let (u, x, _) = self.expr(p, &inner)?;
+                self.want(&u, &Ty::Bool, p.pos, "the condition of `where`")?;
+                Ok((like(k.elem.clone()), Core::Where(src, row, x.into())))
+            }
+            StageKind::With(n, e) => {
+                need_rec()?;
+                let (u, x, _) = self.expr(e, &inner)?;
+                ends_in(n, &u)?;
+                Ok((like(ext(n, u)?), Core::With(src, row, n.clone(), x.into())))
+            }
+            StageKind::Select(fs) => {
+                need_rec()?;
+                let mut out = vec![];
+                for (n, e) in fs {
+                    let (u, x, p) = self.expr(e, &inner)?;
+                    out.push((n.clone(), u, x, p));
+                }
+                if let Some((n, u, ..)) = out.last() {
+                    ends_in(n, u)?;
+                }
+                // Where a path of the old row can be found in the new one.
+                let moved = |p: &str| -> Option<String> {
+                    out.iter().find_map(|(n, _, _, q)| {
+                        let q = q.as_deref()?;
+                        if q == p {
+                            return Some(n.clone());
+                        }
+                        let rest = if q.is_empty() { Some(p) } else { p.strip_prefix(q)?.strip_prefix('.') };
+                        rest.map(|r| format!("{n}.{r}"))
+                    })
+                };
+                let all = |ps: &Fields| ps.iter().map(|p| moved(p)).collect::<Option<Fields>>();
+                let keys: std::collections::BTreeSet<Fields> = k.keys.iter().filter_map(all).collect();
+                let mut r = Record::default();
+                let mut cs = vec![];
+                for (n, u, x, _) in &out {
+                    let mut u = u.clone();
+                    if let Ty::Coll(c) = &mut u {
+                        c.via = c.via.take().and_then(|(a, b)| Some((a, moved(&b)?)));
+                        c.det = c.det.take().and_then(|d| all(&d));
+                    }
+                    r.fields.push((n.clone(), u));
+                    cs.push((n.clone(), x.clone()));
+                }
+                let det = if keys.is_empty() { None } else { k.det.clone() };
+                let t = Coll { list: k.list, elem: Ty::Record(r), keys, det, via: None };
+                Ok((t.into(), Core::Select(src, row, cs)))
+            }
+            StageKind::Group(e, n) => {
+                must_be_set()?;
+                need_rec()?;
+                let (u, x, p) = self.expr(e, &inner)?;
+                if n == "rows" {
+                    return err(pos, "a group key cannot be called `rows`");
+                }
+                let rows = Coll { det: Some([n.clone()].into()), via: p.map(|p| (p, n.clone())), ..k.clone() };
+                let fields = vec![(n.clone(), u), ("rows".to_string(), rows.into())];
+                let elem = Ty::Record(Record { fields, virt: Fields::new() });
+                Ok((Ty::set(elem, [[n.clone()].into()]), Core::Group(src, row, x.into(), n.clone())))
+            }
+            StageKind::Flatten(e, n) => {
+                must_be_set()?;
+                need_rec()?;
+                let (u, x, _) = self.expr(e, &inner)?;
+                let core = |opt| Core::Flatten(src, row, x.into(), n.clone(), opt);
+                match u {
+                    Ty::Option(u) => {
+                        let elem = ext(n, *u)?;
+                        Ok((Coll { elem, det: None, via: None, ..k.clone() }.into(), core(true)))
+                    }
+                    Ty::Coll(u) => {
+                        let mut keys = std::collections::BTreeSet::new();
+                        for a in &k.keys {
+                            for b in &u.keys {
+                                let mut c: Fields = match &u.det {
+                                    Some(d) if d.is_subset(a) => a - d,
+                                    _ => a.clone(),
+                                };
+                                c.extend(b.iter().map(|x| join_path(n, x)));
+                                if let Some((p, q)) = &u.via {
+                                    let p = join_path(n, p);
+                                    if c.contains(&p) {
+                                        let mut c = c.clone();
+                                        c.remove(&p);
+                                        c.insert(q.clone());
+                                        keys.insert(c);
+                                    }
+                                }
+                                keys.insert(c);
+                            }
+                        }
+                        Ok((Ty::set(ext(n, u.elem)?, keys), core(false)))
+                    }
+                    u => err(e.pos, format!("`flatten` needs a set, list or option, found `{u}`")),
+                }
+            }
+            StageKind::Expand(e, depth, to) => {
+                let Ty::Row(table) = &k.elem else {
+                    return err(pos, "`expand` starts from stored rows, with no added or dropped fields");
+                };
+                must_be_set()?;
+                let (u, step, _) = self.expr(e, &inner)?;
+                if !matches!(&u, Ty::Coll(c) if !c.list && c.elem == k.elem) {
+                    return err(e.pos, format!("`expand` must step to stored `{table}` rows, found `{u}`"));
+                }
+                let limit = match to {
+                    None => None,
+                    Some(l) => {
+                        let (t, c, _) = self.expr(l, sc)?;
+                        self.want(&t, &Ty::Int, l.pos, "the limit after `to`")?;
+                        Some(c)
+                    }
+                };
+                let elem = if let Some(d) = depth { ext(d, Ty::Int)? } else { k.elem.clone() };
+                let key = self.schema.table(table).unwrap().key_set();
+                let x = Expand { table: table.clone(), start: *src, row, step, depth: depth.clone(), limit };
+                Ok((Ty::set(elem, [key]), Core::Expand(x.into())))
+            }
+            StageKind::Distinct => {
+                must_be_set()?;
+                let mut c = k.clone();
+                match &rec {
+                    Some(r) => {
+                        c.keys
+                            .insert(r.fields.iter().filter(|f| !r.virt.contains(&f.0)).map(|f| f.0.clone()).collect());
+                    }
+                    None => {
+                        c.keys.insert([String::new()].into());
+                    }
+                }
+                Ok((c.into(), Core::Distinct(src)))
+            }
+            StageKind::Set(op, e) => {
+                must_be_set()?;
+                let (u, x, _) = self.expr(e, sc)?;
+                let me: Ty = k.clone().into();
+                if !self.schema.same(&me, &u) {
+                    return err(pos, format!("`{word}` needs two sets of the same type, found `{me}` and `{u}`"));
+                }
+                let t = if *op == SetOp::Union { Ty::set(k.elem.clone(), []) } else { me };
+                Ok((t, Core::Set(*op, src, x.into())))
+            }
+            StageKind::Sort(keys) => {
+                let mut out = vec![];
+                for (e, desc) in keys {
+                    let (u, x, _) = self.expr(e, &inner)?;
+                    if matches!(u, Ty::Coll(_) | Ty::Record(_) | Ty::Row(_)) {
+                        return err(e.pos, format!("cannot sort by `{u}`"));
+                    }
+                    out.push((x, *desc));
+                }
+                Ok((Coll { list: true, ..k.clone() }.into(), Core::Sort(src, row, out)))
+            }
+            StageKind::Take(e) => {
+                must_be_list()?;
+                let (u, x, _) = self.expr(e, sc)?;
+                self.want(&u, &Ty::Int, e.pos, "the number after `take`")?;
+                Ok((like(k.elem.clone()), Core::Take(src, x.into())))
+            }
+            StageKind::First => {
+                must_be_list()?;
+                Ok((k.elem.clone().opt(), Core::First(src)))
+            }
+            StageKind::Lag(n) => {
+                must_be_list()?;
+                Ok((like(ext(n, k.elem.clone().opt())?), Core::Lag(src, n.clone())))
+            }
+            StageKind::Scan(n, a, e) => {
+                must_be_list()?;
+                keyed()?;
+                let (mut acc, start, _) = self.expr(a, sc)?;
+                ext(n, acc.clone())?;
+                let s = self.slot();
+                let mut step = Core::None;
+                for _ in 0..2 {
+                    let mut sc = inner.clone();
+                    sc.push(Scope::Var(n.clone(), acc.clone(), s, false));
+                    let (u, x, _) = self.expr(e, &sc)?;
+                    let Some(j) = self.schema.join(&acc, &u) else {
+                        return err(e.pos, format!("`scan` starts as `{acc}` but steps to `{u}`"));
+                    };
+                    (acc, step) = (j, x);
+                }
+                Ok((like(ext(n, acc)?), Core::Scan(src, row, s, n.clone(), start.into(), step.into())))
+            }
+            StageKind::Agg(a, e) => {
+                if matches!(a, Agg::Count | Agg::Sum | Agg::Avg) {
+                    keyed()?;
+                }
+                let Some(e) = e else {
+                    let t = if *a == Agg::Count { Ty::Int } else { Ty::Bool };
+                    return Ok((t, Core::Fold(*a, src, row, None)));
+                };
+                let (u, x, _) = self.expr(e, &inner)?;
+                let t = match a {
+                    Agg::Any | Agg::All => {
+                        self.want(&u, &Ty::Bool, e.pos, &format!("the test inside `{word}`"))?;
+                        Ty::Bool
+                    }
+                    Agg::Sum | Agg::Avg => {
+                        self.number(&u, e.pos, &format!("`{word}`"))?;
+                        if *a == Agg::Sum { u } else { Ty::Decimal.opt() }
+                    }
+                    _ => {
+                        if matches!(u, Ty::Option(_) | Ty::Coll(_) | Ty::Record(_) | Ty::Row(_)) {
+                            return err(e.pos, format!("`{word}` needs plain values, found `{u}`"));
+                        }
+                        u.opt()
+                    }
+                };
+                Ok((t, Core::Fold(*a, src, row, Some(x.into()))))
+            }
+            StageKind::Call(..) => unreachable!(),
+        }
+    }
+}
+
+/// `e?.f` is an option already when the field is one.
+fn lift(t: Ty, c: Core) -> (Ty, Core) {
+    if matches!(t, Ty::Option(_)) { (t, c) } else { (t.opt(), Core::Some(c.into())) }
+}
+
+/// Which keys hold depends on the branch taken, so a merged collection claims none.
+fn drop_keys(t: Ty) -> Ty {
+    match t {
+        Ty::Coll(c) => Coll { keys: Default::default(), det: None, via: None, ..*c }.into(),
+        Ty::Option(t) => drop_keys(*t).opt(),
+        t => t,
+    }
+}
+
+fn names(r: &Record) -> String {
+    r.fields.iter().map(|f| f.0.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+fn stage_name(s: &StageKind) -> &str {
+    match s {
+        StageKind::Where(_) => "where",
+        StageKind::With(..) => "with",
+        StageKind::Select(_) => "select",
+        StageKind::Group(..) => "group",
+        StageKind::Flatten(..) => "flatten",
+        StageKind::Distinct => "distinct",
+        StageKind::Set(SetOp::Union, _) => "union",
+        StageKind::Set(SetOp::Minus, _) => "minus",
+        StageKind::Set(SetOp::Intersect, _) => "intersect",
+        StageKind::Sort(_) => "sort",
+        StageKind::Take(_) => "take",
+        StageKind::First => "first",
+        StageKind::Scan(..) => "scan",
+        StageKind::Lag(_) => "lag",
+        StageKind::Expand(..) => "expand",
+        StageKind::Agg(a, _) => match a {
+            Agg::Count => "count",
+            Agg::Sum => "sum",
+            Agg::Min => "min",
+            Agg::Max => "max",
+            Agg::Avg => "avg",
+            Agg::Any => "any",
+            Agg::All => "all",
+            Agg::Empty => "empty",
+        },
+        StageKind::Call(n, _) => n,
+    }
+}

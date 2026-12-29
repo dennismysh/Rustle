@@ -1,0 +1,507 @@
+use super::ast::*;
+use super::lexer::{Kind, Token};
+use super::literal::{parse_date, parse_decimal, parse_instant};
+use crate::error::{Error, Pos, Result};
+
+struct Parser {
+    toks: Vec<Token>,
+    at: usize,
+}
+
+pub fn program(toks: Vec<Token>) -> Result<Program> {
+    Parser { toks, at: 0 }.program()
+}
+
+impl Parser {
+    fn tok(&self) -> &Token {
+        &self.toks[self.at]
+    }
+    fn peek(&self, n: usize) -> &Token {
+        &self.toks[(self.at + n).min(self.toks.len() - 1)]
+    }
+    fn pos(&self) -> Pos {
+        self.tok().pos
+    }
+    fn next(&mut self) -> Token {
+        let t = self.tok().clone();
+        self.at = (self.at + 1).min(self.toks.len() - 1);
+        t
+    }
+    fn at(&self, s: &str) -> bool {
+        self.tok().is(s)
+    }
+    fn eat(&mut self, s: &str) -> bool {
+        let yes = self.at(s);
+        if yes {
+            self.next();
+        }
+        yes
+    }
+    fn found(&self) -> String {
+        match self.tok().kind {
+            Kind::End => "the end of the program".into(),
+            Kind::Dedent => "a new line".into(),
+            _ => format!("`{}`", self.tok().text),
+        }
+    }
+    fn fail<T>(&self, m: impl Into<String>) -> Result<T> {
+        Err(Error::Parse(self.pos(), m.into()))
+    }
+    fn need(&mut self, s: &str) -> Result<()> {
+        if self.eat(s) { Ok(()) } else { self.fail(format!("expected `{s}`, found {}", self.found())) }
+    }
+    fn ident(&mut self) -> Result<String> {
+        if self.tok().kind != Kind::Ident {
+            return self.fail(format!("expected a name, found {}", self.found()));
+        }
+        Ok(self.next().text)
+    }
+
+    fn program(mut self) -> Result<Program> {
+        let mut d = Program::default();
+        while self.tok().kind != Kind::End {
+            let pos = self.pos();
+            let word = self.peek(1).kind == Kind::Ident;
+            let taken = |n: &str, d: &Program| {
+                let used = d.enums.iter().any(|x| x.0 == n)
+                    || d.tables.iter().any(|x| x.name == n)
+                    || d.params.iter().any(|x| x.name == n)
+                    || d.functions.iter().any(|x| x.name == n)
+                    || d.lets.iter().any(|x| x.0 == n);
+                if used { Err(Error::Parse(pos, format!("`{n}` is defined twice"))) } else { Ok(()) }
+            };
+            if self.at("enum") && word {
+                self.next();
+                let n = self.ident()?;
+                taken(&n, &d)?;
+                self.need("{")?;
+                let mut cases = vec![self.ident()?];
+                while self.eat(",") {
+                    cases.push(self.ident()?);
+                }
+                self.need("}")?;
+                d.enums.push((n, cases));
+            } else if self.at("table") && word {
+                let t = self.table()?;
+                taken(&t.name, &d)?;
+                d.tables.push(t);
+            } else if self.at("param") && word {
+                self.next();
+                let name = self.ident()?;
+                taken(&name, &d)?;
+                self.need(":")?;
+                let ty = self.ty()?;
+                let default = if self.eat("=") { Some(self.pipe()?) } else { None };
+                d.params.push(Param { name, ty, default });
+            } else if self.at("fn") && word {
+                self.next();
+                let name = self.ident()?;
+                taken(&name, &d)?;
+                self.need("(")?;
+                let mut params = vec![];
+                while !self.eat(")") {
+                    let p = self.ident()?;
+                    self.need(":")?;
+                    params.push((p, self.ty()?));
+                    if !self.at(")") {
+                        self.need(",")?;
+                    }
+                }
+                self.need("=")?;
+                let body = self.pipe()?;
+                d.functions.push(Function { name, params, body });
+            } else if self.at("let") && word {
+                self.next();
+                let n = self.ident()?;
+                taken(&n, &d)?;
+                self.need("=")?;
+                let e = self.pipe()?;
+                d.lets.push((n, e));
+            } else if d.main.is_none() {
+                d.main = Some(self.pipe()?);
+            } else {
+                return self.fail(format!("unexpected {} after the query", self.found()));
+            }
+        }
+        Ok(d)
+    }
+
+    fn table(&mut self) -> Result<Table> {
+        let pos = self.pos();
+        self.next();
+        let mut t = Table { pos, name: self.ident()?, fields: vec![], key: vec![], many: vec![], from: None };
+        self.need("{")?;
+        while !self.eat("}") {
+            let here = self.pos();
+            let field = self.peek(1).is(":");
+            if (self.at("unique") || self.at("check")) && !field {
+                return Err(Error::Unsupported("`unique` and `check`, which arrive with writes".into()));
+            }
+            if self.at("key") && self.peek(1).is("(") {
+                self.next();
+                self.next();
+                t.key.push(self.ident()?);
+                while self.eat(",") {
+                    t.key.push(self.ident()?);
+                }
+                self.need(")")?;
+                continue;
+            }
+            let key = !field && self.eat("key");
+            let n = self.ident()?;
+            if t.fields.iter().any(|f| f.0 == n) || t.many.iter().any(|f| f.0 == n) {
+                return Err(Error::Parse(here, format!("field `{n}` appears twice")));
+            }
+            self.need(":")?;
+            if key {
+                t.key.push(n.clone());
+            }
+            if self.eat("many") {
+                let of = self.ident()?;
+                self.need("via")?;
+                t.many.push((n, of, self.ident()?));
+            } else {
+                t.fields.push((n, self.ty()?));
+            }
+        }
+        if self.eat("from") {
+            if self.tok().kind != Kind::Str {
+                return self.fail("expected a file name in quotes");
+            }
+            t.from = Some(self.next().text.trim_matches('"').to_string());
+        }
+        Ok(t)
+    }
+
+    fn ty(&mut self) -> Result<TypeExpr> {
+        let pos = self.pos();
+        let t = if self.eat("[") {
+            let t = self.ty()?;
+            self.need("]")?;
+            TypeExpr::List(t.into())
+        } else if self.eat("{") {
+            if self.at("..") || self.peek(1).is(":") {
+                let (mut fields, mut open) = (vec![], false);
+                while !self.eat("}") {
+                    if self.eat("..") {
+                        open = true;
+                    } else {
+                        let n = self.ident()?;
+                        self.need(":")?;
+                        fields.push((n, self.ty()?));
+                    }
+                    if !self.at("}") {
+                        self.need(",")?;
+                    }
+                }
+                TypeExpr::Record(fields, open)
+            } else {
+                let t = self.ty()?;
+                self.need("}")?;
+                TypeExpr::Set(t.into())
+            }
+        } else if self.at("loose") && self.peek(1).kind == Kind::Ident && self.peek(1).pos.line == pos.line {
+            self.next();
+            TypeExpr::Loose(pos, self.ident()?)
+        } else {
+            TypeExpr::Name(pos, self.ident()?)
+        };
+        Ok(if self.eat("?") { TypeExpr::Option(t.into()) } else { t })
+    }
+
+    fn pipe(&mut self) -> Result<Expr> {
+        let e = self.or()?;
+        let pos = e.pos;
+        let alias = if self.eat("as") { Some(self.ident()?) } else { None };
+        let mut stages = vec![];
+        while self.eat("|") {
+            let mut s = self.stage()?;
+            while self.tok().kind == Kind::Dedent {
+                self.next();
+                s.dedent = true;
+            }
+            stages.push(s);
+        }
+        if stages.is_empty() && alias.is_none() {
+            return Ok(e);
+        }
+        Ok(Expr { pos, kind: ExprKind::Pipe(e.into(), alias, stages) })
+    }
+
+    fn fields(&mut self) -> Result<Vec<(String, Expr)>> {
+        self.need("{")?;
+        let mut out: Vec<(String, Expr)> = vec![];
+        while !self.eat("}") {
+            let pos = self.pos();
+            let (n, e) = if self.tok().kind == Kind::Ident && self.peek(1).is(":") {
+                let n = self.ident()?;
+                self.next();
+                (n, self.pipe()?)
+            } else {
+                let e = self.pipe()?;
+                (self.auto_name(&e)?, e)
+            };
+            if out.iter().any(|f| f.0 == n) {
+                return Err(Error::Parse(pos, format!("field `{n}` appears twice; rename one")));
+            }
+            out.push((n, e));
+            if !self.at("}") {
+                self.need(",")?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn auto_name(&self, e: &Expr) -> Result<String> {
+        match &e.kind {
+            ExprKind::Name(n) | ExprKind::Get(_, n, _) => Ok(n.clone()),
+            _ => Err(Error::Parse(e.pos, "a computed field needs a name, as in `total: …`".into())),
+        }
+    }
+
+    fn stage(&mut self) -> Result<Stage> {
+        let pos = self.pos();
+        let n = self.ident()?;
+        let agg = |a| Ok::<_, Error>(StageKind::Agg(a, None));
+        let kind = match n.as_str() {
+            "where" => StageKind::Where(self.or()?),
+            "with" => {
+                let x = self.ident()?;
+                self.need("=")?;
+                StageKind::With(x, self.or()?)
+            }
+            "select" => StageKind::Select(self.fields()?),
+            "group" => {
+                let e = self.or()?;
+                let n = if self.eat("as") { self.ident()? } else { self.auto_name(&e)? };
+                StageKind::Group(e, n)
+            }
+            "flatten" => {
+                let e = self.or()?;
+                self.need("as")?;
+                StageKind::Flatten(e, self.ident()?)
+            }
+            "union" => StageKind::Set(SetOp::Union, self.or()?),
+            "minus" => StageKind::Set(SetOp::Minus, self.or()?),
+            "intersect" => StageKind::Set(SetOp::Intersect, self.or()?),
+            "sort" => {
+                let mut keys = vec![];
+                loop {
+                    let e = self.or()?;
+                    keys.push((e, self.eat("desc")));
+                    // `sort a, b` inside a record: a comma before `name:` starts the next field
+                    let field = self.peek(1).kind == Kind::Ident && self.peek(2).is(":");
+                    if !self.at(",") || field {
+                        break;
+                    }
+                    self.next();
+                }
+                StageKind::Sort(keys)
+            }
+            "take" => StageKind::Take(self.or()?),
+            "first" => StageKind::First,
+            "distinct" => StageKind::Distinct,
+            "expand" => {
+                let e = self.or()?;
+                let depth = if self.eat("as") { Some(self.ident()?) } else { None };
+                let to = if self.eat("to") { Some(self.or()?) } else { None };
+                StageKind::Expand(e, depth, to)
+            }
+            "scan" => {
+                let x = self.ident()?;
+                self.need("=")?;
+                let start = self.or()?;
+                self.need("then")?;
+                StageKind::Scan(x, start, self.or()?)
+            }
+            "lag" => {
+                self.need("as")?;
+                StageKind::Lag(self.ident()?)
+            }
+            "count" => agg(Agg::Count)?,
+            "empty" => agg(Agg::Empty)?,
+            "sum" | "min" | "max" | "avg" | "any" | "all" => {
+                self.need("(")?;
+                let e = self.pipe()?;
+                self.need(")")?;
+                let a = match n.as_str() {
+                    "sum" => Agg::Sum,
+                    "min" => Agg::Min,
+                    "max" => Agg::Max,
+                    "avg" => Agg::Avg,
+                    "any" => Agg::Any,
+                    _ => Agg::All,
+                };
+                StageKind::Agg(a, Some(e))
+            }
+            _ => {
+                let next = self.tok();
+                let value = matches!(next.kind, Kind::Ident | Kind::Num | Kind::Str | Kind::Date | Kind::Instant);
+                let joins = ["as", "then", "else", "in", "is", "desc", "to"].iter().any(|w| next.is(w));
+                if value && !joins && next.pos.line == pos.line {
+                    return Err(Error::Parse(pos, format!("unknown stage `{n}`")));
+                }
+                StageKind::Call(n, if self.at("(") { self.args()? } else { vec![] })
+            }
+        };
+        Ok(Stage { pos, kind, dedent: false })
+    }
+
+    fn args(&mut self) -> Result<Vec<Expr>> {
+        self.need("(")?;
+        let mut a = vec![];
+        while !self.eat(")") {
+            a.push(self.pipe()?);
+            if !self.at(")") {
+                self.need(",")?;
+            }
+        }
+        Ok(a)
+    }
+
+    fn left(&mut self, ops: &[Op], sub: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
+        let mut e = sub(self)?;
+        while let Some(op) = ops.iter().find(|o| self.at(o.text())) {
+            self.next();
+            let r = sub(self)?;
+            e = Expr { pos: e.pos, kind: ExprKind::Bin(*op, e.into(), r.into()) };
+        }
+        Ok(e)
+    }
+    fn or(&mut self) -> Result<Expr> {
+        self.left(&[Op::Or], |p| p.left(&[Op::And], Self::compare))
+    }
+    fn compare(&mut self) -> Result<Expr> {
+        let e = self.default()?;
+        let pos = e.pos;
+        for op in [Op::Eq, Op::Ne, Op::Lt, Op::Gt, Op::Le, Op::Ge] {
+            if self.eat(op.text()) {
+                let r = self.default()?;
+                return Ok(Expr { pos, kind: ExprKind::Bin(op, e.into(), r.into()) });
+            }
+        }
+        if self.eat("in") {
+            let r = self.default()?;
+            return Ok(Expr { pos, kind: ExprKind::In(e.into(), r.into()) });
+        }
+        if self.eat("is") {
+            let some = self.at("some");
+            if !some && !self.at("none") {
+                return self.fail("expected `some` or `none` after `is`");
+            }
+            self.next();
+            return Ok(Expr { pos, kind: ExprKind::Is(e.into(), some) });
+        }
+        Ok(e)
+    }
+    fn default(&mut self) -> Result<Expr> {
+        self.left(&[Op::Default], |p| p.left(&[Op::Add, Op::Sub], |p| p.left(&[Op::Mul, Op::Div], Self::unary)))
+    }
+    fn unary(&mut self) -> Result<Expr> {
+        let pos = self.pos();
+        if self.eat("!") {
+            return Ok(Expr { pos, kind: ExprKind::Not(self.unary()?.into()) });
+        }
+        if self.eat("-") {
+            // The smallest Int has no positive counterpart, so it has to be read with its sign.
+            if self.tok().text == "9223372036854775808" {
+                self.next();
+                return Ok(Expr { pos, kind: ExprKind::Lit(Lit::Int(i64::MIN)) });
+            }
+            return Ok(Expr { pos, kind: ExprKind::Neg(self.unary()?.into()) });
+        }
+        let mut e = self.atom()?;
+        while self.at(".") || self.at("?.") {
+            let opt = self.next().text == "?.";
+            let f = self.ident()?;
+            let kind = if self.at("(") && !opt {
+                ExprKind::Method(e.into(), f, self.args()?)
+            } else {
+                ExprKind::Get(e.into(), f, opt)
+            };
+            e = Expr { pos, kind };
+        }
+        Ok(e)
+    }
+    fn atom(&mut self) -> Result<Expr> {
+        let pos = self.pos();
+        if self.eat("(") {
+            let e = self.pipe()?;
+            self.need(")")?;
+            return Ok(e);
+        }
+        if self.at("{") {
+            return Ok(Expr { pos, kind: ExprKind::Record(self.fields()?) });
+        }
+        let bad = |m: &str| Err(Error::Parse(pos, m.into()));
+        let found = self.found();
+        let t = self.next();
+        let kind = match t.kind {
+            Kind::Num if t.text.contains('.') => match parse_decimal(&t.text) {
+                Some((n, s)) => ExprKind::Lit(Lit::Decimal(n, s)),
+                None => return bad("this decimal has more than 38 digits"),
+            },
+            Kind::Num => match t.text.parse() {
+                Ok(n) => ExprKind::Lit(Lit::Int(n)),
+                Err(_) => return bad("this whole number is too large for an Int"),
+            },
+            Kind::Str => ExprKind::Lit(Lit::Text(t.text[1..t.text.len() - 1].to_string())),
+            Kind::Date => match parse_date(&t.text[1..]) {
+                Some(d) => ExprKind::Lit(Lit::Date(d)),
+                None => return bad("this isn't a date; write one like `@2026-01-31`"),
+            },
+            Kind::Instant => match parse_instant(&t.text[1..]) {
+                Some(d) => ExprKind::Lit(Lit::Instant(d)),
+                None => return bad("this isn't an instant; write one like `@2026-01-31T09:30:00Z`"),
+            },
+            Kind::Ident => match t.text.as_str() {
+                "true" | "false" => ExprKind::Lit(Lit::Bool(t.text == "true")),
+                "none" => ExprKind::None,
+                "some" if self.at("(") => {
+                    let mut a = self.args()?;
+                    if a.len() != 1 {
+                        return bad("`some` takes one value");
+                    }
+                    ExprKind::Some(a.remove(0).into())
+                }
+                "if" => {
+                    let c = self.or()?;
+                    self.need("then")?;
+                    let a = self.or()?;
+                    self.need("else")?;
+                    ExprKind::If(c.into(), a.into(), self.or()?.into())
+                }
+                "match" => {
+                    let e = self.or()?;
+                    self.need("{")?;
+                    let mut arms = vec![];
+                    while !self.eat("}") {
+                        let mut cases = vec![];
+                        loop {
+                            let n = self.ident()?;
+                            let mut bind = None;
+                            if self.eat("(") {
+                                bind = Some(self.ident()?);
+                                self.need(")")?;
+                            }
+                            cases.push((n, bind));
+                            if !self.eat(",") {
+                                break;
+                            }
+                        }
+                        self.need("=>")?;
+                        arms.push(Arm { cases, body: self.pipe()? });
+                        if !self.at("}") {
+                            self.need(",")?;
+                        }
+                    }
+                    ExprKind::Match(e.into(), arms)
+                }
+                _ if self.at("(") => ExprKind::Call(t.text, self.args()?),
+                _ => ExprKind::Name(t.text),
+            },
+            _ => return Err(Error::Parse(pos, format!("expected a value, found {found}"))),
+        };
+        Ok(Expr { pos, kind })
+    }
+}

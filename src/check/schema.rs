@@ -1,0 +1,190 @@
+use super::types::*;
+use crate::error::{Error, Pos, Result};
+use crate::syntax::ast::{self, TypeExpr};
+
+#[derive(Clone, Debug)]
+pub struct Table {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
+    pub key: Vec<String>,
+    pub many: Vec<(String, String, String)>,
+    pub from: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Schema {
+    pub enums: Vec<(String, Vec<String>)>,
+    pub tables: Vec<Table>,
+}
+
+fn err<T>(pos: Pos, m: String) -> Result<T> {
+    Err(Error::Type(pos, m))
+}
+
+impl Table {
+    pub fn key_set(&self) -> Fields {
+        self.key.iter().cloned().collect()
+    }
+}
+
+impl Schema {
+    pub fn new(d: &ast::Program) -> Result<Schema> {
+        let mut s = Schema { enums: d.enums.clone(), tables: vec![] };
+        // Names first, so tables can refer to each other in any order.
+        for t in &d.tables {
+            s.tables.push(Table {
+                name: t.name.clone(),
+                fields: vec![],
+                key: t.key.clone(),
+                many: t.many.clone(),
+                from: t.from.clone(),
+            });
+        }
+        for (i, t) in d.tables.iter().enumerate() {
+            if t.key.is_empty() {
+                let m = format!("table `{}` needs a key; use `key row: Auto` if the data has none", t.name);
+                return err(t.pos, m);
+            }
+            for (n, ty) in &t.fields {
+                let ty = match ty {
+                    TypeExpr::Name(_, id) if id == "Id" => Ty::Id(t.name.clone()),
+                    ty => s.ty(ty)?,
+                };
+                let plain = if let Ty::Option(t) = &ty { t } else { &ty };
+                if matches!(plain, Ty::Coll(_) | Ty::Record(_) | Ty::Option(_)) {
+                    return Err(Error::Unsupported(format!("nested data in a stored column, as in `{}.{n}`", t.name)));
+                }
+                s.tables[i].fields.push((n.clone(), ty));
+            }
+            for k in &t.key {
+                match s.tables[i].fields.iter().find(|f| f.0 == *k) {
+                    None => return err(t.pos, format!("the key of `{}` names `{k}`, which isn't a field", t.name)),
+                    Some((_, Ty::Option(_))) => return err(t.pos, format!("key field `{k}` can't be optional")),
+                    _ => {}
+                }
+            }
+        }
+        for t in &d.tables {
+            for (n, of, via) in &t.many {
+                let Some(ct) = s.table(of) else { return err(t.pos, format!("unknown table `{of}`")) };
+                let vt = ct.fields.iter().find(|f| f.0 == *via).map(|f| match &f.1 {
+                    Ty::Option(t) => (**t).clone(),
+                    t => t.clone(),
+                });
+                if vt != Some(Ty::Id(t.name.clone())) && vt != Some(Ty::Loose(t.name.clone())) {
+                    return err(t.pos, format!("`{of}.{via}` is not a reference to `{}`, as `{n}` needs", t.name));
+                }
+                if t.key.len() > 1 {
+                    return Err(Error::Unsupported(format!(
+                        "references to `{}`, whose key has several fields",
+                        t.name
+                    )));
+                }
+            }
+        }
+        for t in &s.tables {
+            for (n, ty) in &t.fields {
+                let plain = if let Ty::Option(t) = ty { t } else { ty };
+                if let Ty::Id(r) | Ty::Loose(r) = plain
+                    && s.table(r).unwrap().key.len() > 1
+                {
+                    let m = format!("`{}.{n}`: references to `{r}`, whose key has several fields", t.name);
+                    return Err(Error::Unsupported(m));
+                }
+            }
+        }
+        Ok(s)
+    }
+
+    pub fn table(&self, n: &str) -> Option<&Table> {
+        self.tables.iter().find(|t| t.name == n)
+    }
+    pub fn cases(&self, n: &str) -> &[String] {
+        self.enums.iter().find(|e| e.0 == n).map_or(&[], |e| &e.1)
+    }
+
+    pub fn ty(&self, t: &TypeExpr) -> Result<Ty> {
+        Ok(match t {
+            TypeExpr::Option(t) => self.ty(t)?.opt(),
+            TypeExpr::Set(t) => Ty::set(self.ty(t)?, []),
+            TypeExpr::List(t) => {
+                Coll { list: true, elem: self.ty(t)?, keys: Default::default(), det: None, via: None }.into()
+            }
+            TypeExpr::Record(fs, _) => Ty::Record(Record {
+                fields: fs.iter().map(|(n, t)| Ok((n.clone(), self.ty(t)?))).collect::<Result<_>>()?,
+                virt: Fields::new(),
+            }),
+            TypeExpr::Loose(pos, n) => match self.table(n) {
+                Some(_) => Ty::Loose(n.clone()),
+                None => return err(*pos, format!("unknown table `{n}`")),
+            },
+            TypeExpr::Name(pos, n) => match n.as_str() {
+                "Bool" => Ty::Bool,
+                "Int" => Ty::Int,
+                "Decimal" => Ty::Decimal,
+                "Text" => Ty::Text,
+                "Date" => Ty::Date,
+                "Instant" => Ty::Instant,
+                "Duration" => Ty::Duration,
+                "Auto" => Ty::Auto,
+                _ if self.enums.iter().any(|e| e.0 == *n) => Ty::Enum(n.clone()),
+                _ if self.table(n).is_some() => Ty::Id(n.clone()),
+                _ => return err(*pos, format!("unknown type `{n}`")),
+            },
+        })
+    }
+
+    /// The fields of a row, with `many` fields last. `None` when the type isn't a record.
+    pub fn record(&self, t: &Ty) -> Option<Record> {
+        match t {
+            Ty::Record(r) => Some(r.clone()),
+            Ty::Row(n) => {
+                let t = self.table(n)?;
+                let mut r = Record { fields: t.fields.clone(), virt: Fields::new() };
+                for (f, of, via) in &t.many {
+                    let many = Coll {
+                        list: false,
+                        elem: Ty::Row(of.clone()),
+                        keys: [self.table(of)?.key_set()].into(),
+                        det: Some(t.key_set()),
+                        via: Some((via.clone(), t.key[0].clone())),
+                    };
+                    r.fields.push((f.clone(), many.into()));
+                    r.virt.insert(f.clone());
+                }
+                Some(r)
+            }
+            _ => None,
+        }
+    }
+
+    /// The type both sides have, if they can stand in for each other.
+    pub fn join(&self, a: &Ty, b: &Ty) -> Option<Ty> {
+        match (a, b) {
+            (Ty::Never, t) | (t, Ty::Never) => Some(t.clone()),
+            (Ty::Int, Ty::Decimal) | (Ty::Decimal, Ty::Int) => Some(Ty::Decimal),
+            (Ty::Id(x), Ty::Loose(y)) | (Ty::Loose(x), Ty::Id(y)) if x == y => Some(Ty::Loose(x.clone())),
+            (Ty::Option(x), Ty::Option(y)) => Some(self.join(x, y)?.opt()),
+            _ => self.same(a, b).then(|| a.clone()),
+        }
+    }
+
+    pub fn same(&self, a: &Ty, b: &Ty) -> bool {
+        match (a, b) {
+            (Ty::Row(x), Ty::Row(y)) if x == y => true,
+            (Ty::Option(x), Ty::Option(y)) => self.same(x, y),
+            (Ty::Coll(x), Ty::Coll(y)) => x.list == y.list && self.same(&x.elem, &y.elem),
+            (Ty::Row(_) | Ty::Record(_), Ty::Row(_) | Ty::Record(_)) => {
+                let real = |t| {
+                    let r = self.record(t).unwrap();
+                    let mut f: Vec<_> = r.fields.into_iter().filter(|f| !r.virt.contains(&f.0)).collect();
+                    f.sort_by(|a, b| a.0.cmp(&b.0));
+                    f
+                };
+                let (x, y) = (real(a), real(b));
+                x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| p.0 == q.0 && self.same(&p.1, &q.1))
+            }
+            _ => a == b,
+        }
+    }
+}

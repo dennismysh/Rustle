@@ -1,0 +1,2 @@
+// Customers with no email
+customers | where email is none

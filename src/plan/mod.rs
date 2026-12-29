@@ -1,0 +1,1593 @@
+//! Core to DataFusion plans.
+//!
+//! The engine has no idea of a query inside a row, so each nested pipeline becomes a plan of its own
+//! that computes the answer for every enclosing row at once, and is joined back. `orders | select
+//! { id, total: items | sum(price) }` groups `items` by order and joins the totals to `orders`.
+//!
+//! Planning a row expression happens inside a [`Frame`], the relation whose rows it is about. When a
+//! nested pipeline mentions a row further out, that row's columns are joined in first (`import`).
+mod value;
+
+use crate::check::{Schema, Ty};
+use crate::core::*;
+use crate::error::Error;
+use crate::exec::Expand as ExpandNode;
+use crate::exec::functions::{self as f, Math};
+use crate::syntax::ast::{Agg, Lit, Op, SetOp};
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::common::{Column, JoinType, NullEquality, ScalarValue};
+use datafusion::functions::expr_fn as sf;
+use datafusion::functions_aggregate::expr_fn as af;
+use datafusion::functions_window::expr_fn as wf;
+use datafusion::logical_expr::*;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::rc::Rc;
+use value::*;
+
+/// What a table looks like once its file has been opened: one column per stored field.
+#[derive(Clone)]
+pub struct Source {
+    pub plan: LogicalPlan,
+}
+
+pub enum Failure {
+    /// Planning stopped because it needs this table opened first.
+    Open(String),
+    Error(Error),
+}
+
+impl From<Error> for Failure {
+    fn from(e: Error) -> Self {
+        Failure::Error(e)
+    }
+}
+impl From<datafusion::error::DataFusionError> for Failure {
+    fn from(e: datafusion::error::DataFusionError) -> Self {
+        Failure::Error(e.into())
+    }
+}
+type R<T> = std::result::Result<T, Failure>;
+
+fn unsupported<T>(m: impl Into<String>) -> R<T> {
+    Err(Error::Unsupported(m.into()).into())
+}
+
+struct Frame {
+    rel: Rel,
+    /// Matched with `rel.link`; expressions over the frame below.
+    out: Vec<Expr>,
+    /// Columns of the frame below that have been joined in.
+    imports: HashMap<Expr, Expr>,
+}
+
+pub struct Planner<'a> {
+    schema: &'a Schema,
+    sources: &'a HashMap<String, Source>,
+    params: HashMap<String, Val>,
+    frames: Vec<Frame>,
+    env: HashMap<Slot, (usize, Val)>,
+    names: usize,
+    /// Overflow checks placed so far.
+    checks: usize,
+}
+
+/// Plans a whole query. The output has a column per field, or one called `value`.
+pub fn plan(
+    schema: &Schema,
+    sources: &HashMap<String, Source>,
+    params: &HashMap<String, Core>,
+    main: &Core,
+    ty: &Ty,
+) -> R<LogicalPlan> {
+    let mut p =
+        Planner { schema, sources, params: HashMap::new(), frames: vec![], env: HashMap::new(), names: 0, checks: 0 };
+    let unit = LogicalPlanBuilder::empty(true).build()?;
+    p.push(
+        Rel { plan: unit, row: Val::Rec(vec![]), link: vec![], ident: vec![], order: None, followed: HashMap::new() },
+        vec![],
+    );
+    for (n, c) in params {
+        let v = p.ev(c)?;
+        p.params.insert(n.clone(), v);
+    }
+    let (row, order) = if matches!(ty, Ty::Coll(_)) {
+        let (rel, out) = p.coll(main)?;
+        p.push(rel, out);
+        if !p.top().rel.link.is_empty() {
+            p.correlate(&[])?;
+        }
+        (p.top().rel.row.clone(), p.top().rel.order.clone())
+    } else {
+        (p.ev(main)?, None)
+    };
+    let mut cols = vec![];
+    match &row {
+        Val::Rec(fs) => {
+            for x in fs.iter().filter(|x| !x.virt) {
+                cols.push(p.output(&x.val, lit(true))?.alias(x.name.as_str()));
+            }
+        }
+        v => cols.push(p.output(v, lit(true))?.alias("value")),
+    }
+    let mut b = LogicalPlanBuilder::from(p.frames.pop().unwrap().rel.plan);
+    if let Some(o) = order {
+        b = b.sort(sort_exprs(&o))?;
+    }
+    Ok(b.project(cols)?.build()?)
+}
+
+/// `none` sorts first, so it comes last when descending.
+fn sort_exprs(o: &[(Expr, bool)]) -> Vec<SortExpr> {
+    o.iter().map(|(e, desc)| e.clone().sort(!desc, !desc)).collect()
+}
+
+fn col(n: &str) -> Expr {
+    Expr::Column(Column::from_name(n))
+}
+
+fn literal(l: &Lit) -> Scalar {
+    let v = match l {
+        Lit::Bool(b) => ScalarValue::Boolean(Some(*b)),
+        Lit::Int(i) => ScalarValue::Int64(Some(*i)),
+        Lit::Decimal(n, s) => {
+            let digits = (n.unsigned_abs().checked_ilog10().unwrap_or(0) + 1).max(*s as u32).max(1);
+            ScalarValue::Decimal128(Some(*n), digits as u8, *s as i8)
+        }
+        Lit::Text(t) => ScalarValue::Utf8(Some(t.clone())),
+        Lit::Date(d) => ScalarValue::Date32(Some(*d)),
+        Lit::Instant(t) => ScalarValue::TimestampMicrosecond(Some(*t), Some("UTC".into())),
+    };
+    Scalar::new(lit(v.clone()), v.data_type())
+}
+
+fn digits(t: &DataType) -> Option<(u8, i8)> {
+    match t {
+        DataType::Decimal128(p, s) => Some((*p, *s)),
+        _ => None,
+    }
+}
+
+/// Whole numbers as decimals. An Int has at most 19 digits.
+fn to_decimal(s: &Scalar) -> Scalar {
+    if s.dt != DataType::Int64 {
+        return s.clone();
+    }
+    let dt = DataType::Decimal128(19, 0);
+    Scalar { e: cast(s.e.clone(), dt.clone()), dt, ..s.clone() }
+}
+
+/// Gives two scalars one type, for comparing them or for choosing between them.
+fn align(a: &Scalar, b: &Scalar) -> (Scalar, Scalar) {
+    if a.dt == b.dt {
+        return (a.clone(), b.clone());
+    }
+    let (x, y) = (to_decimal(a), to_decimal(b));
+    if let Some(((p1, s1), (p2, s2))) = digits(&x.dt).zip(digits(&y.dt)) {
+        let s = s1.max(s2);
+        let p = (p1 as i16 - s1 as i16).max(p2 as i16 - s2 as i16) + s as i16;
+        let dt = DataType::Decimal128(p.min(38) as u8, s);
+        let fit = |v: &Scalar| {
+            if v.dt == dt {
+                return v.clone();
+            }
+            let e = if p <= 38 { cast(v.e.clone(), dt.clone()) } else { try_cast(v.e.clone(), dt.clone()) };
+            Scalar { e, dt: dt.clone(), tag: v.tag.clone(), risky: v.risky || p > 38 }
+        };
+        return (fit(&x), fit(&y));
+    }
+    // The same Rustle type held in two encodings, such as Utf8 and Utf8View, or a number given for a text ID.
+    if b.dt.is_string() && !a.dt.is_string() {
+        let e = cast(a.e.clone(), b.dt.clone());
+        return (Scalar { e, dt: b.dt.clone(), ..a.clone() }, b.clone());
+    }
+    let e = cast(b.e.clone(), a.dt.clone());
+    (a.clone(), Scalar { e, dt: a.dt.clone(), ..b.clone() })
+}
+
+fn and(a: Expr, b: Expr) -> Expr {
+    if yes(&a) || no(&b) {
+        b
+    } else if yes(&b) || no(&a) {
+        a
+    } else {
+        a.and(b)
+    }
+}
+fn or(a: Expr, b: Expr) -> Expr {
+    if yes(&a) || no(&b) {
+        a
+    } else if yes(&b) || no(&a) {
+        b
+    } else {
+        a.or(b)
+    }
+}
+fn negate(e: Expr) -> Expr {
+    match e {
+        Expr::Not(x) => *x,
+        e if yes(&e) => lit(false),
+        e if no(&e) => lit(true),
+        e => not(e),
+    }
+}
+fn choose(c: &Expr, a: Expr, b: Expr) -> Expr {
+    if a == b || yes(c) {
+        return a;
+    }
+    if no(c) {
+        return b;
+    }
+    if yes(&a) && no(&b) {
+        return c.clone();
+    }
+    if no(&a) && yes(&b) {
+        return negate(c.clone());
+    }
+    if no(&b) {
+        return and(c.clone(), a);
+    }
+    when(c.clone(), a).otherwise(b).expect("both branches were given")
+}
+
+/// `if c then a else b`, pushed down to the leaves.
+fn merge(c: &Expr, a: &Val, b: &Val) -> R<Val> {
+    Ok(match (a, b) {
+        (Val::Never, x) | (x, Val::Never) => x.clone(),
+        (Val::S(x), Val::S(y)) => {
+            let (x, y) = align(x, y);
+            let risky = x.risky || y.risky;
+            // `customer?.name ?? "Guest"`
+            let e = match c {
+                Expr::IsNotNull(v) if **v == x.e && !x.risky => sf::coalesce(vec![x.e.clone(), y.e]),
+                _ => choose(c, x.e.clone(), y.e),
+            };
+            Val::S(Scalar { e, risky, ..x })
+        }
+        (Val::Opt(i, x), Val::Opt(j, y)) => Val::Opt(choose(c, i.clone(), j.clone()), merge(c, x, y)?.into()),
+        (Val::Rec(xs), Val::Rec(_)) => {
+            let mut out = vec![];
+            for x in xs {
+                match b.field(&x.name) {
+                    Some(y) if !x.virt => out.push(Field { val: merge(c, &x.val, y)?, ..x.clone() }),
+                    Some(Val::Many { key: k2, .. }) => {
+                        if let Val::Many { table, via, key } = &x.val {
+                            let key = choose(c, key.clone(), k2.clone());
+                            let val = Val::Many { table: table.clone(), via: via.clone(), key };
+                            out.push(Field { val, ..x.clone() });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Val::Rec(out)
+        }
+        _ => return unsupported("choosing between two sets with `if`, `match` or `??`"),
+    })
+}
+
+fn compare(op: Op, a: &Scalar, b: &Scalar) -> Scalar {
+    let (a, b) = align(a, b);
+    let o = match op {
+        Op::Eq => Operator::Eq,
+        Op::Ne => Operator::NotEq,
+        Op::Lt => Operator::Lt,
+        Op::Gt => Operator::Gt,
+        Op::Le => Operator::LtEq,
+        _ => Operator::GtEq,
+    };
+    Scalar::bool(binary_expr(a.e, o, b.e), a.risky || b.risky)
+}
+
+fn equal(a: &Val, b: &Val) -> R<Scalar> {
+    Ok(match (a, b) {
+        (Val::Never, _) | (_, Val::Never) => Scalar::bool(lit(true), false),
+        (Val::S(x), Val::S(y)) => compare(Op::Eq, x, y),
+        (Val::Opt(i, x), Val::Opt(j, y)) => {
+            if no(j) {
+                return Ok(Scalar::bool(negate(i.clone()), false));
+            }
+            if no(i) {
+                return Ok(Scalar::bool(negate(j.clone()), false));
+            }
+            if let (Val::S(p), Val::S(q)) = (&**x, &**y)
+                && simple(i, p)
+                && simple(j, q)
+            {
+                let (p, q) = align(p, q);
+                if !p.risky && !q.risky {
+                    return Ok(Scalar::bool(binary_expr(p.e, Operator::IsNotDistinctFrom, q.e), false));
+                }
+            }
+            let v = equal(x, y)?;
+            if yes(j) {
+                return Ok(Scalar { e: and(i.clone(), v.e), ..v });
+            }
+            if yes(i) {
+                return Ok(Scalar { e: and(j.clone(), v.e), ..v });
+            }
+            let both = i.clone().eq(j.clone());
+            Scalar { e: both.and(negate(i.clone()).or(v.e)), ..v }
+        }
+        (Val::Rec(xs), Val::Rec(_)) => {
+            let mut out = Scalar::bool(lit(true), false);
+            for x in xs.iter().filter(|x| !x.virt) {
+                let Some(y) = b.field(&x.name) else { return unsupported("comparing these records") };
+                let v = equal(&x.val, y)?;
+                out = Scalar::bool(and(out.e, v.e), out.risky || v.risky);
+            }
+            out
+        }
+        _ => return unsupported("comparing two sets with `==`"),
+    })
+}
+
+fn not_scalar<T>() -> R<T> {
+    Err(Error::Engine("expected a plain value; this is a bug in Rustle".into()).into())
+}
+
+impl Planner<'_> {
+    fn fresh(&mut self) -> String {
+        self.names += 1;
+        // `#` can't appear in a Rustle name, so these never clash with output fields.
+        format!("#{}", self.names)
+    }
+    fn top(&mut self) -> &mut Frame {
+        self.frames.last_mut().unwrap()
+    }
+    fn push(&mut self, rel: Rel, out: Vec<Expr>) {
+        self.frames.push(Frame { rel, out, imports: HashMap::new() });
+    }
+    fn pop(&mut self) -> (Rel, Vec<Expr>) {
+        let x = self.frames.pop().unwrap();
+        (x.rel, x.out)
+    }
+    /// Starts work on the rows of a collection, naming the current one.
+    fn enter(&mut self, (rel, out): (Rel, Vec<Expr>), slot: Slot) {
+        let row = rel.row.clone();
+        self.push(rel, out);
+        self.env.insert(slot, (self.frames.len() - 1, row));
+    }
+
+    /// Adds computed columns to a plan and returns them. Plain columns are left alone.
+    fn extend(&mut self, plan: &mut LogicalPlan, exprs: &[Expr]) -> R<Vec<Expr>> {
+        let mut out = vec![];
+        let mut add: Vec<(Expr, String)> = vec![];
+        for e in exprs {
+            if matches!(e, Expr::Column(_)) {
+                out.push(e.clone());
+            } else if let Some((_, n)) = add.iter().find(|x| x.0 == *e) {
+                out.push(col(n));
+            } else {
+                let n = self.fresh();
+                out.push(col(&n));
+                add.push((e.clone(), n));
+            }
+        }
+        if !add.is_empty() {
+            let mut all: Vec<Expr> = plan.schema().columns().into_iter().map(Expr::Column).collect();
+            all.extend(add.into_iter().map(|(e, n)| e.alias(n)));
+            *plan = LogicalPlanBuilder::from(plan.clone()).project(all)?.build()?;
+        }
+        Ok(out)
+    }
+
+    /// Joins two plans on pairs of values, where NULL equals NULL.
+    fn join(
+        &mut self,
+        mut a: LogicalPlan,
+        mut b: LogicalPlan,
+        how: JoinType,
+        left: &[Expr],
+        right: &[Expr],
+    ) -> R<LogicalPlan> {
+        if left.is_empty() {
+            let l = LogicalPlanBuilder::from(a);
+            return Ok(match how {
+                JoinType::Inner => l.cross_join(b)?,
+                _ => l.join_on(b, how, [lit(true)])?,
+            }
+            .build()?);
+        }
+        let cols = |v: Vec<Expr>| -> Vec<Column> {
+            v.into_iter().map(|e| if let Expr::Column(c) = e { c } else { unreachable!() }).collect()
+        };
+        let l = cols(self.extend(&mut a, left)?);
+        let r = cols(self.extend(&mut b, right)?);
+        Ok(LogicalPlanBuilder::from(a).join_detailed(b, how, (l, r), None, NullEquality::NullEqualsNull)?.build()?)
+    }
+
+    /// A copy with columns of its own, so the same rows can be used twice in one plan.
+    fn copy(&mut self, r: &Rel) -> R<Rel> {
+        let mut names: HashMap<Expr, Expr> = HashMap::new();
+        let mut cols = vec![];
+        let mut used = r.row.leaves();
+        used.extend(r.link.iter().chain(&r.ident).cloned());
+        used.extend(r.order.iter().flatten().map(|o| o.0.clone()));
+        for e in used {
+            for c in e.column_refs() {
+                let c = Expr::Column(c.clone());
+                if let Entry::Vacant(slot) = names.entry(c.clone()) {
+                    let n = self.fresh();
+                    cols.push(c.alias(&n));
+                    slot.insert(col(&n));
+                }
+            }
+        }
+        if cols.is_empty() {
+            cols.push(lit(true).alias(self.fresh()));
+        }
+        let go = |v: &[Expr]| v.iter().map(|e| rename(e, &names)).collect();
+        Ok(Rel {
+            plan: LogicalPlanBuilder::from(r.plan.clone()).project(cols)?.build()?,
+            row: r.row.map(&mut |e| rename(e, &names)),
+            link: go(&r.link),
+            ident: go(&r.ident),
+            order: r.order.as_ref().map(|o| o.iter().map(|(e, d)| (rename(e, &names), *d)).collect()),
+            followed: HashMap::new(),
+        })
+    }
+
+    fn scan(&mut self, table: &str) -> R<Rel> {
+        let Some(src) = self.sources.get(table) else { return Err(Failure::Open(table.into())) };
+        let t = self.schema.table(table).unwrap().clone();
+        let (mut cols, mut fields) = (vec![], vec![]);
+        for (n, ty) in &t.fields {
+            let name = self.fresh();
+            cols.push(col(n).alias(&name));
+            let dt = src.plan.schema().field_with_unqualified_name(n)?.data_type().clone();
+            let (ty, opt) = if let Ty::Option(t) = ty { (&**t, true) } else { (ty, false) };
+            let tag = match ty {
+                Ty::Enum(e) => Tag::Enum(e.clone()),
+                Ty::Duration => Tag::Duration,
+                _ => Tag::Plain,
+            };
+            let s = Scalar { e: col(&name), dt, tag, risky: false };
+            fields.push(Field { name: n.clone(), val: if opt { Val::nullable(s) } else { s.into() }, virt: false });
+        }
+        let ident: Vec<Expr> = t
+            .key
+            .iter()
+            .map(|k| match &fields.iter().find(|f| f.name == *k).unwrap().val {
+                Val::S(s) => s.e.clone(),
+                _ => unreachable!("a key field is never optional"),
+            })
+            .collect();
+        for (n, of, via) in &t.many {
+            let val = Val::Many { table: of.clone(), via: via.clone(), key: ident[0].clone() };
+            fields.push(Field { name: n.clone(), val, virt: true });
+        }
+        Ok(Rel {
+            plan: LogicalPlanBuilder::from(src.plan.clone()).project(cols)?.build()?,
+            row: Val::Rec(fields),
+            link: vec![],
+            ident,
+            order: None,
+            followed: HashMap::new(),
+        })
+    }
+
+    /// Joins columns of the frame below into the top one. Afterwards each row of the top frame belongs to
+    /// exactly one row below, and rows whose parent was filtered out are gone.
+    fn correlate(&mut self, want: &[Expr]) -> R<Vec<Expr>> {
+        let n = self.frames.len();
+        let below = &self.frames[n - 2].rel;
+        let whole: Vec<Expr> = below.link.iter().chain(&below.ident).cloned().collect();
+        let mut plan = below.plan.clone();
+        let link = self.frames[n - 1].out.clone();
+        let mut from = link.clone();
+        from.extend(whole.iter().cloned());
+        from.extend(want.iter().cloned());
+        let mut cols = vec![];
+        let mut names = vec![];
+        for e in from {
+            let name = self.fresh();
+            cols.push(e.alias(&name));
+            names.push(col(&name));
+        }
+        if cols.is_empty() {
+            let name = self.fresh();
+            cols.push(lit(true).alias(name));
+        }
+        plan = LogicalPlanBuilder::from(plan).project(cols)?.build()?;
+        let (a, rest) = names.split_at(link.len());
+        let (b, got) = rest.split_at(whole.len());
+        let rel = self.frames[n - 1].rel.clone();
+        let joined = self.join(rel.plan, plan, JoinType::Inner, &rel.link, a)?;
+        let top = self.top();
+        top.rel.plan = joined;
+        top.rel.link = b.to_vec();
+        top.out = whole;
+        Ok(got.to_vec())
+    }
+
+    /// Brings a value from frame `level` to the top one.
+    fn import(&mut self, level: usize, v: &Val) -> R<Val> {
+        let mut v = v.clone();
+        let top = self.frames.split_off(level + 1);
+        for frame in top {
+            self.frames.push(frame);
+            let mut need: Vec<Expr> = vec![];
+            for e in v.leaves() {
+                if has_columns(&e) && !self.top().imports.contains_key(&e) && !need.contains(&e) {
+                    need.push(e);
+                }
+            }
+            if !need.is_empty() {
+                let got = self.correlate(&need)?;
+                self.top().imports.extend(need.into_iter().zip(got));
+            }
+            let m = &self.top().imports;
+            v = v.map(&mut |e| m.get(e).cloned().unwrap_or_else(|| e.clone()));
+        }
+        Ok(v)
+    }
+
+    /// Guards a value that may have overflowed, so the query stops if a real row needs it.
+    /// Rows whose parent is gone don't count, so they are dropped first.
+    fn need(&mut self, s: &Scalar, when: Expr) -> R<Expr> {
+        if !s.risky {
+            return Ok(s.e.clone());
+        }
+        self.checks += 1;
+        if self.frames.len() > 1 && !self.top().rel.link.is_empty() {
+            let n = self.frames.len();
+            let below = &self.frames[n - 2].rel;
+            let whole: Vec<Expr> = below.link.iter().chain(&below.ident).cloned().collect();
+            if self.frames[n - 1].out != whole || !self.top().imports.contains_key(&lit("whole")) {
+                self.correlate(&[])?;
+                self.top().imports.insert(lit("whole"), lit("whole"));
+            }
+        }
+        let rel = &self.top().rel;
+        Ok(f::check(s.e.clone(), when, rel.link.iter().chain(&rel.ident).cloned()))
+    }
+
+    fn scalar(&mut self, c: &Core) -> R<Scalar> {
+        match self.ev(c)? {
+            Val::S(s) => Ok(s),
+            _ => not_scalar(),
+        }
+    }
+
+    fn follow(&mut self, table: &str, key: &Scalar, loose: bool) -> R<Val> {
+        let memo = (table.to_string(), key.e.clone());
+        let full = match self.top().rel.followed.get(&memo) {
+            Some(v) => v.clone(),
+            None => {
+                let t = self.scan(table)?;
+                let plan = self.top().rel.plan.clone();
+                let k = Scalar::new(t.ident[0].clone(), t.ident[0].get_type(t.plan.schema())?);
+                let (_, on) = align(&k, key);
+                let joined = self.join(plan, t.plan, JoinType::Left, &[on.e], &t.ident)?;
+                self.top().rel.plan = joined;
+                let v = Val::Opt(t.ident[0].clone().is_not_null(), t.row.into());
+                self.top().rel.followed.insert(memo, v.clone());
+                v
+            }
+        };
+        let Val::Opt(is, row) = full else { unreachable!() };
+        if loose {
+            return Ok(Val::Opt(is, row));
+        }
+        // The row's key is the reference itself, which keeps it recognisable as a key.
+        let id = as_column_of(&is);
+        Ok(row.map(&mut |e| if *e == id { key.e.clone() } else { e.clone() }))
+    }
+
+    /// A collection, ready to be changed.
+    fn coll(&mut self, c: &Core) -> R<(Rel, Vec<Expr>)> {
+        let shared = matches!(c, Core::Var(_) | Core::Get(..) | Core::Param(_));
+        match self.ev(c)? {
+            Val::Nested(n) if shared => Ok((self.copy(&n.rel)?, n.out)),
+            Val::Nested(n) => Ok((Rc::try_unwrap(n.rel).unwrap_or_else(|r| (*r).clone()), n.out)),
+            Val::Many { table, via, key } => {
+                let mut r = self.scan(&table)?;
+                let link = match r.row.field(&via) {
+                    Some(Val::S(s)) => s.e.clone(),
+                    Some(Val::Opt(is, v)) => {
+                        let Val::S(s) = &**v else { return not_scalar() };
+                        r.plan = LogicalPlanBuilder::from(r.plan.clone()).filter(is.clone())?.build()?;
+                        s.e.clone()
+                    }
+                    _ => return not_scalar(),
+                };
+                r.link = vec![link];
+                Ok((r, vec![key]))
+            }
+            Val::Array(_) => unsupported("reading a nested set again after the key was dropped"),
+            _ => not_scalar(),
+        }
+    }
+
+    fn nested(&self, (rel, out): (Rel, Vec<Expr>)) -> Val {
+        Val::Nested(Nested { rel: Rc::new(rel), out })
+    }
+
+    /// The parts of a condition joined by `&&`.
+    fn parts(&mut self, c: &Core, out: &mut Vec<Scalar>) -> R<()> {
+        if let Core::Bin(Op::And, a, b) = c {
+            self.parts(a, out)?;
+            return self.parts(b, out);
+        }
+        let s = self.scalar(c)?;
+        out.push(s);
+        Ok(())
+    }
+
+    /// Keeps the rows of the top frame that pass.
+    fn filter(&mut self, c: &Core, wanted: bool) -> R<()> {
+        let mut parts = vec![];
+        if wanted {
+            self.parts(c, &mut parts)?;
+        } else {
+            let s = self.scalar(c)?;
+            parts.push(Scalar { e: negate(s.e), ..s });
+        }
+        let risky = parts.iter().any(|p| p.risky);
+        let whole = parts.iter().fold(lit(true), |a, p| and(a, p.e.clone()));
+        let mut keep: Vec<Expr> = parts.into_iter().filter(|p| !p.risky).map(|p| p.e).collect();
+        if risky {
+            // A false part settles the matter even if another part overflowed, as `&&` promises.
+            keep.push(self.need(&Scalar::bool(whole, true), lit(true))?);
+        }
+        let top = self.top();
+        let mut b = LogicalPlanBuilder::from(top.rel.plan.clone());
+        if let Some(e) = keep.into_iter().filter(|e| !yes(e)).reduce(Expr::and) {
+            b = b.filter(e)?;
+        }
+        top.rel.plan = b.build()?;
+        Ok(())
+    }
+
+    /// Turns a value into columns that identify it, returning the same value read from them.
+    fn store(&mut self, v: &Val, guard: Expr, cols: &mut Vec<Expr>) -> R<Val> {
+        let mut add = |e: Expr| {
+            cols.push(e.clone());
+            e
+        };
+        Ok(match v {
+            Val::Never => Val::Never,
+            Val::S(s) => {
+                let e = self.need(s, guard.clone())?;
+                let e = if yes(&guard) { e } else { choose(&guard, e, lit(ScalarValue::try_from(&s.dt)?)) };
+                Val::S(Scalar { e: add(e), risky: false, ..s.clone() })
+            }
+            Val::Opt(is, x) => {
+                if let Val::S(s) = &**x {
+                    if simple(is, s) && yes(&guard) {
+                        add(s.e.clone());
+                        return Ok(v.clone());
+                    }
+                    let g = and(guard, is.clone());
+                    let Val::S(s) = self.store(x, g, cols)? else { unreachable!() };
+                    return Ok(Val::nullable(s));
+                }
+                let g = and(guard, is.clone());
+                let is = add(g.clone());
+                Val::Opt(is, self.store(x, g, cols)?.into())
+            }
+            Val::Rec(fs) => {
+                let mut fs: Vec<Field> = fs.to_vec();
+                fs.sort_by(|a, b| a.name.cmp(&b.name));
+                let mut out = vec![];
+                for x in fs.iter().filter(|x| !x.virt) {
+                    out.push(Field { val: self.store(&x.val, guard.clone(), cols)?, ..x.clone() });
+                }
+                // A row that still holds its key can still list what refers to it.
+                for x in fs.iter().filter(|x| x.virt) {
+                    if let Val::Many { key, .. } = &x.val
+                        && cols.contains(key)
+                    {
+                        out.push(x.clone());
+                    }
+                }
+                Val::Rec(out)
+            }
+            Val::Nested(_) | Val::Many { .. } => {
+                let e = self.array(v, true)?;
+                cols.push(e.clone());
+                Val::Array(e)
+            }
+            Val::Array(e) => Val::Array(add(e.clone())),
+        })
+    }
+
+    /// Merges equal rows of the top frame.
+    fn distinct(&mut self) -> R<()> {
+        let row = self.top().rel.row.clone();
+        let mut cols = vec![];
+        let row = self.store(&row, lit(true), &mut cols)?;
+        let rel = self.top().rel.clone();
+        let mut names = HashMap::new();
+        let (mut group, mut ident) = (vec![], vec![]);
+        for (i, e) in rel.link.iter().chain(&cols).enumerate() {
+            let c = match names.get(e) {
+                Some(c) => Expr::clone(c),
+                None => {
+                    let n = self.fresh();
+                    group.push(e.clone().alias(&n));
+                    names.insert(e.clone(), col(&n));
+                    col(&n)
+                }
+            };
+            if i >= rel.link.len() && !ident.contains(&c) {
+                ident.push(c);
+            }
+        }
+        if group.is_empty() {
+            return unsupported("a `select` whose fields are all `none`");
+        }
+        let top = self.top();
+        top.rel = Rel {
+            plan: LogicalPlanBuilder::from(rel.plan).project(group)?.distinct()?.build()?,
+            row: row.map(&mut |e| rename(e, &names)),
+            link: rel.link.iter().map(|e| names[e].clone()).collect(),
+            ident,
+            order: None,
+            followed: HashMap::new(),
+        };
+        top.imports.clear();
+        Ok(())
+    }
+
+    /// Numbers with room for any total: at most 10^19 rows can be added up.
+    fn wide(&self, s: &Scalar) -> Scalar {
+        let s = to_decimal(s);
+        let (p, scale) = digits(&s.dt).unwrap();
+        if p + 19 <= f::MAX_DIGITS {
+            return s;
+        }
+        let dt = DataType::Decimal256(76, scale);
+        Scalar { e: cast(s.e.clone(), dt.clone()), dt, ..s }
+    }
+    /// A total back in its own type, and whether it might not fit.
+    fn narrow(&self, total: Expr, wide: &DataType, item: &DataType) -> (Expr, DataType, bool) {
+        match (item, wide) {
+            (DataType::Int64, _) => (try_cast(total, DataType::Int64), DataType::Int64, true),
+            (_, DataType::Decimal128(_, s)) => {
+                let dt = DataType::Decimal128(38, *s);
+                (cast(total, dt.clone()), dt, false)
+            }
+            _ => {
+                let dt = DataType::Decimal128(38, digits(item).unwrap().1);
+                (try_cast(total, dt.clone()), dt, true)
+            }
+        }
+    }
+
+    /// Computes one row per enclosing row and joins it to the frame below. Returns the values, and a
+    /// test for whether there was anything to compute them from.
+    fn aggregate(&mut self, aggs: Vec<Expr>) -> R<(Vec<Expr>, Expr)> {
+        let (rel, out) = self.pop();
+        let n = self.fresh();
+        let keys: Vec<Expr> = rel.link.clone();
+        let mut b = LogicalPlanBuilder::from(rel.plan);
+        let mut cols = vec![];
+        let mut link = vec![];
+        let mut names = vec![];
+        let aggs: Vec<Expr> = aggs
+            .into_iter()
+            .chain(keys.is_empty().then(|| af::count(lit(1i64))))
+            .map(|a| {
+                let x = self.fresh();
+                names.push(col(&x));
+                a.alias(x)
+            })
+            .collect();
+        b = if aggs.is_empty() { b.project(dedup(&keys))?.distinct()? } else { b.aggregate(dedup(&keys), aggs)? };
+        for k in &keys {
+            let x = self.fresh();
+            cols.push(k.clone().alias(&x));
+            link.push(col(&x));
+        }
+        cols.extend(names.iter().cloned());
+        let any = if keys.is_empty() {
+            names.pop().unwrap().gt(lit(0i64))
+        } else {
+            cols.push(lit(true).alias(&n));
+            col(&n).is_not_null()
+        };
+        let plan = b.project(cols)?.build()?;
+        let how = if keys.is_empty() { JoinType::Inner } else { JoinType::Left };
+        let below = self.top().rel.plan.clone();
+        let joined = self.join(below, plan, how, &out, &link)?;
+        self.top().rel.plan = joined;
+        Ok((names, any))
+    }
+
+    fn fold(&mut self, agg: Agg, src: &Core, slot: Slot, body: Option<&Core>) -> R<Val> {
+        let from = self.coll(src)?;
+        self.enter(from, slot);
+        match agg {
+            Agg::Empty | Agg::Any | Agg::All => {
+                if let Some(p) = body {
+                    self.filter(p, agg == Agg::Any)?;
+                }
+                let (_, any) = self.aggregate(vec![])?;
+                let e = if agg == Agg::Any { any } else { negate(any) };
+                Ok(Scalar::bool(e, false).into())
+            }
+            Agg::Count => {
+                let (v, _) = self.aggregate(vec![af::count(lit(1i64))])?;
+                Ok(Scalar::new(sf::coalesce(vec![v[0].clone(), lit(0i64)]), DataType::Int64).into())
+            }
+            Agg::Avg => unsupported("`avg`"),
+            Agg::Sum | Agg::Min | Agg::Max => {
+                let s = self.scalar(body.unwrap())?;
+                let mut aggs = vec![];
+                let w = self.wide(&if agg == Agg::Sum { s.clone() } else { Scalar::new(lit(0i64), DataType::Int64) });
+                aggs.push(match agg {
+                    Agg::Sum => af::sum(w.e.clone()),
+                    Agg::Min => af::min(s.e.clone()),
+                    _ => af::max(s.e.clone()),
+                });
+                if s.risky {
+                    aggs.push(af::bool_or(s.e.clone().is_null()));
+                }
+                let (v, any) = self.aggregate(aggs)?;
+                let lost = |e: Expr, dt: &DataType| -> R<Expr> {
+                    if !s.risky {
+                        return Ok(e);
+                    }
+                    Ok(when(v[1].clone(), lit(ScalarValue::try_from(dt)?)).otherwise(e)?)
+                };
+                if agg != Agg::Sum {
+                    let is = if s.risky { any } else { v[0].clone().is_not_null() };
+                    let e = lost(v[0].clone(), &s.dt)?;
+                    return Ok(Val::Opt(is, Val::S(Scalar { e, ..s.clone() }).into()));
+                }
+                let (e, dt, risky) = self.narrow(v[0].clone(), &w.dt, &s.dt);
+                let zero = cast(lit(0i64), dt.clone());
+                let risky = risky || s.risky;
+                let e = lost(e, &dt)?;
+                let e = if risky { choose(&any, e, zero) } else { sf::coalesce(vec![e, zero]) };
+                Ok(Val::S(Scalar { e, dt, tag: s.tag.clone(), risky }))
+            }
+        }
+    }
+
+    /// A nested collection as an array of records. Sets have no order, but if arrays will be compared then
+    /// equal sets have to become equal arrays. Sorting inside each group is slow, so it's only done for those.
+    fn array(&mut self, v: &Val, compared: bool) -> R<Expr> {
+        let n = match v {
+            Val::Nested(n) => (self.copy(&n.rel)?, n.out.clone()),
+            Val::Many { .. } => {
+                let slot = usize::MAX;
+                self.env.insert(slot, (self.frames.len() - 1, v.clone()));
+                self.coll(&Core::Var(slot))?
+            }
+            _ => return not_scalar(),
+        };
+        self.push(n.0, n.1);
+        let row = self.top().rel.row.clone();
+        let item = self.item(&row, lit(true), compared)?;
+        let rel = &self.top().rel;
+        let dt = item.get_type(rel.plan.schema())?;
+        let by_key = || if compared { rel.ident.iter().map(|e| (e.clone(), false)).collect() } else { vec![] };
+        let order = rel.order.clone().unwrap_or_else(by_key);
+        let list = af::array_agg(item);
+        let list = if order.is_empty() { list } else { list.order_by(sort_exprs(&order)).build()? };
+        let (v, _) = self.aggregate(vec![list])?;
+        let empty = lit(ScalarValue::List(ScalarValue::new_list_nullable(&[], &dt)));
+        Ok(sf::coalesce(vec![v[0].clone(), empty]))
+    }
+
+    /// A value as it appears in the result.
+    fn output(&mut self, v: &Val, guard: Expr) -> R<Expr> {
+        self.item(v, guard, false)
+    }
+    fn item(&mut self, v: &Val, guard: Expr, compared: bool) -> R<Expr> {
+        Ok(match v {
+            Val::Never => lit(ScalarValue::Utf8(None)),
+            Val::S(s) => {
+                let e = self.need(s, guard)?;
+                match &s.tag {
+                    Tag::Plain => e,
+                    Tag::Duration => cast(e, DataType::Duration(TimeUnit::Microsecond)),
+                    Tag::Enum(n) => {
+                        let names = self.schema.cases(n);
+                        let mut c = case(e);
+                        for (i, x) in names.iter().enumerate() {
+                            c.when(lit(i as i32), lit(x.as_str()));
+                        }
+                        c.end()?
+                    }
+                }
+            }
+            Val::Opt(is, x) => match &**x {
+                Val::S(s) if simple(is, s) => self.item(x, guard, compared)?,
+                Val::Opt(..) => return unsupported("an option inside an option in the result"),
+                _ if no(is) => lit(ScalarValue::Utf8(None)),
+                _ => {
+                    let e = self.item(x, and(guard, is.clone()), compared)?;
+                    if yes(is) { e } else { when(is.clone(), e).end()? }
+                }
+            },
+            Val::Rec(fs) => {
+                let mut args = vec![];
+                for x in fs.iter().filter(|x| !x.virt) {
+                    args.push(lit(x.name.as_str()));
+                    args.push(self.item(&x.val, guard.clone(), compared)?);
+                }
+                if args.is_empty() {
+                    return unsupported("a record with no fields");
+                }
+                sf::named_struct(args)
+            }
+            Val::Nested(_) | Val::Many { .. } => self.array(v, compared)?,
+            Val::Array(e) => e.clone(),
+        })
+    }
+
+    /// A whole number known before the query runs.
+    fn constant(&mut self, c: &Core, what: &str) -> R<u64> {
+        match self.scalar(c)?.e {
+            Expr::Literal(ScalarValue::Int64(Some(n)), _) => Ok(n.max(0) as u64),
+            _ => unsupported(format!("a computed number after `{what}`; use a number or a parameter")),
+        }
+    }
+
+    fn math(&mut self, op: Op, a: Scalar, b: Scalar) -> R<Scalar> {
+        let m = match op {
+            Op::Add => Math::Add,
+            Op::Sub => Math::Sub,
+            _ => Math::Mul,
+        };
+        let risky = a.risky || b.risky;
+        let day = 86_400_000_000i64;
+        let i64s = |e: Expr| cast(e, DataType::Int64);
+        let s = match (&a.dt, &b.dt) {
+            (DataType::Date32, DataType::Date32) => {
+                let days = i64s(cast(a.e, DataType::Int32)) - i64s(cast(b.e, DataType::Int32));
+                Scalar { e: days * lit(day), dt: DataType::Int64, tag: Tag::Duration, risky }
+            }
+            (DataType::Date32, _) => {
+                let days = i64s(cast(a.e, DataType::Int32));
+                let e = f::math(m, days, b.e / lit(day));
+                let e = cast(try_cast(e, DataType::Int32), DataType::Date32);
+                Scalar { e, dt: DataType::Date32, tag: Tag::Plain, risky: true }
+            }
+            (DataType::Timestamp(..), DataType::Timestamp(..)) => {
+                let e = f::math(m, i64s(a.e), i64s(b.e));
+                Scalar { e, dt: DataType::Int64, tag: Tag::Duration, risky: true }
+            }
+            (DataType::Timestamp(..), _) => {
+                Scalar { e: cast(f::math(m, i64s(a.e), b.e), a.dt.clone()), dt: a.dt, tag: Tag::Plain, risky: true }
+            }
+            (DataType::Int64, DataType::Int64) => Scalar { e: f::math(m, a.e, b.e), risky: true, ..a },
+            (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, _) => {
+                Scalar { e: binary_expr(a.e, Operator::StringConcat, b.e), dt: DataType::Utf8, risky, ..a }
+                    .cast_to_text()
+            }
+            _ => {
+                let (a, b) = (to_decimal(&a), to_decimal(&b));
+                let Some(((p1, s1), (p2, s2))) = digits(&a.dt).zip(digits(&b.dt)) else { return not_scalar() };
+                let Some((p, s, wide)) = m.decimal((p1, s1), (p2, s2)) else {
+                    return unsupported("a decimal with more than 38 digits after the point");
+                };
+                Scalar {
+                    e: f::math(m, a.e, b.e),
+                    dt: DataType::Decimal128(p, s),
+                    tag: Tag::Plain,
+                    risky: risky || !wide,
+                }
+            }
+        };
+        Ok(s)
+    }
+
+    fn ev(&mut self, c: &Core) -> R<Val> {
+        Ok(match c {
+            Core::Lit(l) => literal(l).into(),
+            Core::Case(n, i) => {
+                Scalar { e: lit(*i as i32), dt: DataType::Int32, tag: Tag::Enum(n.clone()), risky: false }.into()
+            }
+            Core::None => Val::none(),
+            Core::Some(x) => Val::Opt(lit(true), self.ev(x)?.into()),
+            Core::Var(s) => {
+                let (level, v) = self.env[s].clone();
+                if level + 1 == self.frames.len() { v } else { self.import(level, &v)? }
+            }
+            Core::Param(n) => match self.params.get(n) {
+                Some(v) => v.clone(),
+                None => return Err(Error::Data(format!("the parameter `{n}` has no value; add `--{n} VALUE`")).into()),
+            },
+            Core::Table(t) => {
+                let r = self.scan(t)?;
+                self.nested((r, vec![]))
+            }
+            Core::Get(x, n) => {
+                let v = self.ev(x)?;
+                match v.field(n) {
+                    Some(v) => v.clone(),
+                    None => return unsupported(format!("reading `{n}` here, after rows were merged or combined")),
+                }
+            }
+            Core::Deref(x, t) => {
+                let k = self.scalar(x)?;
+                self.follow(t, &k, false)?
+            }
+            Core::DerefLoose(x, t) => {
+                let k = self.scalar(x)?;
+                self.follow(t, &k, true)?
+            }
+            Core::Let(s, v, body) => {
+                let v = self.ev(v)?;
+                self.env.insert(*s, (self.frames.len() - 1, v));
+                self.ev(body)?
+            }
+            Core::Record(fs) => Val::Rec(self.fields(fs)?),
+            Core::If(c, a, b) => {
+                let c = self.scalar(c)?;
+                let (a, b) = (self.ev(a)?, self.ev(b)?);
+                self.branch(c, &a, &b)?
+            }
+            Core::CaseOption(x, none, s, some) => {
+                let Val::Opt(is, v) = self.ev(x)? else { return not_scalar() };
+                if no(&is) {
+                    return self.ev(none);
+                }
+                self.env.insert(*s, (self.frames.len() - 1, *v));
+                let a = self.ev(some)?;
+                if yes(&is) {
+                    return Ok(a);
+                }
+                let b = self.ev(none)?;
+                merge(&is, &a, &b)?
+            }
+            Core::CaseEnum(x, arms) => {
+                let x = self.scalar(x)?;
+                let (last, rest) = arms.split_last().unwrap();
+                let mut v = self.ev(&last.1)?;
+                for (cases, body) in rest.iter().rev() {
+                    let a = self.ev(body)?;
+                    let e = x.e.clone().in_list(cases.iter().map(|c| lit(*c as i32)).collect(), false);
+                    v = self.branch(Scalar::bool(e, x.risky), &a, &v)?;
+                }
+                v
+            }
+            Core::Not(x) => {
+                let s = self.scalar(x)?;
+                Val::S(Scalar { e: negate(s.e), ..s })
+            }
+            Core::Neg(x) => {
+                let s = self.scalar(x)?;
+                if let Expr::Literal(ScalarValue::Int64(Some(n)), _) = &s.e
+                    && let Some(n) = n.checked_neg()
+                {
+                    return Ok(Scalar::new(lit(n), DataType::Int64).into());
+                }
+                let zero = Scalar::new(lit(0i64), DataType::Int64);
+                self.math(Op::Sub, zero, s)?.into()
+            }
+            Core::Duration(x, us) => {
+                let s = self.scalar(x)?;
+                let s = self.math(Op::Mul, s, Scalar::new(lit(*us), DataType::Int64))?;
+                Scalar { tag: Tag::Duration, ..s }.into()
+            }
+            Core::Bin(op, a, b) => {
+                let (a, b) = (self.ev(a)?, self.ev(b)?);
+                match op {
+                    Op::Eq => equal(&a, &b)?.into(),
+                    Op::Ne => {
+                        let s = equal(&a, &b)?;
+                        Scalar { e: negate(s.e), ..s }.into()
+                    }
+                    _ => {
+                        let (Val::S(a), Val::S(b)) = (a, b) else { return not_scalar() };
+                        match op {
+                            Op::And => Scalar::bool(and(a.e, b.e), a.risky || b.risky).into(),
+                            Op::Or => Scalar::bool(or(a.e, b.e), a.risky || b.risky).into(),
+                            Op::Lt | Op::Gt | Op::Le | Op::Ge => compare(*op, &a, &b).into(),
+                            Op::Div => return unsupported("`/`"),
+                            _ => self.math(*op, a, b)?.into(),
+                        }
+                    }
+                }
+            }
+            Core::Func(func, args) => {
+                let a = args.iter().map(|x| self.scalar(x)).collect::<R<Vec<_>>>()?;
+                let risky = a.iter().any(|x| x.risky);
+                let x = |i: usize| a[i].e.clone();
+                let (e, dt) = match func {
+                    Func::Month | Func::Year => {
+                        let part = if *func == Func::Month { "month" } else { "year" };
+                        (cast(sf::date_trunc(lit(part), x(0)), DataType::Date32), DataType::Date32)
+                    }
+                    Func::Lower => (sf::lower(x(0)), DataType::Utf8),
+                    Func::Upper => (sf::upper(x(0)), DataType::Utf8),
+                    Func::Trim => (sf::btrim(vec![x(0)]), DataType::Utf8),
+                    Func::Contains => (sf::contains(x(0), x(1)), DataType::Boolean),
+                    Func::StartsWith => (sf::starts_with(x(0), x(1)), DataType::Boolean),
+                    Func::EndsWith => (sf::ends_with(x(0), x(1)), DataType::Boolean),
+                };
+                let s = Scalar { e, dt, tag: Tag::Plain, risky };
+                if s.dt == DataType::Utf8 { s.cast_to_text().into() } else { s.into() }
+            }
+
+            Core::Fold(agg, src, slot, body) => self.fold(*agg, src, *slot, body.as_deref())?,
+            Core::First(src) => {
+                let (mut rel, out) = self.coll(src)?;
+                self.take(&mut rel, 1)?;
+                let rel = self.copy(&rel)?;
+                let there = self.fresh();
+                let mut cols: Vec<Expr> = rel.plan.schema().columns().into_iter().map(Expr::Column).collect();
+                cols.push(lit(true).alias(&there));
+                let right = LogicalPlanBuilder::from(rel.plan).project(cols)?.build()?;
+                let below = self.top().rel.plan.clone();
+                let joined = self.join(below, right, JoinType::Left, &out, &rel.link)?;
+                self.top().rel.plan = joined;
+                Val::Opt(col(&there).is_not_null(), rel.row.into())
+            }
+            _ => {
+                let r = self.stage(c)?;
+                self.nested(r)
+            }
+        })
+    }
+
+    fn branch(&mut self, c: Scalar, a: &Val, b: &Val) -> R<Val> {
+        if !c.risky {
+            return merge(&c.e, a, b);
+        }
+        // An unknown condition makes the result unknown, not false.
+        let (Val::S(x), Val::S(y)) = (a, b) else {
+            return unsupported("an `if` on arithmetic that can overflow, choosing between options or records");
+        };
+        let (x, y) = align(x, y);
+        let null = lit(ScalarValue::try_from(&x.dt)?);
+        let e = when(c.e.clone(), x.e.clone()).when(negate(c.e), y.e).otherwise(null)?;
+        Ok(Val::S(Scalar { e, risky: true, ..x }))
+    }
+
+    fn fields(&mut self, fs: &Fields) -> R<Vec<Field>> {
+        fs.iter().map(|(n, x)| Ok(Field { name: n.clone(), val: self.ev(x)?, virt: false })).collect()
+    }
+
+    fn take(&mut self, rel: &mut Rel, n: u64) -> R<()> {
+        let order = sort_exprs(rel.order.as_ref().unwrap());
+        let b = LogicalPlanBuilder::from(rel.plan.clone());
+        rel.plan = if n == 0 {
+            // DataFusion 56 panics on a sort that keeps no rows.
+            b.filter(lit(false))?.build()?
+        } else if rel.link.is_empty() {
+            b.sort_with_limit(order, Some(n as usize))?.build()?
+        } else {
+            let w = wf::row_number().partition_by(rel.link.clone()).order_by(order).build()?;
+            let name = self.fresh();
+            b.window(vec![w.alias(&name)])?.filter(col(&name).lt_eq(lit(n)))?.build()?
+        };
+        Ok(())
+    }
+
+    /// Stages that turn a collection into a collection.
+    fn stage(&mut self, c: &Core) -> R<(Rel, Vec<Expr>)> {
+        match c {
+            Core::Where(src, slot, p) => {
+                let from = self.coll(src)?;
+                self.enter(from, *slot);
+                self.filter(p, true)?;
+                Ok(self.pop())
+            }
+            Core::With(src, slot, n, e) => {
+                let from = self.coll(src)?;
+                self.enter(from, *slot);
+                let val = self.ev(e)?;
+                let Val::Rec(fs) = &mut self.top().rel.row else { return not_scalar() };
+                fs.push(Field { name: n.clone(), val, virt: false });
+                Ok(self.pop())
+            }
+            Core::Select(src, slot, fs) => {
+                let from = self.coll(src)?;
+                self.enter(from, *slot);
+                let row = Val::Rec(self.fields(fs)?);
+                let mut seen = vec![];
+                row.visible(&mut seen);
+                let rel = &mut self.top().rel;
+                rel.row = row;
+                // A list keeps equal rows. A set merges them, unless the key shows there are none.
+                if rel.order.is_none() && !rel.ident.iter().all(|k| seen.contains(k)) {
+                    self.distinct()?;
+                }
+                Ok(self.pop())
+            }
+            // Planned sets never hold two equal rows, so there is nothing left to merge.
+            Core::Distinct(src) => self.coll(src),
+            Core::Group(src, slot, k, n) => {
+                let from = self.coll(src)?;
+                self.enter(from, *slot);
+                let k = self.ev(k)?;
+                let mut cols = vec![];
+                let k = self.store(&k, lit(true), &mut cols)?;
+                let (mut rel, out) = self.pop();
+                let stored = self.extend(&mut rel.plan, &cols)?;
+                let names: HashMap<Expr, Expr> = cols.into_iter().zip(stored.iter().cloned()).collect();
+                let k = k.map(&mut |e| rename(e, &names));
+                // One row per key, which finds its rows again by link and key.
+                let mut by = rel.link.clone();
+                by.extend(stored);
+                rel.order = None;
+                let groups = self.copy(&Rel { row: k, link: by.clone(), ident: vec![], ..rel.clone() })?;
+                let links = groups.link.clone();
+                let n_links = rel.link.len();
+                rel.link = by;
+                let rows = Val::Nested(Nested { rel: Rc::new(rel), out: links.clone() });
+                let plan = LogicalPlanBuilder::from(groups.plan);
+                let plan = if links.is_empty() { plan } else { plan.project(dedup(&links))?.distinct()? };
+                let fields = vec![
+                    Field { name: n.clone(), val: groups.row, virt: false },
+                    Field { name: "rows".into(), val: rows, virt: false },
+                ];
+                let (link, ident) = links.split_at(n_links);
+                let rel = Rel {
+                    plan: plan.build()?,
+                    row: Val::Rec(fields),
+                    link: link.to_vec(),
+                    ident: ident.to_vec(),
+                    order: None,
+                    followed: HashMap::new(),
+                };
+                Ok((rel, out))
+            }
+            Core::Flatten(src, slot, e, n, opt) => {
+                let from = self.coll(src)?;
+                self.enter(from, *slot);
+                if *opt {
+                    let Val::Opt(is, val) = self.ev(e)? else { return not_scalar() };
+                    let rel = &mut self.top().rel;
+                    rel.plan = LogicalPlanBuilder::from(rel.plan.clone()).filter(is)?.build()?;
+                    let Val::Rec(fs) = &mut rel.row else { return not_scalar() };
+                    fs.push(Field { name: n.clone(), val: *val, virt: false });
+                    return Ok(self.pop());
+                }
+                let (inner, on) = self.coll(e)?;
+                let (mut rel, out) = self.pop();
+                rel.plan = self.join(rel.plan, inner.plan, JoinType::Inner, &on, &inner.link)?;
+                for k in inner.ident {
+                    // A linking column equals the outer value it was matched with.
+                    let k = inner.link.iter().position(|l| *l == k).map_or(k, |i| on[i].clone());
+                    if !rel.ident.contains(&k) {
+                        rel.ident.push(k);
+                    }
+                }
+                let Val::Rec(fs) = &mut rel.row else { return not_scalar() };
+                fs.push(Field { name: n.clone(), val: inner.row, virt: false });
+                Ok((rel, out))
+            }
+            Core::Set(op, a, b) => {
+                let mut sides = vec![];
+                for x in [a, b] {
+                    let (rel, out) = self.coll(x)?;
+                    self.push(rel, out);
+                    if self.frames.len() > 2 {
+                        // Both sides have to name the enclosing row the same way.
+                        self.correlate(&[])?;
+                    }
+                    self.distinct()?;
+                    sides.push(self.pop());
+                }
+                let (b, _) = sides.pop().unwrap();
+                let (mut a, out) = sides.pop().unwrap();
+                let columns = |r: &Rel| -> Vec<Expr> {
+                    let mut cols = vec![];
+                    r.row.visible_columns(&mut cols);
+                    r.link.iter().cloned().chain(cols).collect()
+                };
+                let (l, r) = (columns(&a), columns(&b));
+                if l.len() != r.len() || a.row.has_arrays() {
+                    return unsupported("set operations on rows that hold other sets");
+                }
+                let how = match op {
+                    SetOp::Union => {
+                        let (mut left, mut right) = (vec![], vec![]);
+                        let mut names = HashMap::new();
+                        for (x, y) in l.iter().zip(&r) {
+                            let n = self.fresh();
+                            let dt = common(&x.get_type(a.plan.schema())?, &y.get_type(b.plan.schema())?)?;
+                            left.push(cast(x.clone(), dt.clone()).alias(&n));
+                            right.push(cast(y.clone(), dt).alias(&n));
+                            names.insert(x.clone(), col(&n));
+                        }
+                        let right = LogicalPlanBuilder::from(b.plan).project(right)?.build()?;
+                        a.plan = LogicalPlanBuilder::from(a.plan).project(left)?.union_distinct(right)?.build()?;
+                        a.row = a.row.map(&mut |e| rename(e, &names));
+                        a.row.retype(&a.plan)?;
+                        a.link = a.link.iter().map(|e| rename(e, &names)).collect();
+                        a.ident = l[a.link.len()..].iter().map(|e| rename(e, &names)).collect();
+                        return Ok((a, out));
+                    }
+                    SetOp::Minus => JoinType::LeftAnti,
+                    SetOp::Intersect => JoinType::LeftSemi,
+                };
+                a.plan = self.join(a.plan, b.plan, how, &l, &r)?;
+                Ok((a, out))
+            }
+            Core::Sort(src, slot, keys) => {
+                let from = self.coll(src)?;
+                self.enter(from, *slot);
+                let mut order: Vec<(Expr, bool)> = vec![];
+                for (k, desc) in keys {
+                    let v = self.ev(k)?;
+                    self.order_by(&v, lit(true), *desc, &mut order)?;
+                }
+                // Ties go to the row's plain fields by name, until the key has settled them. Comparing nested
+                // sets would mean computing them, so they come last, by way of `ident`.
+                let rel = self.top().rel.clone();
+                let settled = |o: &[(Expr, bool)]| rel.ident.iter().all(|k| o.iter().any(|x| x.0 == *k));
+                if let Val::Rec(fs) = &rel.row {
+                    let mut fs: Vec<&Field> = fs.iter().filter(|x| !x.virt).collect();
+                    fs.sort_by(|a, b| a.name.cmp(&b.name));
+                    for x in fs {
+                        if settled(&order) {
+                            break;
+                        }
+                        if matches!(x.val, Val::Nested(_) | Val::Array(_)) {
+                            continue;
+                        }
+                        self.order_by(&x.val, lit(true), false, &mut order)?;
+                    }
+                }
+                for k in &rel.ident {
+                    if !order.iter().any(|x| x.0 == *k) {
+                        order.push((k.clone(), false));
+                    }
+                }
+                order.retain(|x| has_columns(&x.0));
+                if order.is_empty() {
+                    order.push((lit(1i64), false));
+                }
+                let (exprs, desc): (Vec<Expr>, Vec<bool>) = order.into_iter().unzip();
+                let (mut rel, out) = self.pop();
+                let exprs = self.extend(&mut rel.plan, &exprs)?;
+                rel.order = Some(exprs.into_iter().zip(desc).collect());
+                Ok((rel, out))
+            }
+            Core::Take(src, n) => {
+                let n = self.constant(n, "take")?;
+                let (mut rel, out) = self.coll(src)?;
+                self.take(&mut rel, n)?;
+                Ok((rel, out))
+            }
+            Core::Lag(src, n) => {
+                let (mut rel, out) = self.coll(src)?;
+                let order = sort_exprs(rel.order.as_ref().unwrap());
+                let mut prev: HashMap<Expr, Expr> = HashMap::new();
+                let mut windows = vec![];
+                for e in rel.row.leaves().into_iter().chain([lit(true)]) {
+                    if (has_columns(&e) || yes(&e)) && !prev.contains_key(&e) {
+                        let name = self.fresh();
+                        let w = wf::lag(e.clone(), Some(1), None).partition_by(rel.link.clone());
+                        windows.push(w.order_by(order.clone()).build()?.alias(&name));
+                        prev.insert(e, col(&name));
+                    }
+                }
+                rel.plan = LogicalPlanBuilder::from(rel.plan).window(windows)?.build()?;
+                let there = prev.remove(&lit(true)).unwrap().is_not_null();
+                let before = rel.row.map(&mut |e| prev.get(e).cloned().unwrap_or_else(|| e.clone()));
+                let Val::Rec(fs) = &mut rel.row else { return not_scalar() };
+                fs.push(Field { name: n.clone(), val: Val::Opt(there, before.into()), virt: false });
+                Ok((rel, out))
+            }
+            Core::Scan(src, slot, acc, n, start, step) => {
+                let from = self.coll(src)?;
+                self.enter(from, *slot);
+                let start = self.scalar(start)?;
+                let me = |c: &Core| matches!(c, Core::Var(s) if s == acc);
+                let add = match step.as_ref() {
+                    Core::Bin(Op::Add, a, b) if me(a) && !mentions(b, *acc) => b,
+                    Core::Bin(Op::Add, a, b) if me(b) && !mentions(a, *acc) => a,
+                    _ => return unsupported("a `scan` that does more than add to its running value"),
+                };
+                let s = self.scalar(add)?;
+                if !matches!(s.dt, DataType::Int64 | DataType::Decimal128(..)) {
+                    return unsupported("a `scan` over anything but numbers");
+                }
+                let (w, first) = (self.wide(&s), to_decimal(&start));
+                let rel = self.top().rel.clone();
+                let order = sort_exprs(rel.order.as_ref().unwrap());
+                let running = |e: Expr| -> R<Expr> {
+                    let frame = WindowFrame::new_bounds(
+                        WindowFrameUnits::Rows,
+                        WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+                        WindowFrameBound::CurrentRow,
+                    );
+                    let sum = expr::WindowFunction::new(datafusion::functions_aggregate::sum::sum_udaf(), vec![e]);
+                    let e = Expr::from(sum).partition_by(rel.link.clone()).order_by(order.clone());
+                    Ok(e.window_frame(frame).build()?)
+                };
+                let (total, lost) = (self.fresh(), self.fresh());
+                let mut windows = vec![running(w.e.clone())?.alias(&total)];
+                if s.risky {
+                    windows.push(running(when(s.e.clone().is_null(), lit(1i64)).otherwise(lit(0i64))?)?.alias(&lost));
+                }
+                let plan = LogicalPlanBuilder::from(rel.plan).window(windows)?.build()?;
+                // Both parts have room to spare, so only the last step can overflow.
+                let (_, s1) = digits(&first.dt).unwrap();
+                let s2 = digits(&to_decimal(&s).dt).unwrap().1;
+                let big = DataType::Decimal256(76, s1.max(s2));
+                let sum = cast(col(&total), big.clone()) + cast(first.e, big);
+                let dt = if start.dt == DataType::Int64 && s.dt == DataType::Int64 {
+                    DataType::Int64
+                } else {
+                    DataType::Decimal128(38, s1.max(s2))
+                };
+                let mut e = try_cast(sum, dt.clone());
+                if s.risky {
+                    e = when(col(&lost).eq(lit(0i64)), e).end()?;
+                }
+                let val = Scalar { e, dt, tag: s.tag, risky: true }.into();
+                let top = self.top();
+                top.rel.plan = plan;
+                let Val::Rec(fs) = &mut top.rel.row else { return not_scalar() };
+                fs.push(Field { name: n.clone(), val, virt: false });
+                Ok(self.pop())
+            }
+            Core::Expand(x) => self.expand(x),
+            _ => {
+                let (Val::Nested(n), true) = (self.ev(c)?, true) else { return not_scalar() };
+                Ok((self.copy(&n.rel)?, n.out))
+            }
+        }
+    }
+
+    /// Appends sort keys for a value.
+    fn order_by(&mut self, v: &Val, guard: Expr, desc: bool, out: &mut Vec<(Expr, bool)>) -> R<()> {
+        let mut add = |e: Expr| {
+            if !out.iter().any(|x| x.0 == e) {
+                out.push((e, desc));
+            }
+        };
+        match v {
+            Val::S(s) => {
+                let e = self.need(s, guard.clone())?;
+                add(if yes(&guard) { e } else { choose(&guard, e, lit(ScalarValue::try_from(&s.dt)?)) });
+            }
+            Val::Opt(is, x) => match &**x {
+                Val::S(s) if simple(is, s) && yes(&guard) => add(s.e.clone()),
+                Val::Never => {}
+                x => {
+                    let g = and(guard, is.clone());
+                    add(g.clone());
+                    self.order_by(x, g, desc, out)?;
+                }
+            },
+            Val::Rec(fs) => {
+                let mut fs: Vec<&Field> = fs.iter().filter(|x| !x.virt).collect();
+                fs.sort_by(|a, b| a.name.cmp(&b.name));
+                for x in fs {
+                    self.order_by(&x.val, guard.clone(), desc, out)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn expand(&mut self, x: &Expand) -> R<(Rel, Vec<Expr>)> {
+        let limit = x.limit.as_ref().map(|l| self.constant(l, "to")).transpose()?;
+        let (start, out) = self.coll(&x.start)?;
+        // The links between all stored rows, whichever of them turn out to be reached.
+        let checks = self.checks;
+        let all = self.scan(&x.table)?;
+        self.enter((all, vec![]), x.row);
+        let (to, on) = self.coll(&x.step)?;
+        let (from, _) = self.pop();
+        if !from.link.is_empty() {
+            return unsupported("an `expand` step that mentions an outer row");
+        }
+        if self.checks != checks {
+            return unsupported("an `expand` step with arithmetic that can overflow");
+        }
+        let key = from.ident.len();
+        let mut pairs: Vec<Expr> = vec![];
+        let links = if on == from.ident {
+            pairs.extend(to.link.iter().cloned());
+            to.plan
+        } else {
+            pairs.extend(from.ident.iter().cloned());
+            self.join(from.plan, to.plan, JoinType::Inner, &on, &to.link)?
+        };
+        pairs.extend(to.ident.iter().cloned());
+        let project = |me: &mut Self, plan: LogicalPlan, cols: Vec<Expr>| -> R<LogicalPlan> {
+            let cols: Vec<Expr> = cols.into_iter().map(|c| c.alias(me.fresh())).collect();
+            Ok(LogicalPlanBuilder::from(plan).project(cols)?.build()?)
+        };
+        let links = project(self, links, pairs)?;
+        let mut cols = start.link.clone();
+        cols.extend(start.ident.iter().cloned());
+        let first = project(self, start.plan, cols)?;
+        let names: Vec<String> = (0..start.link.len() + key + 1).map(|_| self.fresh()).collect();
+        let reached = ExpandNode::plan(first, links, key, limit, &names)?;
+        let cols: Vec<Expr> = names.iter().map(|n| col(n)).collect();
+        let (link, rest) = cols.split_at(start.link.len());
+        let mut rel = self.scan(&x.table)?;
+        rel.plan = self.join(reached, rel.plan, JoinType::Inner, &rest[..key], &rel.ident.clone())?;
+        rel.link = link.to_vec();
+        if let Some(d) = &x.depth {
+            let Val::Rec(fs) = &mut rel.row else { unreachable!() };
+            fs.push(Field {
+                name: d.clone(),
+                val: Scalar::new(rest[key].clone(), DataType::Int64).into(),
+                virt: false,
+            });
+        }
+        Ok((rel, out))
+    }
+}
+
+fn dedup(v: &[Expr]) -> Vec<Expr> {
+    let mut out: Vec<Expr> = vec![];
+    for e in v {
+        if !out.contains(e) {
+            out.push(e.clone());
+        }
+    }
+    out
+}
+
+fn as_column_of(is: &Expr) -> Expr {
+    if let Expr::IsNotNull(e) = is { (**e).clone() } else { unreachable!() }
+}
+
+/// One type for a column that two sets share.
+fn common(a: &DataType, b: &DataType) -> R<DataType> {
+    if a == b {
+        return Ok(a.clone());
+    }
+    let zero = |t: &DataType| Scalar::new(lit(0i64), t.clone());
+    let (x, _) = align(&zero(a), &zero(b));
+    Ok(x.dt)
+}
+
+fn mentions(c: &Core, slot: Slot) -> bool {
+    // Debug text names every slot, and this only decides whether a rare shape is supported.
+    format!("{c:?}").contains(&format!("Var({slot})"))
+}
+
+impl Scalar {
+    /// Text functions disagree about which string encoding they return, so settle on one.
+    fn cast_to_text(self) -> Scalar {
+        Scalar { e: cast(self.e, DataType::Utf8), dt: DataType::Utf8, ..self }
+    }
+}
+
+impl Val {
+    /// The columns of a row that `store` produced, in its order.
+    fn visible_columns(&self, out: &mut Vec<Expr>) {
+        match self {
+            Val::S(s) => out.push(s.e.clone()),
+            Val::Array(e) => out.push(e.clone()),
+            Val::Opt(is, v) => {
+                if !matches!(&**v, Val::S(s) if simple(is, s)) {
+                    out.push(is.clone());
+                }
+                v.visible_columns(out);
+            }
+            Val::Rec(fs) => fs.iter().filter(|x| !x.virt).for_each(|x| x.val.visible_columns(out)),
+            _ => {}
+        }
+    }
+    fn has_arrays(&self) -> bool {
+        match self {
+            Val::Array(_) => true,
+            Val::Opt(_, v) => v.has_arrays(),
+            Val::Rec(fs) => fs.iter().any(|x| !x.virt && x.val.has_arrays()),
+            _ => false,
+        }
+    }
+    /// Takes the types of its columns from the plan.
+    fn retype(&mut self, plan: &LogicalPlan) -> R<()> {
+        match self {
+            Val::S(s) => s.dt = s.e.get_type(plan.schema())?,
+            Val::Opt(_, v) => v.retype(plan)?,
+            Val::Rec(fs) => {
+                for x in fs {
+                    x.val.retype(plan)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}

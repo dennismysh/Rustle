@@ -1,0 +1,5 @@
+{"month":"2025-10-01","paid":2,"shipped":1,"cancelled":1}
+{"month":"2025-11-01","paid":2,"shipped":0,"cancelled":3}
+{"month":"2026-01-01","paid":2,"shipped":1,"cancelled":4}
+{"month":"2025-12-01","paid":2,"shipped":0,"cancelled":3}
+{"month":"2026-02-01","paid":1,"shipped":3,"cancelled":3}

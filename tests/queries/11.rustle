@@ -1,0 +1,10 @@
+// Pairs of customers in the same known city
+customers as a
+| where a.city is some
+| flatten
+  customers
+  | where city == a.city && id > a.id
+as b
+| select
+  first: a.id
+  second: b.id

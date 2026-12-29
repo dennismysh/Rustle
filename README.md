@@ -1,0 +1,63 @@
+# Rustle
+
+A typed relational query language. Queries are checked against a schema before they run, missing data is an
+option type instead of NULL, and results can hold other results. [Apache DataFusion](https://datafusion.apache.org)
+does the running.
+
+```
+orders
+| where status == Paid
+| select
+  id
+  customer: customer?.name ?? "Guest"
+  total: items | sum(qty * price)
+| sort total desc
+| take 10
+```
+
+This is an early prototype.
+
+## Try it
+
+```
+cargo run -- run tests/queries/16.rustle --schema examples/shop/schema.rustle --data examples/shop
+```
+
+`--data` is a folder with a `TABLE.csv` or `TABLE.parquet` for each table. The result is one JSON object per row.
+`rustle check` prints the type of a query without reading data, and `rustle explain` prints the plan.
+
+## How it works
+
+| Folder | Job |
+| --- | --- |
+| `src/syntax` | Text to a syntax tree, including the optional indentation |
+| `src/check` | Names, types and key tracking |
+| `src/core.rs` | What a checked query means, with no trace of syntax or engine |
+| `src/plan` | Core to a DataFusion plan. Nested queries become grouped joins |
+| `src/exec` | Checked arithmetic, the `expand` operator, and running within a memory limit |
+| `src/store` | Opening files as tables and checking the data |
+
+- **Overflow never wraps.** Arithmetic that doesn't fit gives NULL, which no required value can otherwise be. The
+  query stops if a row it needs holds one, and ignores it in rows it drops.
+- **`expand` always finishes.** It remembers which keys it has reached, so a cycle ends and each row keeps its
+  smallest depth. The links have to fit in memory.
+- **`--memory` is a limit, not a wish.** Joins start in memory. If they don't fit, the query starts again with joins
+  that sort on disk, then once more on a single thread.
+
+## Not there yet
+
+`avg`, `/`, `matches`, `date` with a time zone, JSON input, sets as parameters, `scan` beyond a running total,
+`union`, `minus` and `intersect` on rows that hold other sets, choosing between two sets with `if` or `match`,
+and references to a table whose key has several fields. Each one stops with a message that says so.
+
+## Tests
+
+```
+cargo test
+cargo build --example batch
+python3 tests/differential/spec_queries.py      # the spec's queries against the simulator and SQLite
+python3 tests/differential/random_queries.py    # random queries against the simulator
+python3 tests/differential/expand.py            # recursion on random graphs, some with cycles
+```
+
+`tests/differential/simulator.py` is a slow and simple interpreter for the language, written before this one.

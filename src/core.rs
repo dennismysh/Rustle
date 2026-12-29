@@ -1,0 +1,76 @@
+//! What a checked query means, with every name resolved to a slot.
+//!
+//! Nothing here knows about the surface syntax or about DataFusion.
+use crate::syntax::ast::{Agg, Lit, Op, SetOp};
+
+/// A variable. Each stage and each binding gets its own.
+pub type Slot = usize;
+pub type Fields = Vec<(String, Core)>;
+
+#[derive(Clone, Debug)]
+pub enum Core {
+    Lit(Lit),
+    /// An enum's name, and the case's position in it.
+    Case(String, u32),
+    None,
+    Some(Box<Core>),
+    Var(Slot),
+    Param(String),
+    Table(String),
+    Get(Box<Core>, String),
+    /// The row a reference points at.
+    Deref(Box<Core>, String),
+    /// The same for a loose reference: an option, since the row may be missing.
+    DerefLoose(Box<Core>, String),
+    Let(Slot, Box<Core>, Box<Core>),
+    Record(Fields),
+    If(Box<Core>, Box<Core>, Box<Core>),
+    /// Value, result when `none`, variable and result when `some`.
+    CaseOption(Box<Core>, Box<Core>, Slot, Box<Core>),
+    CaseEnum(Box<Core>, Vec<(Vec<u32>, Core)>),
+    Not(Box<Core>),
+    Neg(Box<Core>),
+    Bin(Op, Box<Core>, Box<Core>),
+    /// A whole number of this many microseconds each, as a duration.
+    Duration(Box<Core>, i64),
+    Func(Func, Vec<Core>),
+
+    Where(Box<Core>, Slot, Box<Core>),
+    With(Box<Core>, Slot, String, Box<Core>),
+    Select(Box<Core>, Slot, Fields),
+    Group(Box<Core>, Slot, Box<Core>, String),
+    /// The flag is set when the flattened value is an option.
+    Flatten(Box<Core>, Slot, Box<Core>, String, bool),
+    Distinct(Box<Core>),
+    Set(SetOp, Box<Core>, Box<Core>),
+    Sort(Box<Core>, Slot, Vec<(Core, bool)>),
+    Take(Box<Core>, Box<Core>),
+    First(Box<Core>),
+    /// List, row, accumulator, field name, start, step.
+    Scan(Box<Core>, Slot, Slot, String, Box<Core>, Box<Core>),
+    Lag(Box<Core>, String),
+    Expand(Box<Expand>),
+    Fold(Agg, Box<Core>, Slot, Option<Box<Core>>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Expand {
+    pub table: String,
+    pub start: Core,
+    pub row: Slot,
+    pub step: Core,
+    pub depth: Option<String>,
+    pub limit: Option<Core>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Func {
+    Month,
+    Year,
+    Lower,
+    Upper,
+    Trim,
+    Contains,
+    StartsWith,
+    EndsWith,
+}

@@ -1,0 +1,179 @@
+use crate::error::Pos;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lit {
+    Bool(bool),
+    Int(i64),
+    /// Unscaled digits and how many of them follow the point.
+    Decimal(i128, u8),
+    Text(String),
+    /// Days since 1970-01-01.
+    Date(i32),
+    /// Microseconds since 1970-01-01T00:00:00Z.
+    Instant(i64),
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub pos: Pos,
+    pub kind: ExprKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Lit(Lit),
+    Name(String),
+    None,
+    Some(Box<Expr>),
+    /// `e.field`, or `e?.field` when the flag is set.
+    Get(Box<Expr>, String, bool),
+    Method(Box<Expr>, String, Vec<Expr>),
+    Record(Vec<(String, Expr)>),
+    Not(Box<Expr>),
+    Neg(Box<Expr>),
+    /// `e is some` when the flag is set, otherwise `e is none`.
+    Is(Box<Expr>, bool),
+    In(Box<Expr>, Box<Expr>),
+    Bin(Op, Box<Expr>, Box<Expr>),
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
+    Match(Box<Expr>, Vec<Arm>),
+    Call(String, Vec<Expr>),
+    Pipe(Box<Expr>, Option<String>, Vec<Stage>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Arm {
+    /// Case names, each with the variable it binds.
+    pub cases: Vec<(String, Option<String>)>,
+    pub body: Expr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Default,
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl Op {
+    pub fn text(self) -> &'static str {
+        use Op::*;
+        match self {
+            Or => "||",
+            And => "&&",
+            Eq => "==",
+            Ne => "!=",
+            Lt => "<",
+            Gt => ">",
+            Le => "<=",
+            Ge => ">=",
+            Default => "??",
+            Add => "+",
+            Sub => "-",
+            Mul => "*",
+            Div => "/",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    Minus,
+    Intersect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agg {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+    Any,
+    All,
+    Empty,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stage {
+    pub pos: Pos,
+    pub kind: StageKind,
+    /// Set when a stage follows this one's indented block without an `end`.
+    pub dedent: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum StageKind {
+    Where(Expr),
+    With(String, Expr),
+    Select(Vec<(String, Expr)>),
+    Group(Expr, String),
+    Flatten(Expr, String),
+    Distinct,
+    Set(SetOp, Expr),
+    Sort(Vec<(Expr, bool)>),
+    Take(Expr),
+    First,
+    Scan(String, Expr, Expr),
+    Lag(String),
+    Expand(Expr, Option<String>, Option<Expr>),
+    Agg(Agg, Option<Expr>),
+    Call(String, Vec<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeExpr {
+    Name(Pos, String),
+    Loose(Pos, String),
+    Option(Box<TypeExpr>),
+    Set(Box<TypeExpr>),
+    List(Box<TypeExpr>),
+    /// Fields, and whether `..` allows others.
+    Record(Vec<(String, TypeExpr)>, bool),
+}
+
+#[derive(Clone, Debug)]
+pub struct Table {
+    pub pos: Pos,
+    pub name: String,
+    pub fields: Vec<(String, TypeExpr)>,
+    pub key: Vec<String>,
+    /// Field, the table it lists, and that table's reference back.
+    pub many: Vec<(String, String, String)>,
+    pub from: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<(String, TypeExpr)>,
+    pub body: Expr,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Program {
+    pub enums: Vec<(String, Vec<String>)>,
+    pub tables: Vec<Table>,
+    pub params: Vec<Param>,
+    pub functions: Vec<Function>,
+    pub lets: Vec<(String, Expr)>,
+    pub main: Option<Expr>,
+}

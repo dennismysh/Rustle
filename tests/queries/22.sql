@@ -1,0 +1,1 @@
+select m,s,s-lag(s) over(order by m) from (select date(placed,'start of month') m,sum((select coalesce(sum(qty*price),0) from order_items i where i."order"=o.id)) s from orders o group by 1) order by 1

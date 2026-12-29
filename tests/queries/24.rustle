@@ -1,0 +1,3 @@
+// Everyone under a manager, at any depth
+// `employees` and `boss` are declared in examples/people
+employees | where manager == some(boss) | expand reports

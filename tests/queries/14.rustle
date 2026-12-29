@@ -1,0 +1,2 @@
+// Cities with more than ten customers
+customers | group city | where (rows | count) > 10 | select { city }

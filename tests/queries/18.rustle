@@ -1,0 +1,2 @@
+// Ten largest orders
+orders | select { id, total: total(this) } | sort total desc | take 10

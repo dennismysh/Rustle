@@ -1,0 +1,9 @@
+// Each order with its items inside
+orders
+| select
+  id
+  items: items
+    | select
+      line
+      name: product.name
+      qty

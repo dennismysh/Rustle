@@ -1,0 +1,8 @@
+// Pivot: one column per status
+orders
+| group month(placed) as month
+| select
+  month
+  paid:      rows | where status == Paid | count
+  shipped:   rows | where status == Shipped | count
+  cancelled: rows | where status == Cancelled | count

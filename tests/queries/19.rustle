@@ -1,0 +1,7 @@
+// Each customer's latest order
+customers
+| select
+  id
+  latest: this.orders
+    | sort placed desc
+    | first

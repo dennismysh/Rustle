@@ -1,0 +1,242 @@
+"""Random typed queries on random shops: the Rust build against the simulator.
+
+A program the simulator stops for overflow may still give an answer in Rust, because the spec lets the engine
+skip work nobody needs. The other way round is a bug.
+
+Checks that both accept or reject the same programs, and both give the same
+answer of the same type. usage: random_queries.py [queries] [first seed]"""
+import tempfile, time
+from common import *
+
+FIELDS = {
+    'customers': [('id', 'cust'), ('name', 'text'), ('email', 'text?'), ('city', 'text?')],
+    'products': [('sku', 'prod'), ('name', 'text'), ('category', 'text')],
+    'orders': [('id', 'ord'), ('customer', 'cust?'), ('placed', 'date'), ('status', 'status'), ('customer?.name', 'text?'), ('customer?.city', 'text?')],
+    'order_items': [('line', 'int'), ('qty', 'int'), ('price', 'dec'), ('product', 'prod'), ('order', 'ord'), ('product.category', 'text'),
+                    ('order.status', 'status'), ('order.placed', 'date'), ('order.customer?.city', 'text?'), ('order.customer', 'cust?')],
+    'payments': [('id', 'pay'), ('amount', 'dec'), ('order', 'ord'), ('order.status', 'status')],
+}
+MANY = {'customers': [('orders', 'orders')], 'products': [('items', 'order_items')],
+        'orders': [('items', 'order_items'), ('payments', 'payments')], 'order_items': [], 'payments': []}
+FAR = {'order_items': [('order.items', 'order_items'), ('product.items', 'order_items'), ('order.payments', 'payments')],
+       'payments': [('order.items', 'order_items')]}
+LIT = dict(int=['1', '2', '3'], dec=['2.5', '1.00', '9.99'], text=['"Coffee"', '"Ann"', '"Durham"', '"Mug"'],
+           date=['@2025-12-01', '@2026-01-15'], status=STATUS, bool=['true', 'false'])
+
+
+class Gen:
+    def __init__(s, seed):
+        s.r, s.n = random.Random(seed), 0
+
+    def name(s, p='x'):
+        s.n += 1
+        return f'{p}{s.n}'
+
+    def pick(s, row, t):
+        """a field of type t from the current row, or one further out"""
+        here = [n for n, u in row['f'] if u == t]
+        outer = [f'{r["as"]}.{n}' for r in row['outer'] for n, u in r['f'] if u == t]
+        if outer and (not here or s.r.random() < .3): return s.r.choice(outer)
+        return s.r.choice(here) if here else None
+
+    def expr(s, row, t, d):
+        r = s.r
+        k = r.random()
+        if t == 'bool': return s.cond(row, d)
+        if t.endswith('?'):
+            f = s.pick(row, t)
+            if f and k < .6: return f
+            if k < .7: return 'none'
+            b = t[:-1]
+            if b in LIT:
+                if k < .8 and d > 0 and b in ('int', 'dec'):
+                    q = s.coll(row, d - 1, b)
+                    if q: return f'({q[0]} | {r.choice(["min", "max"])}({s.expr(q[1], b, 0)}))'
+                return f'some({s.expr(row, b, d)})'
+            f = s.pick(row, b)
+            return f'some({f})' if f else 'none'
+        f = s.pick(row, t)
+        if f and k < .45: return f
+        if t in ('int', 'dec') and k < .6 and d > 0:
+            return f'({s.expr(row, t, d - 1)} {r.choice("+-*")} {s.expr(row, t if r.random() < .7 else "int", d - 1)})'
+        if t in ('int', 'dec') and k < .8 and d > 0:
+            q = s.coll(row, d - 1, t)
+            if q: return f'({q[0]} | {"count" if t == "int" and r.random() < .5 else "sum(" + s.expr(q[1], t, 0) + ")"})'
+        if t in LIT and k < .9 and d > 0:
+            o = s.expr(row, t + '?', d - 1)
+            if o != 'none': return f'({o} ?? {s.expr(row, t, 0)})'
+        if t in LIT and k < .95 and d > 0:
+            return f'(if {s.cond(row, d - 1)} then {s.expr(row, t, 0)} else {s.expr(row, t, d - 1)})'
+        if t == 'date' and f and k < .97: return r.choice([f'month({f})', f'{f} + {r.randint(1, 40)}.days'])
+        return f or r.choice(LIT.get(t, ['none']))
+
+    def cond(s, row, d):
+        r = s.r
+        k = r.random()
+        if d > 0 and k < .2: return f'({s.cond(row, d - 1)} {r.choice(["&&", "||"])} {s.cond(row, d - 1)})'
+        if d > 0 and k < .25: return f'!({s.cond(row, d - 1)})'
+        if d > 0 and k < .45:
+            q = s.coll(row, d - 1)
+            if q: return f'({q[0]} | {r.choice(["empty", "any(" + s.cond(q[1], 0) + ")", "all(" + s.cond(q[1], 0) + ")"])})'
+        if k < .55:
+            f = s.pick(row, r.choice(['text?', 'cust?']))
+            if f: return f'({f} is {r.choice(["some", "none"])})'
+        if d > 0 and k < .62:
+            f = s.pick(row, 'status')
+            if f: return f'(match {f} {{ Paid, Shipped => {s.cond(row, d - 1)}, Placed, Cancelled => {s.cond(row, d - 1)} }})'
+        if k < .72:
+            f, g = s.pick(row, 'text?'), s.pick(row, 'text?')
+            if f: return f'({f} {r.choice(["==", "!="])} {g if r.random() < .5 else "some(" + r.choice(LIT["text"]) + ")"})'
+        if k < .78 and d > 0:
+            f = s.pick(row, 'text')
+            if f: return f'({r.choice(["contains", "starts_with", "ends_with"])}({f}, "a") || lower({f}) == "mug")'
+        t = r.choice(['int', 'dec', 'text', 'date', 'status', 'int', 'dec'])
+        return f'({s.expr(row, t, d)} {r.choice(["==", "!=", "<", ">", "<=", ">="])} {s.expr(row, t, max(0, d - 1))})'
+
+    def row(s, table, outer, alias):
+        f = [(n, t) for n, t in FIELDS[table]]
+        return dict(f=f, outer=outer['outer'] + ([outer] if outer and outer['as'] else []) if outer else [], **{'as': alias}, table=table)
+
+    def coll(s, row, d, need=None):
+        """a pipeline over rows, and what its rows look like"""
+        r = s.r
+        src = []
+        if row and row.get('table'):
+            src = [('this.' + n, t) for n, t in MANY[row['table']]] + FAR.get(row['table'], [])
+        if row and 'rows' in row: src = [('rows', row['rows'])] * 2
+        if not src or r.random() < .15: src = [(('db.' if row else '') + t, t) for t in FIELDS]
+        good = [x for x in src if need in (None, 'int') or any(u == need for _, u in FIELDS[x[1]])]
+        if not good: return None
+        q, table = r.choice(good)
+        alias = s.name('r')
+        me = s.row(table, row, alias)
+        out = [f'{q} as {alias}']
+        for _ in range(r.choice([0, 0, 1, 1, 2])):
+            k = r.random()
+            if k < .5: out.append(f'where {s.cond(me, d)}')
+            elif k < .7:
+                n, t = s.name('w'), r.choice(['int', 'dec', 'text', 'text?', 'bool', 'int?'])
+                e = s.expr(me, t, d)
+                if e == 'none': continue
+                out.append(f'with {n} = {e}')
+                me['f'].append((n, t))
+            elif k < .8:
+                g = s.r.choice([x for x in FIELDS[table] if x[1] in ('text?', 'cust?')] or [None])
+                if g:
+                    n = s.name('o')
+                    out.append(f'flatten {g[0]} as {n}')
+                    me['f'].append((n, g[1][:-1]))
+            elif k < .92 and MANY[table]:
+                m, t2 = r.choice(MANY[table])
+                n = s.name('i')
+                inner = s.row(t2, me, None)
+                out.append(f'flatten (this.{m} | where {s.cond(inner, 0)}) as {n}' if r.random() < .5 else f'flatten this.{m} as {n}')
+                me['f'] += [(f'{n}.{x}', u) for x, u in FIELDS[t2]]
+        # The alias keeps the type the row started with, so inner pipelines only see those fields.
+        return ' | '.join(out), dict(me, f=list(me['f']))
+
+    def fields(s, row, d):
+        out, new = [], []
+        for _ in range(s.r.randint(1, 3)):
+            n = s.name('c')
+            k = s.r.random()
+            if d > 0 and k < .3:
+                q = s.coll(row, d - 1)
+                if q:
+                    out.append(f'{n}: {s.finish(q, d - 1)}')
+                    continue
+            t = s.r.choice(['int', 'dec', 'text', 'text?', 'date', 'status', 'bool', 'int?', 'dec?', 'cust?'])
+            e = s.expr(row, t, d)
+            if e == 'none': continue
+            out.append(f'{n}: {e}')
+            new.append((n, t))
+        keys = [x for x in row['f'] if x[1] in ('cust', 'ord', 'prod', 'pay') and '.' not in x[0]]
+        if keys and s.r.random() < .6:
+            n = s.name('k')
+            x = s.r.choice(keys)
+            out.append(f'{n}: {x[0]}')
+            new.append((n, x[1]))
+        if not out: return 'c0: 1', [('c0', 'int')]
+        return ', '.join(out), new
+
+    def finish(s, q, d):
+        """turns a pipeline into a value: a set, a list, or one row"""
+        (text, row), r = q, s.r
+        k = r.random()
+        if k < .2 and row['f']:
+            n = s.name('g')
+            key = r.choice([x for x in row['f'] if '.' not in x[0]] or [('1 + 1', 'int')])
+            text += f' | group {key[0]} as {n}'
+            if r.random() < .3: return text
+            row = dict(f=[(n, key[1])], outer=row['outer'], rows=row['table'], **{'as': None})
+            a, new = s.fields(row, d)
+            text += f' | select {{ {n}, {a} }}'
+            row = dict(f=[(n, key[1])] + new, outer=row['outer'], **{'as': None})
+        elif k < .7:
+            a, new = s.fields(row, d)
+            text += f' | select {{ {a} }}'
+            row = dict(f=new, outer=row['outer'], **{'as': None})
+        plain = [x for x in row['f'] if '.' not in x[0] or 'table' in row]
+        if plain and r.random() < .4:
+            ks = r.sample(plain, min(len(plain), r.randint(1, 2)))
+            text += ' | sort ' + ', '.join(f'{n}{r.choice(["", " desc"])}' for n, _ in ks)
+            k = r.random()
+            if k < .35: text += f' | take {r.randint(0, 4)}'
+            elif k < .5: text += ' | first'
+            elif k < .65: text += f' | lag as {s.name("p")}'
+            elif k < .8:
+                num = [n for n, t in plain if t in ('int', 'dec')]
+                if num: text += f' | scan {s.name("t")} = 0 then {{}} + {r.choice(num)}'.replace('{}', f't{s.n}')
+        elif r.random() < .1:
+            text += ' | distinct | count'
+        return text
+
+
+def program(seed):
+    g = Gen(seed)
+    if g.r.random() < .1:
+        a, b = g.coll(None, 1), g.coll(None, 1)
+        f, new = g.fields(a[1], 1)
+        cut = a[0].split(' | ')
+        w = g.cond(dict(a[1], f=FIELDS[a[1]['table']], outer=[]), 1)
+        return f'{a[0]} | select {{ {f} }} | {g.r.choice(["union", "minus", "intersect"])} ({cut[0]} | where {w} {"".join(" | " + x for x in cut[1:])} | select {{ {f} }})'
+    return g.finish(g.coll(None, 2), 2)
+
+
+if __name__ == '__main__':
+    n, base = int(sys.argv[1]) if len(sys.argv) > 1 else 2000, int(sys.argv[2]) if len(sys.argv) > 2 else 0
+    t0, tally, seen = time.time(), collections.Counter(), collections.Counter()
+    with tempfile.TemporaryDirectory() as tmp:
+        shops = 25
+        data = [shop(s, s % 3 > 0) for s in range(shops)]
+        for i, x in enumerate(data): write(f'{tmp}/{i}', x)
+        jobs, want = [], []
+        for seed in range(base, base + n):
+            q, i = program(seed), seed % shops
+            sim.TIES.clear()
+            try:
+                p = sim.Program(SHOP + q)
+                a = from_sim(p.run(p.load(data[i])), p.type)
+                want.append((q, i, p.type, a, 'tie' if sim.TIES else None))
+            except sim.Overflow: want.append((q, i, p.type, None, 'overflow'))
+            except sim.RustleError as e: want.append((q, i, None, None, f'{type(e).__name__}: {e}'))
+            jobs.append(dict(src=SHOP + q, data=f'{tmp}/{i}', params={}))
+        t1 = time.time()
+        for r, (q, i, t, a, e) in zip(rust(jobs), want):
+            err = r.get('error', '')
+            if e == 'overflow': kind = 'both overflow' if err.startswith('overflow') else err[:90] if err.startswith('not supported') else 'ERROR: ' + err[:90] if err else 'overflow avoided'
+            elif e and e != 'tie': kind = 'both reject' if err.startswith(('type', 'syntax')) else 'ONLY SIMULATOR REJECTS: ' + e[:70]
+            elif err.startswith('not supported'): kind = err[:90]
+            elif err.startswith('overflow'): kind = 'OVERFLOW ONLY IN RUST'
+            elif err: kind = 'ERROR: ' + ' '.join(err.split())[:110]
+            else:
+                b = from_json(r['rows'], t, True)
+                kind = 'same answer' if a == b else 'order of rows that only a nested set tells apart' if e else 'DIFFERENT ANSWER'
+            tally[kind] += 1
+            if kind.split(':')[0].isupper() and seen[kind[:40]] < 2:
+                seen[kind[:40]] += 1
+                print(f'--- {kind}\nshop {i}: {q}\n  {err[:700]}')
+                if kind == 'DIFFERENT ANSWER': print(f'  simulator {str(a)[:400]}\n  rust      {str(from_json(r["rows"], t, True))[:400]}')
+    print(f'simulator {t1 - t0:.0f}s, rust {time.time() - t1:.0f}s')
+    for k, v in tally.most_common(): print(f'{v:6} {k}')
+    sys.exit(any(k.split(':')[0].isupper() for k in tally))

@@ -1,0 +1,8 @@
+// Running total of sales by day
+orders
+| group placed
+| select
+  placed
+  sales: rows | sum(total(this))
+| sort placed
+| scan running = 0 then running + sales
