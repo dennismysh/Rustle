@@ -73,6 +73,8 @@ pub enum Func {
     Contains,
     StartsWith,
     EndsWith,
+    /// The value itself, from someone who knows that a total counts it more than once.
+    Repeated,
     /// Division with this many digits after the point.
     Divide(u8),
 }

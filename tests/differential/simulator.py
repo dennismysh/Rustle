@@ -493,6 +493,8 @@ class Program:
         if n in ('contains', 'starts_with', 'ends_with', 'matches') and ks == ['Text', 'Text']:
             f = {'contains': lambda p, q: q in p, 'starts_with': str.startswith, 'ends_with': str.endswith, 'matches': lambda p, q: bool(re.search(q, p))}[n]
             return BOOL, (lambda v: f(r[0](v), r[1](v))), None
+        if n == 'repeated' and len(args) == 1:
+            s.num(a[0][0], '`repeated`'); return a[0][0], (lambda v: plain(r[0](v))), None
         if n == 'divide' and len(args) == 3:
             s.num(a[0][0], '`divide`'); s.num(a[1][0], '`divide`')
             k = args[2][2] if args[2][0] == 'lit' and args[2][1] == INT else None
@@ -681,10 +683,10 @@ class Program:
             if a == 'empty': return BOOL, (lambda v: len(r(v)) == 0)
             u, f, _ = s.ck(st[2], in_); vals = lambda v: [f({**v, sl: x}) for x in r(v)]
             if a in ('any', 'all'): s.want(u, BOOL, f'`{a}`'); g = any if a == 'any' else all; return BOOL, (lambda v: g(vals(v)))
-            if a == 'sum': s.num(u, '`sum`'); return u, (lambda v: ck(sum(vals(v), D(0) if u.k == 'Decimal' else 0)))
-            if a == 'avg': s.num(u, '`avg`'); return Opt(DEC), (lambda v: Some(quotient(sum(x), len(x))) if (x := vals(v)) else None)
+            if a == 'sum': s.num(u, '`sum`'); return u, (lambda v: ck(sum(once(vals(v)), D(0) if u.k == 'Decimal' else 0)))
+            if a == 'avg': s.num(u, '`avg`'); return Opt(DEC), (lambda v: Some(quotient(sum(x), len(x))) if (x := once(vals(v))) else None)
             if u.k in ('Opt', 'Set', 'List', 'Rec'): raise TypeErr(f'`{a}` needs plain values, found `{show(u)}`')
-            g = min if a == 'min' else max; return Opt(u), (lambda v: Some(g(x, key=order)) if (x := vals(v)) else None)
+            g = min if a == 'min' else max; return Opt(u), (lambda v: Some(plain(g(x, key=order))) if (x := vals(v)) else None)
         raise AssertionError(k)
 
     # ---------- data ----------
@@ -698,6 +700,7 @@ class Program:
                 for c, ty in s.rows[n].a.items():
                     if c in t['many']: continue
                     f[c] = i + 1 if ty.k == 'Auto' else conv(raw[c], ty)
+                    if CELLS[0] and ty.k in ('Int', 'Decimal'): f[c] = (CellInt if ty.k == 'Int' else CellDec)(f[c])
                 key = tuple(f[c] for c in t['key']); key = key[0] if len(key) == 1 else key
                 if key in idx: raise DataError(f'`{n}`: rows {idx[key][1] + 1} and {i + 1} share the key {key!r}')
                 rec = Rec(f); idx[key] = (rec, i); out.append(rec)
@@ -727,6 +730,15 @@ class Program:
             else: raise DataError(f'missing parameter `{n}`')
         return s.run_({'db': db, 'param': ps})
 class DB: pass
+class CellInt(int): 'a stored number, which knows it is one, so adding it up twice can be noticed'
+class CellDec(D): pass
+CELLS, TWICE = [False], []
+def once(vals):
+    """notes when a total adds the very same stored number twice, which only `repeated` should do"""
+    cells = [id(x) for x in vals if isinstance(x, (CellInt, CellDec))]
+    if len(set(cells)) < len(cells): TWICE.append(1)
+    return vals
+def plain(x): return int(x) if isinstance(x, CellInt) else D(x) if isinstance(x, CellDec) else x
 def conv(v, t):
     if t.k == 'Opt': return None if v is None else v if isinstance(v, Some) else Some(conv(v, t.a))
     if v is None: raise DataError(f'missing value for `{show(t)}`')

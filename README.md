@@ -31,7 +31,7 @@ cargo run -- run tests/queries/16.rustle --schema examples/shop/schema.rustle --
 | Folder | Job |
 | --- | --- |
 | `src/syntax` | Text to a syntax tree, including the optional indentation |
-| `src/check` | Names, types and key tracking |
+| `src/check` | Names, types, key tracking, and refusing totals that count a value twice |
 | `src/core.rs` | What a checked query means, with no trace of syntax or engine |
 | `src/plan` | Core to a DataFusion plan. Nested queries become grouped joins |
 | `src/exec` | Checked arithmetic, grouping and joining in one step, `expand`, and running within a memory limit |
@@ -42,6 +42,8 @@ cargo run -- run tests/queries/16.rustle --schema examples/shop/schema.rustle --
 - **Division and `avg` give a Decimal with 12 digits after the point,** rounded half to even. Dividing by zero and
   averaging nothing give `none`. `divide(a, b, 30)` chooses the digits, from 0 to 30. All 38 digits a Decimal can hold
   are shared, so 30 after the point leaves 8 before it.
+- **A total counts each value once.** After `orders | flatten items as i`, `sum(fee)` is a type error, because an
+  order's fee now stands in one row per item. So is `order_items | sum(order.fee)`. Write `repeated(fee)` to mean it.
 - **`expand` always finishes.** It remembers which keys it has reached, so a cycle ends and each row keeps its
   smallest depth. The links have to fit in memory.
 - **Nested queries are grouped and joined in one step.** `group.rs` keeps one table of groups that all threads share,

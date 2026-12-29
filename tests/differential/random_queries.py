@@ -51,7 +51,7 @@ class Gen:
             if b in LIT:
                 if k < .8 and d > 0 and b in ('int', 'dec'):
                     q = s.coll(row, d - 1, b)
-                    if q: return f'({q[0]} | {r.choice(["min", "max"] if b == "int" else ["min", "max", "avg"])}({s.expr(q[1], b, 0)}))'
+                    if q: return f'({q[0]} | {r.choice(["min", "max"] if b == "int" else ["min", "max", "avg"])}({s.often(s.expr(q[1], b, 0))}))'
                 if k < .9 and d > 0 and b == 'dec':
                     return s.quotient(row, d)
                 return f'some({s.expr(row, b, d)})'
@@ -59,7 +59,7 @@ class Gen:
             return f'some({f})' if f else 'none'
         if t == 'dec' and d > 0 and r.random() < .2:
             q = s.coll(row, d - 1, 'dec') if r.random() < .5 else None
-            e = f'({q[0]} | avg({s.expr(q[1], "dec", 0)}))' if q else s.quotient(row, d)
+            e = f'({q[0]} | avg({s.often(s.expr(q[1], "dec", 0))}))' if q else s.quotient(row, d)
             return f'({e} ?? {s.expr(row, "dec", 0)})'
         f = s.pick(row, t)
         if f and k < .45: return f
@@ -67,7 +67,7 @@ class Gen:
             return f'({s.expr(row, t, d - 1)} {r.choice("+-*")} {s.expr(row, t if r.random() < .7 else "int", d - 1)})'
         if t in ('int', 'dec') and k < .8 and d > 0:
             q = s.coll(row, d - 1, t)
-            if q: return f'({q[0]} | {"count" if t == "int" and r.random() < .5 else "sum(" + s.expr(q[1], t, 0) + ")"})'
+            if q: return f'({q[0]} | {"count" if t == "int" and r.random() < .5 else "sum(" + s.often(s.expr(q[1], t, 0)) + ")"})'
         if t in LIT and k < .9 and d > 0:
             o = s.expr(row, t + '?', d - 1)
             if o != 'none': return f'({o} ?? {s.expr(row, t, 0)})'
@@ -75,6 +75,10 @@ class Gen:
             return f'(if {s.cond(row, d - 1)} then {s.expr(row, t, 0)} else {s.expr(row, t, d - 1)})'
         if t == 'date' and f and k < .97: return r.choice([f'month({f})', f'{f} + {r.randint(1, 40)}.days'])
         return f or r.choice(LIT.get(t, ['none']))
+
+    def often(s, e):
+        """a number to add up, usually allowed to repeat, so that most queries run"""
+        return f'repeated({e})' if s.r.random() < .8 else e
 
     def quotient(s, row, d):
         a, b = (s.expr(row, s.r.choice(['int', 'dec']), d - 1) for _ in 'ab')
@@ -155,7 +159,7 @@ class Gen:
             text = f'{src} as {me["as"]}'
             for _ in range(r.choice([0, 0, 1, 1, 2])): text += f' | where {s.cond(me, r.randint(0, 1))}'
             a, t = r.choice(['count', 'sum', 'avg', 'min', 'max']), r.choice(['int', 'dec'])
-            out.append(f'{n}: ({text} | {a}{"" if a == "count" else "(" + s.expr(me, t, 1) + ")"})')
+            out.append(f'{n}: ({text} | {a}{"" if a == "count" else "(" + s.often(s.expr(me, t, 1)) + ")"})')
             new.append((n, 'int' if a == 'count' else t if a == 'sum' else 'dec?' if a == 'avg' else t + '?'))
 
     def fields(s, row, d):
@@ -211,7 +215,7 @@ class Gen:
             elif k < .65: text += f' | lag as {s.name("p")}'
             elif k < .8:
                 num = [n for n, t in plain if t in ('int', 'dec')]
-                if num: text += f' | scan {s.name("t")} = 0 then {{}} + {r.choice(num)}'.replace('{}', f't{s.n}')
+                if num: text += f' | scan {s.name("t")} = 0 then {{}} + {s.often(r.choice(num))}'.replace('{}', f't{s.n}')
         elif r.random() < .1:
             text += ' | distinct | count'
         return text
@@ -235,10 +239,11 @@ if __name__ == '__main__':
         shops = 25
         data = [shop(s, s % 3 > 0) for s in range(shops)]
         for i, x in enumerate(data): write(f'{tmp}/{i}', x)
-        jobs, want = [], []
+        jobs, want, twice = [], [], []
+        sim.CELLS[0] = True
         for seed in range(base, base + n):
             q, i = program(seed), seed % shops
-            sim.TIES.clear()
+            sim.TIES.clear(), sim.TWICE.clear()
             try:
                 p = sim.Program(SHOP + q)
                 a = from_sim(p.run(p.load(data[i])), p.type)
@@ -246,10 +251,13 @@ if __name__ == '__main__':
             except sim.Overflow: want.append((q, i, p.type, None, 'overflow'))
             except sim.RustleError as e: want.append((q, i, None, None, f'{type(e).__name__}: {e}'))
             jobs.append(dict(src=SHOP + q, data=f'{tmp}/{i}', params={}))
+            twice.append(bool(sim.TWICE))
         t1 = time.time()
-        for r, (q, i, t, a, e) in zip(rust(jobs), want):
+        for r, (q, i, t, a, e), two in zip(rust(jobs), want, twice):
             err = r.get('error', '')
-            if e == 'overflow': kind = 'both overflow' if err.startswith('overflow') else err[:90] if err.startswith('not supported') else 'ERROR: ' + err[:90] if err else 'overflow avoided'
+            if 'more than once' in err: kind = f'double counting refused, and {"seen" if two else "not seen"} in this shop' if not (e and t is None) else 'both reject'
+            elif two and not e: kind = 'DOUBLE COUNTING MISSED'
+            elif e == 'overflow': kind = 'both overflow' if err.startswith('overflow') else err[:90] if err.startswith('not supported') else 'ERROR: ' + err[:90] if err else 'overflow avoided'
             elif e and e != 'tie': kind = 'both reject' if err.startswith(('type', 'syntax')) else 'ONLY SIMULATOR REJECTS: ' + e[:70]
             elif err.startswith('not supported'): kind = err[:90]
             elif err.startswith('overflow'): kind = 'OVERFLOW ONLY IN RUST'
