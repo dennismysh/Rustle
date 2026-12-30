@@ -3304,6 +3304,7 @@ dependencies = [
  "datafusion",
  "futures",
  "hashbrown 0.17.2",
+ "libc",
  "memchr",
  "mimalloc",
  "mongodb",

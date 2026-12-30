@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{BufWriter, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::mpsc;
 use std::time::Duration;
 
 const HELP: &str = "\
@@ -585,13 +586,46 @@ async fn write(
     Ok(())
 }
 
+/// Whether new memory may come in blocks of 2 MB. The system clears a whole block when the first byte of it is used. That
+/// can be most of the work for a small query, while for a large one such blocks save up to a fifth of its time.
+fn big_pages(yes: bool) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: this only sets a flag of the process.
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, !yes as libc::c_ulong, 0, 0, 0);
+    }
+}
+
+/// How much memory the program uses, apart from files. `None` if the system doesn't say.
+fn used() -> Option<usize> {
+    let pages = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let mut pages = pages.split(' ').skip(1).map(|n| n.parse::<usize>());
+    let (all, files) = (pages.next()?.ok()?, pages.next()?.ok()?);
+    Some(all.saturating_sub(files) << 12)
+}
+
 fn main() {
     // Planning recurses once per nested stage, so give it room. It is only used where it is needed.
     let work = || {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(256 << 20).build();
         rt.expect("can't start threads").block_on(go(std::env::args().skip(1).collect()))
     };
-    let result = std::thread::Builder::new().stack_size(256 << 20).spawn(work).unwrap().join();
+    big_pages(false);
+    let (done, wait) = mpsc::channel::<()>();
+    let work = std::thread::Builder::new().stack_size(256 << 20).spawn(move || {
+        let _done = done;
+        work()
+    });
+    // Looks for a tenth of a second at most. What still runs by then is large, or has nothing to do with queries.
+    let mut looks = 0;
+    while wait.recv_timeout(Duration::from_millis(2)) == Err(mpsc::RecvTimeoutError::Timeout) {
+        looks += 1;
+        if looks == 50 || used().is_none_or(|bytes| bytes > 12 << 20) {
+            big_pages(true);
+            break;
+        }
+    }
+    let result = work.unwrap().join();
     match result {
         Ok(Ok(())) => {}
         Ok(Err(e)) => fail(&e),

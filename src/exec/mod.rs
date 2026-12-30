@@ -36,7 +36,7 @@ use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool, TrackConsume
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
-use datafusion::execution::{SendableRecordBatchStream, SessionState};
+use datafusion::execution::{SendableRecordBatchStream, SessionState, SessionStateDefaults};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
@@ -151,7 +151,9 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
     Ok(SessionStateBuilder::new()
         .with_config(config)
         .with_runtime_env(env)
-        .with_default_features()
+        // Registering the hundreds of functions for SQL takes longer than planning a query. Rustle's plans hold the
+        // functions they use, and the optimizer only looks up a few totals by name.
+        .with_aggregate_functions(SessionStateDefaults::default_aggregate_functions())
         .with_physical_optimizer_rules(rules)
         .with_query_planner(Arc::new(Planner))
         .build())
