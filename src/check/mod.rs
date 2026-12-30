@@ -17,6 +17,7 @@ use crate::error::{Error, Pos, Result};
 use crate::exec::functions::{MAX_QUOTIENT_SCALE, QUOTIENT_SCALE};
 use crate::exec::json::MAX_PLACES;
 use crate::syntax::ast::*;
+use crate::test::Test;
 
 /// A checked program, ready to be planned.
 pub struct Checked {
@@ -29,6 +30,7 @@ pub struct Checked {
     pub asking: Vec<(String, Ty)>,
     pub rules: Rules,
     pub asks: Vec<Ask>,
+    pub tests: Vec<Test>,
 }
 
 /// A metric that was checked. It gives one plain value for any rows of its table.
@@ -111,7 +113,8 @@ pub fn check(d: &Program) -> Result<Checked> {
     let Some(main) = &d.main else { return err(Pos::default(), "there is no query here, only definitions") };
     let (ty, main, _) = c.expr(main, &[])?;
     let asking = rules::hidden(&c.asking);
-    Ok(Checked { schema: c.schema, params, ty, main, metrics: c.metrics, asking, rules, asks })
+    let tests = crate::test::check(d, &c.schema, &c.params, &asking, &ty)?;
+    Ok(Checked { schema: c.schema, params, ty, main, metrics: c.metrics, asking, rules, asks, tests })
 }
 
 impl<'a> Checker<'a> {

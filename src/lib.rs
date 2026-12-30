@@ -13,6 +13,7 @@ pub mod plan;
 pub mod problem;
 pub mod store;
 pub mod syntax;
+pub mod test;
 pub mod types;
 pub mod why;
 
@@ -23,6 +24,7 @@ use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use error::{Error, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use syntax::ast::Lit;
 
 pub use ask::{Asked, Model};
@@ -45,6 +47,8 @@ pub struct Database {
     /// A command that turns text into a vector, for parameters of that type. It gets the text on standard input and
     /// prints a list of numbers. Like `asking`, it comes from whoever opens the database.
     pub embed: Option<String>,
+    /// The rows of every table, for a test.
+    samples: Option<Arc<HashMap<String, store::Sample>>>,
 }
 
 /// Parses and checks a program without touching any data.
@@ -61,6 +65,7 @@ impl Database {
             check: true,
             asking: HashMap::new(),
             embed: None,
+            samples: None,
         })
     }
 
@@ -77,6 +82,7 @@ impl Database {
             check: self.check,
             asking: self.asking.clone(),
             embed: self.embed.clone(),
+            samples: self.samples.clone(),
         })
     }
 
@@ -152,6 +158,7 @@ impl Database {
         never: Option<&str>,
     ) -> Result<LogicalPlan> {
         let mut store = store::Store::new(self.places.clone(), self.engine.budget.clone());
+        store.samples = self.samples.clone();
         // Tables as they are stored, and what the rules leave of them. A query only ever gets the second.
         let (mut open, mut seen) = (HashMap::new(), HashMap::new());
         loop {

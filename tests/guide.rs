@@ -28,6 +28,9 @@ async fn every_example_runs() {
             }
             let q = Program::new(schema, query).compile().unwrap_or_else(|p| panic!("{query}\n{p}"));
             let plan = db.plan(&q, &params).await.unwrap_or_else(|e| panic!("{query}\n{e}"));
+            for t in &q.tests {
+                assert_eq!(t.run(&q, Options::default()).await.unwrap(), None, "{query}");
+            }
             assert!(!db.json(plan).await.unwrap().is_empty(), "no rows from\n{query}");
         }
     }

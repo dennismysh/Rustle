@@ -36,6 +36,13 @@ struct Raw {
     remote: Option<(Arc<Remote>, Arc<Promises>)>,
 }
 
+/// Rows given for a table instead of stored ones.
+pub struct Sample {
+    pub rows: RecordBatch,
+    /// Fields that some rows leave out though they need them.
+    pub absent: Vec<String>,
+}
+
 pub struct Store {
     places: Vec<PathBuf>,
     budget: Arc<Budget>,
@@ -44,6 +51,8 @@ pub struct Store {
     raw: HashMap<String, Raw>,
     /// Types of ID columns, by table.
     ids: HashMap<String, DataType>,
+    /// Every table, if they are given.
+    pub samples: Option<Arc<HashMap<String, Sample>>>,
 }
 
 fn col(n: &str) -> Expr {
@@ -68,7 +77,7 @@ fn is_int(e: &Expr) -> Expr {
 
 impl Store {
     pub fn new(places: Vec<PathBuf>, budget: Arc<Budget>) -> Store {
-        Store { places, budget, ready: vec![], raw: HashMap::new(), ids: HashMap::new() }
+        Store { places, budget, ready: vec![], raw: HashMap::new(), ids: HashMap::new(), samples: None }
     }
 
     pub fn find(dir: &Path, t: &Table) -> Option<PathBuf> {
@@ -96,6 +105,13 @@ impl Store {
     async fn raw(&mut self, e: &Engine, t: &Table) -> Result<Option<Raw>> {
         if let Some(r) = self.raw.get(&t.name) {
             return Ok(Some(r.clone()));
+        }
+        if let Some(s) = self.samples.as_ref().and_then(|s| s.get(&t.name)) {
+            let rows = MemTable::try_new(s.rows.schema(), vec![vec![s.rows.clone()]])?;
+            let plan = LogicalPlanBuilder::scan(&t.name, provider_as_source(Arc::new(rows)), None)?.build()?;
+            let raw = Raw { plan, text: false, remote: None };
+            self.raw.insert(t.name.clone(), raw.clone());
+            return Ok(Some(raw));
         }
         self.connect().await?;
         let mut found: Option<(Raw, String)> = None;
@@ -283,7 +299,8 @@ impl Store {
                 Ty::Instant => cast(c.clone(), DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))),
                 _ => return Err(Error::Unsupported(format!("a stored `{ty}`"))),
             };
-            if !opt {
+            let absent = || self.samples.as_ref().is_some_and(|s| s[&t.name].absent.contains(n));
+            if !opt && !absent() {
                 tests.push((c.is_null(), "nothing in a required field".into(), n, None));
             }
             cols.push(x.alias(n));

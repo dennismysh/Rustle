@@ -207,6 +207,50 @@ moods | where mood == angry | select { review.title, refund, product } | sort ti
   schema where it wouldn't be is refused.
 - `moods.csv` is written anew each time, so keep corrections by hand in a table of their own.
 
+## Test a query beside it
+
+```
+customers | select { name, paid: this.orders | where status == Paid | sum(total(this)) }
+
+test "only paid orders count" {
+  given customers = [{ id: 1, name: "Ann" }, { id: 2, name: "Bo" }]
+  given orders = [
+    { id: 1, customer: 1, status: Paid },
+    { id: 2, customer: 1, status: Cancelled },
+  ]
+  given order_items = [
+    { order: 1, line: 1, qty: 2, price: 1.50 },
+    { order: 2, line: 1, qty: 9, price: 9.99 },
+  ]
+  expect [{ name: "Ann", paid: 3 }, { name: "Bo", paid: 1 }]
+}
+```
+
+The last row is wrong on purpose:
+
+```
+$ rustle test customers.rustle --schema shop.rustle
+customers.rustle
+  FAILED  only paid orders count
+    expected, but not in the result
+      { name: "Bo", paid: 1 }
+    in the result, but not expected
+      { name: "Bo", paid: 0 }
+1 of 1 test failed
+```
+
+A test gives a few rows and says what the query makes of them. It runs on those rows alone, in the same engine as real
+data. A difference is printed the way a test writes it, so you can start with `expect []` and copy what comes out.
+
+- **Leave out what doesn't matter.** A field left out of a row is `none` if it can be. If it can't, the test fails only
+  when the query uses the field. A table that isn't given has no rows.
+- **It gives anything a query depends on:** `given since = @2026-01-01` for a parameter and `given user.region = "EU"` for
+  who is asking. A `given` outside a test counts for all of them, and can also stand in the schema.
+- **Order counts only if the query sorts,** at every level of a nested result. `3` and `3.00` are the same decimal.
+- **A test that no longer fits its query is a type error,** also in `rustle check` and `rustle run`, with its place.
+- `rustle test` takes several files and passes over a schema. It ends with an error if a test fails, which is what a CI
+  job looks at.
+
 ## Use the results in your code
 
 ```
@@ -348,7 +392,7 @@ a time. Each query has [limits](#limit-what-a-run-may-use). Rows that the assist
 of the schema what it shouldn't see, or hide some rows with [rules](#decide-who-sees-which-rows). The assistant can't change
 who is asking: that is set where the server starts, as in `"args": ["mcp", "--user.region", "EU", …]`.
 
-**The guide** is [docs/guide.md](docs/guide.md), about 2,100 words. `rustle guide` prints it, for an assistant without MCP.
+**The guide** is [docs/guide.md](docs/guide.md), about 2,200 words. `rustle guide` prints it, for an assistant without MCP.
 
 **Mistakes come with a repair,** for people and for programs:
 
@@ -374,6 +418,7 @@ values and layout. Where two repairs would mean different things, it offers neit
 | `src/exec` | Checked arithmetic, grouping and joining in one step, joining to ranges, `expand`, and running within a memory limit |
 | `src/problem.rs` | Errors as data, and finding a repair that works |
 | `src/why.rs` | The rows behind a number, by rewriting the checked query to carry them along |
+| `src/test.rs` | Tests beside a query |
 | `src/types.rs` | Types for other languages |
 | `src/mcp.rs` | The server for AI assistants |
 | `src/store` | Opening files and database tables, checking the data, and drafting schemas |
@@ -414,6 +459,7 @@ python3 tests/differential/json_values.py 2000 1   # random JSON documents again
 python3 tests/differential/vectors.py 300 1        # nearest rows against the same worked out in Python
 python3 tests/differential/every.py 1000 1         # steps in time and rows by range, the same way
 python3 tests/differential/ask.py 50 1             # a stand-in model that slips up, with runs killed halfway
+python3 tests/differential/beside.py 400 1         # `rustle test` on right answers, wrong ones and missing fields
 python3 tests/differential/languages.py 200 1      # `rustle types` and real rows, past tsc, mypy and cargo
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows

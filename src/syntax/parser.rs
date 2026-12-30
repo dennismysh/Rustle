@@ -209,6 +209,10 @@ impl Parser {
                 self.next();
                 let after = [d.functions.len(), d.lets.len(), d.metrics.len()];
                 d.rules.push(Rule { pos, table, test: self.or()?, after });
+            } else if self.at("given") && word && (self.peek(2).is("=") || self.peek(2).is(".")) {
+                self.given(&mut d.given)?;
+            } else if self.at("test") && self.peek(1).kind == Kind::Str {
+                d.tests.push(self.test()?);
             } else if d.main.is_none() {
                 d.main = Some(self.pipe()?);
             } else {
@@ -216,6 +220,100 @@ impl Parser {
             }
         }
         Ok(d)
+    }
+
+    fn given(&mut self, all: &mut Vec<Given>) -> Result<()> {
+        self.next();
+        let pos = self.pos();
+        let mut name = self.ident()?;
+        if self.eat(".") {
+            name = format!("{name}.{}", self.ident()?);
+        }
+        if all.iter().any(|g| g.name == name) {
+            return Err(Error::Parse(pos, format!("`{name}` is given twice")));
+        }
+        self.need("=")?;
+        all.push(Given { pos, name, value: self.value()? });
+        Ok(())
+    }
+
+    fn test(&mut self) -> Result<Test> {
+        let pos = self.next().pos;
+        let name = self.next().text.trim_matches('"').to_string();
+        self.need("{")?;
+        let (mut given, mut expect) = (vec![], None);
+        while !self.eat("}") {
+            if self.at("given") {
+                self.given(&mut given)?;
+            } else if self.at("expect") && expect.is_none() {
+                self.next();
+                expect = Some(self.value()?);
+            } else {
+                let m = "a test holds `given NAME = …` for each table and parameter, and one `expect …`";
+                return self.fail(format!("{m}, found {}", self.found()));
+            }
+            self.eat(",");
+        }
+        let Some(expect) = expect else {
+            let m = format!("the test \"{name}\" expects nothing; add `expect` and the answer, such as `expect []`");
+            return Err(Error::Parse(pos, m));
+        };
+        Ok(Test { pos, name, given, expect })
+    }
+
+    /// A value in a test, which is written out.
+    fn value(&mut self) -> Result<Value> {
+        let pos = self.pos();
+        if self.eat("[") {
+            let mut all = vec![];
+            while !self.eat("]") {
+                all.push(self.value()?);
+                if !self.at("]") {
+                    self.need(",")?;
+                }
+            }
+            return Ok(Value { pos, kind: ValueKind::List(all) });
+        }
+        if self.eat("{") {
+            let mut all: Vec<(Pos, String, Value)> = vec![];
+            while !self.eat("}") {
+                let at = self.pos();
+                // JSON can have names that no field has.
+                let n = match self.tok().kind {
+                    Kind::Str => self.next().text.trim_matches('"').to_string(),
+                    _ => self.ident()?,
+                };
+                if all.iter().any(|f| f.1 == n) {
+                    return Err(Error::Parse(at, format!("field `{n}` appears twice")));
+                }
+                self.need(":")?;
+                all.push((at, n, self.value()?));
+                if !self.at("}") {
+                    self.need(",")?;
+                }
+            }
+            return Ok(Value { pos, kind: ValueKind::Record(all) });
+        }
+        let minus = self.eat("-");
+        let plain = matches!(self.tok().kind, Kind::Num | Kind::Str | Kind::Date | Kind::Instant);
+        if minus && self.tok().kind != Kind::Num || !minus && !plain && self.tok().kind != Kind::Ident {
+            return self.fail(format!("expected a value, found {}", self.found()));
+        }
+        let kind = if plain {
+            match self.atom()?.kind {
+                ExprKind::Lit(Lit::Int(n)) if minus => ValueKind::Lit(Lit::Int(-n)),
+                ExprKind::Lit(Lit::Decimal(n, s)) if minus => ValueKind::Lit(Lit::Decimal(-n, s)),
+                ExprKind::Lit(l) => ValueKind::Lit(l),
+                _ => unreachable!("a single token is a literal"),
+            }
+        } else {
+            match self.next().text.as_str() {
+                "none" => ValueKind::None,
+                w @ ("true" | "false") => ValueKind::Lit(Lit::Bool(w == "true")),
+                w => ValueKind::Word(w.into()),
+            }
+        };
+        Ok(Value { pos, kind })
     }
 
     fn table(&mut self) -> Result<Table> {

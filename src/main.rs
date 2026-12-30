@@ -20,6 +20,8 @@ Rustle: a typed relational query language
   rustle ask SCHEMA.rustle [TABLE] [options]
                                          have a model answer the questions a schema asks about rows, and save the
                                          answers as a table; without `--model`, only count what there is to ask
+  rustle test QUERY.rustle ... [--schema FILE]
+                                         run the tests that stand beside these queries, on the rows they give
   rustle types QUERY.rustle ... --to LANGUAGE
                                          write the types of what these queries give and of their parameters, in
                                          typescript, python or rust
@@ -149,9 +151,17 @@ async fn answers(db: &Database, checked: &Checked, table: Option<&str>, model: O
     }
 }
 
-/// Types for the results of some queries. It reads no data.
-fn types(mut args: impl Iterator<Item = String>) -> std::result::Result<(), Box<Problem>> {
-    let (mut files, mut schema, mut to) = (vec![], String::new(), None);
+const NONE: &str = "which query? Give one or more files that each have one";
+
+/// Queries by the names of their files.
+type Queries = Vec<(String, Checked)>;
+
+/// Reads a command about several queries, which reads no data. It can have one option beside `--schema`.
+fn several<T>(
+    mut args: impl Iterator<Item = String>,
+    option: impl Fn(&str, &str) -> Result<T>,
+) -> std::result::Result<(Queries, Option<T>), Box<Problem>> {
+    let (mut files, mut schema, mut given) = (vec![], String::new(), None);
     while let Some(a) = args.next() {
         let Some(name) = a.strip_prefix("--") else {
             files.push(PathBuf::from(a));
@@ -161,16 +171,15 @@ fn types(mut args: impl Iterator<Item = String>) -> std::result::Result<(), Box<
             continue;
         }
         let v = args.next().ok_or_else(|| usage(format!("`--{name}` needs a value")))?;
-        match name {
-            "schema" => schema = read(Path::new(&v))?,
-            "to" => {
-                let l = Language::named(&v);
-                to = Some(l.ok_or_else(|| usage(format!("`--to` takes typescript, python or rust, not `{v}`")))?);
-            }
-            _ => return Err(usage("`types` only takes `--to` and `--schema`").into()),
+        if name == "schema" {
+            schema = read(Path::new(&v))?;
+        } else {
+            given = Some(option(name, &v)?);
         }
     }
-    let to = to.ok_or_else(|| usage("types in which language? Give it with `--to`"))?;
+    if files.is_empty() {
+        return Err(usage(NONE).into());
+    }
     let mut queries = vec![];
     for f in &files {
         let text = read(f)?;
@@ -185,10 +194,37 @@ fn types(mut args: impl Iterator<Item = String>) -> std::result::Result<(), Box<
         })?;
         queries.push((f.file_name().unwrap_or_default().to_string_lossy().into_owned(), checked));
     }
-    if queries.is_empty() {
-        return Err(usage("which query? Give one or more files that each have one").into());
+    Ok((queries, given))
+}
+
+async fn tests(queries: Queries) -> std::result::Result<(), Box<Problem>> {
+    let (mut all, mut failed) = (0, 0);
+    for (file, q) in queries.iter().filter(|q| !q.1.tests.is_empty()) {
+        println!("{file}");
+        for t in &q.tests {
+            all += 1;
+            let wrong = match t.run(q, Options::default()).await {
+                Ok(None) => {
+                    println!("  passed  {}", t.name);
+                    continue;
+                }
+                Ok(Some(m)) => m,
+                Err(e) => e.to_string(),
+            };
+            failed += 1;
+            println!("  FAILED  {}", t.name);
+            wrong.lines().for_each(|l| println!("    {l}"));
+        }
     }
-    print!("{}", rustle_lang::types::write(to, &queries));
+    if all == 0 {
+        let m = "there are no tests here; one looks like `test \"no orders yet\" { given orders = []  expect [] }`";
+        return Err(usage(m).into());
+    }
+    let s = if all == 1 { "" } else { "s" };
+    if failed > 0 {
+        return Err(Error::Usage(format!("{failed} of {all} test{s} failed")).into());
+    }
+    println!("{all} test{s} passed");
     Ok(())
 }
 
@@ -203,7 +239,10 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
         print!("{GUIDE}");
         return Ok(());
     }
-    if !matches!(command.as_str(), "run" | "check" | "explain" | "init" | "mcp" | "metrics" | "why" | "ask" | "types") {
+    if !matches!(
+        command.as_str(),
+        "run" | "check" | "explain" | "init" | "mcp" | "metrics" | "why" | "ask" | "types" | "test"
+    ) {
         return Err(usage(format!("unknown command `{command}`")).into());
     }
     let (mut query, mut schema, mut data): (Option<PathBuf>, Option<PathBuf>, Vec<PathBuf>) = (None, None, vec![]);
@@ -214,7 +253,21 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     let (mut table, mut model, mut at_most, mut at_once) = (None, None, None, 4);
     let (mut field, mut at, mut show, mut as_json) = (None, vec![], 20, false);
     if command == "types" {
-        return types(args);
+        let to = |name: &str, v: &str| match (name, Language::named(v)) {
+            ("to", Some(l)) => Ok(l),
+            ("to", None) => Err(usage(format!("`--to` takes typescript, python or rust, not `{v}`"))),
+            _ => Err(usage("`types` only takes `--to` and `--schema`")),
+        };
+        let (queries, to) = several(args, to)?;
+        let to = to.ok_or_else(|| usage("types in which language? Give it with `--to`"))?;
+        if queries.is_empty() {
+            return Err(usage(NONE).into());
+        }
+        print!("{}", rustle_lang::types::write(to, &queries));
+        return Ok(());
+    }
+    if command == "test" {
+        return tests(several(args, |_, _| Err::<(), _>(usage("`test` only takes `--schema`")))?.0).await;
     }
     if command == "mcp" {
         options.memory = Some(4 << 30);

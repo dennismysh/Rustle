@@ -236,6 +236,26 @@ let paid = orders | where status == Paid
 paid | group month(placed) as m | select { m, sales: rows | sum(total(this)) } | sort m
 ```
 
+## Tests
+
+A test after the query gives some rows and the answer. `rustle test FILE --schema SCHEMA` runs it.
+
+```rustle
+param since: Date = @2020-01-01
+orders | where placed >= since | group status | select { status, n: rows | count }
+
+given since = @2026-01-01
+test "old orders are left out" {
+  given orders = [
+    { id: 1, placed: @2026-01-03, status: Paid },
+    { id: 2, placed: @2025-12-31, status: Paid },
+  ]
+  expect [{ status: Paid, n: 1 }]
+}
+```
+
+Values are written out, not worked out. Fields the query doesn't use can be left out.
+
 ## Indentation instead of braces
 
 `select`, `match` and `where` can be followed by an indented block. If a stage or field after a nested block could

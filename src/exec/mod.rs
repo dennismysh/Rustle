@@ -22,7 +22,7 @@ pub use expand::Expand;
 use crate::error::{Error, Result};
 use budget::Counted;
 use datafusion::arrow::array::RecordBatch;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool, TrackConsumersPool};
@@ -261,6 +261,19 @@ impl Engine {
         let mut physical = ctx.state().create_physical_plan(plan).await?;
         physical = sort_everything(physical, mode)?;
         Ok(execute_stream(physical, ctx.task_ctx())?)
+    }
+
+    /// The columns a plan needs of each table, once it is as short as it gets.
+    pub fn reads(&self, plan: &LogicalPlan) -> Result<Vec<(String, String)>> {
+        let mut out = vec![];
+        self.ctx.state().optimize(plan)?.apply_with_subqueries(|p| {
+            if let LogicalPlan::TableScan(t) = p {
+                let table = t.table_name.table().to_string();
+                out.extend(t.projected_schema.fields().iter().map(|f| (table.clone(), f.name().clone())));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(out)
     }
 
     /// The plan DataFusion would run, as text.

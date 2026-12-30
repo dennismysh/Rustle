@@ -109,6 +109,50 @@ fn each<'a>(s: &'a str, mut f: impl FnMut(Option<&'a str>, &'a str)) -> Option<(
     }
 }
 
+/// The parts of an object or list, each with its name or nothing.
+pub fn items(s: &str) -> Vec<(String, String)> {
+    let mut out = vec![];
+    each(s, |n, v| out.push((n.and_then(unquote).unwrap_or_default().into_owned(), v.into())));
+    out
+}
+
+/// JSON as a test writes it, with one way to write each value: fields by name, and numbers without needless zeros.
+pub fn tidy(s: &str) -> String {
+    match kind(Some(s)) {
+        "object" => {
+            let mut all = items(s);
+            all.sort();
+            let plain = |n: &str| {
+                n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            };
+            let all = all.iter().map(|(n, v)| {
+                let n = if plain(n) { n.clone() } else { serde_json::Value::from(&n[..]).to_string() };
+                format!("{n}: {}", tidy(v))
+            });
+            format!("{{ {} }}", all.collect::<Vec<_>>().join(", "))
+        }
+        "list" => format!("[{}]", items(s).iter().map(|x| tidy(&x.1)).collect::<Vec<_>>().join(", ")),
+        "text" => unquote(s).map_or(s.into(), |t| serde_json::Value::from(&*t).to_string()),
+        "number" => {
+            let Some((neg, digits, power)) = number(s) else { return s.into() };
+            let sign = if neg { "-" } else { "" };
+            match power {
+                0..=40 => format!("{sign}{digits}{}", "0".repeat(power as usize)),
+                -40..0 => {
+                    let after = -power as usize;
+                    let digits = format!("{digits:0>0$}", after + 1);
+                    let (a, b) = digits.split_at(digits.len() - after);
+                    format!("{sign}{a}.{b}")
+                }
+                _ => format!("{sign}{digits}e{power}"),
+            }
+        }
+        "bool" => s.into(),
+        _ => "none".into(),
+    }
+}
+
 /// The value at the end of these steps. Of two fields with one name the last counts, as in most readers of JSON.
 fn find<'a>(s: &'a str, steps: &[Step]) -> Option<&'a str> {
     let mut now = s.trim_matches([' ', '\t', '\n', '\r']);
