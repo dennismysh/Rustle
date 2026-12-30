@@ -26,6 +26,23 @@ cargo run -- run tests/queries/16.rustle --schema examples/shop/schema.rustle --
 `--data` is a folder with a `TABLE.csv` or `TABLE.parquet` for each table, or a database (below). The result is one JSON object per row.
 `rustle check` prints the type of a query without reading data, and `rustle explain` prints the plan.
 
+## Try it in a browser
+
+```
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.131
+playground/build.sh
+python3 -m http.server -d target/playground
+```
+
+This makes a page with a query, its schema and its answer side by side, and nothing to install for whoever opens it. The
+type and any mistake show while you type, with a button for the repair. Drop your own CSV files on it, and it drafts
+their schema. The queries run in the page itself, with the same engine: files never leave the computer, and no server is
+involved. `target/playground` is a folder of plain files, 7.4 MB to load, that any web server can hand out.
+
+A page has one thread and less memory than a program, so it suits looking around in data up to about a million rows. It
+can't read Parquet or databases, and has no `rustle ask` or `rustle why` yet.
+
 ## Start from the data you have
 
 ```
@@ -421,6 +438,7 @@ values and layout. Where two repairs would mean different things, it offers neit
 | `src/test.rs` | Tests beside a query |
 | `src/types.rs` | Types for other languages |
 | `src/mcp.rs` | The server for AI assistants |
+| `playground` | The page for browsers |
 | `src/store` | Opening files and database tables, checking the data, and drafting schemas |
 
 - **Overflow never wraps.** Arithmetic that doesn't fit gives NULL, which no required value can otherwise be. The
@@ -465,6 +483,8 @@ python3 tests/differential/mcp_client.py        # the server through the officia
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables
 DATABASE=sqlite python3 tests/differential/random_queries.py      # the same from a database; common.py has the others
+WEB=1 python3 tests/differential/random_queries.py                # the same as a browser runs it, after playground/build.sh
+node playground/test.mjs                        # the page itself, in Chromium (needs Playwright)
 ```
 
 To compare speed with DuckDB, which also checks the answers on large data:

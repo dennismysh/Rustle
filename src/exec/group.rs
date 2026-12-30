@@ -7,7 +7,6 @@
 //! Keys are found through blocks of slots rather than by hashing each one: IDs mostly count up from one, so
 //! neighbouring keys share a block. A table whose keys turn out to be far apart switches to hashing, and each
 //! distinct text gets a number first.
-use super::codes::{column, uses};
 use super::keys::{IsWanted, Set, Wanted, read_wanted};
 use super::only::{is_unique, only};
 use super::same;
@@ -930,6 +929,15 @@ impl PhysicalOptimizerRule for UseGroupExec {
 pub fn scan_filter(p: &Plan) -> Option<Phys> {
     let any: &dyn std::any::Any = down::<DataSourceExec>(p)?.data_source().as_ref();
     any.downcast_ref::<FileScanConfig>()?.file_source().filter()
+}
+
+/// Whether an expression reads column `i`.
+pub fn uses(e: &Phys, i: usize) -> bool {
+    e.exists(|x| Ok(x.downcast_ref::<Column>().is_some_and(|c| c.index() == i))).unwrap_or(true)
+}
+/// The column that an expression is, if it's nothing more.
+pub fn column(e: &Phys) -> Option<usize> {
+    e.downcast_ref::<Column>().map(|c| c.index())
 }
 
 pub fn down<T: 'static>(p: &Plan) -> Option<&T> {

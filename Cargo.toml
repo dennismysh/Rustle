@@ -13,18 +13,34 @@ name = "rustle_lang"
 name = "rustle"
 path = "src/main.rs"
 
+[workspace]
+members = ["playground"]
+
 [dependencies]
-datafusion = { version = "=56.1.0", default-features = false, features = ["nested_expressions", "parquet", "recursive_protection", "datetime_expressions", "string_expressions", "unicode_expressions"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+datafusion = { version = "=56.1.0", default-features = false, features = ["nested_expressions", "datetime_expressions", "string_expressions", "unicode_expressions"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 futures = "0.3"
 bytes = "1"
 hashbrown = "0.17"
 async-trait = "0.1"
-mimalloc = "0.1"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "mysql-rsa", "sqlite"] }
 serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
+
+# What a web page can't do: threads, databases, Parquet's compression, and talking to other programs.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+datafusion = { version = "=56.1.0", default-features = false, features = ["parquet", "recursive_protection"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+mimalloc = "0.1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "mysql-rsa", "sqlite"] }
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
+
+# For the playground, where size counts: people download it.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+codegen-units = 4
+strip = "debuginfo"
+panic = "abort"
 
 [profile.dev]
 debug = "line-tables-only"

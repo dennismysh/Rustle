@@ -1,6 +1,8 @@
 //! Opening files as tables: finding them, giving columns their Rustle types, and checking the data.
 mod draft;
 pub use draft::draft;
+#[cfg_attr(target_family = "wasm", path = "no_link.rs")]
+mod link;
 pub mod remote;
 pub mod scan;
 
@@ -15,7 +17,7 @@ use datafusion::functions::expr_fn as sf;
 use datafusion::functions_aggregate::expr_fn as af;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::*;
-use datafusion::prelude::{CsvReadOptions, ParquetReadOptions};
+use datafusion::prelude::CsvReadOptions;
 use remote::{Promises, Remote};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,6 +25,8 @@ use std::sync::Arc;
 
 /// Where tables can be.
 enum Place {
+    /// The files that the engine has in memory.
+    Given,
     Folder(PathBuf),
     Database(Arc<Remote>),
 }
@@ -55,6 +59,12 @@ pub struct Store {
     pub samples: Option<Arc<HashMap<String, Sample>>>,
 }
 
+/// What a table's file can end in.
+#[cfg(not(target_family = "wasm"))]
+const ENDINGS: &[&str] = &["parquet", "csv"];
+#[cfg(target_family = "wasm")]
+const ENDINGS: &[&str] = &["csv"];
+
 fn col(n: &str) -> Expr {
     Expr::Column(datafusion::common::Column::from_name(n))
 }
@@ -84,15 +94,21 @@ impl Store {
         if let Some(f) = &t.from {
             return Some(dir.join(f)).filter(|p| p.exists());
         }
-        ["parquet", "csv"]
-            .iter()
-            .map(|x| dir.join(format!("{}.{x}", t.name)))
-            .chain([dir.join(&t.name)])
-            .find(|p| p.exists())
+        ENDINGS.iter().map(|x| dir.join(format!("{}.{x}", t.name))).chain([dir.join(&t.name)]).find(|p| p.exists())
     }
 
-    async fn connect(&mut self) -> Result<()> {
-        while let Some(p) = self.places.get(self.ready.len()) {
+    /// The places, for a message.
+    fn shown(&self, e: &Engine) -> Vec<String> {
+        let given = e.given().map(|_| "the files given".to_string());
+        given.into_iter().chain(self.places.iter().map(|p| remote::place(p))).collect()
+    }
+
+    async fn connect(&mut self, e: &Engine) -> Result<()> {
+        if e.given().is_some() && self.ready.is_empty() {
+            self.ready.push(Place::Given);
+        }
+        let given = e.given().iter().len();
+        while let Some(p) = self.places.get(self.ready.len() - given) {
             self.ready.push(match p.to_str().filter(|p| remote::is_database(p)) {
                 Some(p) => Place::Database(Remote::connect(p, &self.budget).await?.into()),
                 None => Place::Folder(p.clone()),
@@ -113,10 +129,21 @@ impl Store {
             self.raw.insert(t.name.clone(), raw.clone());
             return Ok(Some(raw));
         }
-        self.connect().await?;
+        self.connect(e).await?;
         let mut found: Option<(Raw, String)> = None;
         for p in &self.ready {
             let (raw, place) = match p {
+                Place::Given => {
+                    let files = e.given().unwrap();
+                    let names = match &t.from {
+                        Some(f) => vec![f.clone()],
+                        None => ENDINGS.iter().map(|x| format!("{}.{x}", t.name)).collect(),
+                    };
+                    match names.iter().find_map(|n| files.find(n)) {
+                        Some(p) => (Self::file(e, t, &p).await?, "the files given".into()),
+                        None => continue,
+                    }
+                }
                 Place::Folder(dir) => match Self::find(dir, t) {
                     Some(p) => (Self::file(e, t, &p).await?, p.display().to_string()),
                     None => continue,
@@ -149,9 +176,13 @@ impl Store {
                 let df = e.context().read_csv(path, CsvReadOptions::new().schema(&schema)).await?;
                 (df.into_unoptimized_plan(), true)
             }
+            #[cfg(not(target_family = "wasm"))]
             Some("parquet") | None => {
-                (e.context().read_parquet(path, ParquetReadOptions::default()).await?.into_unoptimized_plan(), false)
+                let options = datafusion::prelude::ParquetReadOptions::default();
+                (e.context().read_parquet(path, options).await?.into_unoptimized_plan(), false)
             }
+            #[cfg(target_family = "wasm")]
+            Some("parquet") => return Err(Error::Unsupported("reading Parquet files in a web page".into())),
             _ => return Err(Error::Unsupported(format!("reading {path}; use a .csv or .parquet file"))),
         };
         let has = |n: &str| plan.schema().has_column_with_unqualified_name(n);
@@ -205,11 +236,11 @@ impl Store {
     pub async fn open(&mut self, e: &Engine, schema: &Schema, table: &str, check: bool) -> Result<Source> {
         let t = schema.table(table).unwrap();
         let Some(Raw { plan: raw, text, remote }) = self.raw(e, t).await? else {
-            let places = self.places.iter().map(|p| remote::place(p)).collect::<Vec<_>>().join(" or ");
-            let files = self.ready.iter().any(|p| matches!(p, Place::Folder(_)));
+            let places = self.shown(e).join(" or ");
+            let files = self.ready.iter().any(|p| !matches!(p, Place::Database(_)));
             let name = match &t.from {
                 Some(f) => f.clone(),
-                None if files => format!("{0}.parquet or {0}.csv", t.name),
+                None if files => ENDINGS.iter().map(|x| format!("{}.{x}", t.name)).collect::<Vec<_>>().join(" or "),
                 None => t.name.clone(),
             };
             let hint = if t.asked { "; `rustle ask` makes it, from a model's answers" } else { "" };

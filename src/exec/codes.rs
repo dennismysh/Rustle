@@ -3,17 +3,16 @@
 //! Parquet usually stores each distinct text once and then a small number for each row. Spelling every text out
 //! only to group by it costs more than the grouping, so this asks for the numbers instead, wherever a text column
 //! goes nowhere but into a [`GroupExec`]'s key.
-use super::group::{GroupExec, Outer, Phys, Plan, down, with_children};
+use super::group::{GroupExec, Outer, Phys, Plan, column, down, uses, with_children};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::{Result, tree_node::TreeNode};
 use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
 use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::physical_expr::conjunction;
-use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -49,12 +48,6 @@ pub fn codes() -> DataType {
     DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
 }
 
-pub fn uses(e: &Phys, i: usize) -> bool {
-    e.exists(|x| Ok(x.downcast_ref::<Column>().is_some_and(|c| c.index() == i))).unwrap_or(true)
-}
-pub fn column(e: &Phys) -> Option<usize> {
-    e.downcast_ref::<Column>().map(|c| c.index())
-}
 fn retyped(s: &Schema, i: usize) -> Schema {
     let change = |(j, f): (usize, &Arc<Field>)| {
         if i == j { Arc::new(f.as_ref().clone().with_data_type(codes())) } else { f.clone() }

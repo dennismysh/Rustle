@@ -3,8 +3,9 @@
 //! When a query starts from a few rows, their keys are known before the rows that refer to them are read. DataFusion
 //! can pass keys on too, but it compares each one with the smallest and largest, hashes it, and looks it up. Most
 //! keys count up from one, so a bit for each number in the range answers the same question in one step.
-use super::codes::{column, with_filter};
-use super::group::{Phys, Plan, down, mix, with_children};
+#[cfg(not(target_family = "wasm"))]
+use super::codes::with_filter;
+use super::group::{Phys, Plan, column, down, mix, with_children};
 use crate::store::scan::RemoteExec;
 use datafusion::arrow::array::*;
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
@@ -65,7 +66,7 @@ impl Numbers {
         match self {
             Numbers::Near { from, bits } => BooleanBuffer::collect_bool(keys.len(), |i| {
                 let at = keys[i].wrapping_sub(*from) as u64;
-                bits.get((at / 64) as usize).is_some_and(|b| b >> (at % 64) & 1 == 1)
+                usize::try_from(at / 64).ok().and_then(|i| bits.get(i)).is_some_and(|b| b >> (at % 64) & 1 == 1)
             }),
             Numbers::Far(t) => {
                 BooleanBuffer::collect_bool(keys.len(), |i| t.find(mix(keys[i]), |x| *x == keys[i]).is_some())
@@ -137,6 +138,7 @@ impl Place {
     }
 
     /// The test for a column with these keys.
+    #[cfg(not(target_family = "wasm"))]
     fn test(self: &Arc<Self>, key: Phys, schema: &SchemaRef) -> Phys {
         let ends = Arc::new(DynamicFilterPhysicalExpr::new(vec![key.clone()], lit(true)));
         self.ends.lock().unwrap().push((key.clone(), schema.clone(), ends.clone()));
@@ -226,6 +228,7 @@ pub fn read_wanted(p: &Plan, i: usize, wanted: &Wanted) -> Result<Option<Plan>> 
         return Ok(r.with_wanted(i, wanted).map(|r| Arc::new(r) as Plan));
     }
     if p.children().is_empty() && *p.schema().field(i).data_type() == DataType::Int64 {
+        #[cfg(not(target_family = "wasm"))]
         return with_filter(p, i, |key, schema| wanted.test(key, schema));
     }
     Ok(None)

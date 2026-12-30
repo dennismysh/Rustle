@@ -1,0 +1,7 @@
+table employees {
+  key id: Id
+  name:    Text
+  role:    Text
+  manager: employees?           // the one at the top has none
+  reports: many employees via manager
+}
