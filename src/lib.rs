@@ -34,6 +34,9 @@ pub struct Database {
     places: Vec<PathBuf>,
     /// Look for repeated keys, missing values and broken references before the first query.
     pub check: bool,
+    /// Who is asking, for a schema with rules about that: values by names such as `user.region`. They come from
+    /// whoever opens the database, never from the query.
+    pub asking: HashMap<String, String>,
 }
 
 /// Parses and checks a program without touching any data.
@@ -44,7 +47,12 @@ pub fn compile(src: &str) -> Result<Checked> {
 impl Database {
     /// Opens a folder of files, or a database by its address: `postgres://`, `mysql://`, `sqlite:` or a `.db` file.
     pub fn open(dir: impl Into<PathBuf>, options: Options) -> Result<Database> {
-        Ok(Database { engine: exec::Engine::new(options)?, places: vec![dir.into()], check: true })
+        Ok(Database {
+            engine: exec::Engine::new(options)?,
+            places: vec![dir.into()],
+            check: true,
+            asking: HashMap::new(),
+        })
     }
 
     /// Looks for tables here as well. Each table has to be in one place only.
@@ -54,7 +62,12 @@ impl Database {
 
     /// The same places, with the limits unused: they count from here on. All of these share one amount of memory.
     pub fn again(&self) -> Result<Database> {
-        Ok(Database { engine: self.engine.again()?, places: self.places.clone(), check: self.check })
+        Ok(Database {
+            engine: self.engine.again()?,
+            places: self.places.clone(),
+            check: self.check,
+            asking: self.asking.clone(),
+        })
     }
 
     pub fn limits(&self) -> Limits {
@@ -68,7 +81,7 @@ impl Database {
 
     /// Plans a query, opening the tables it needs. Parameters are given as text.
     pub async fn plan(&self, q: &Checked, params: &HashMap<String, String>) -> Result<LogicalPlan> {
-        let mut given = HashMap::new();
+        let mut given = self.who(q)?;
         for (n, ty, default) in &q.params {
             match (params.get(n), default) {
                 (Some(text), _) => given.insert(n.clone(), parameter(&q.schema, n, ty, text)?),
@@ -85,11 +98,32 @@ impl Database {
         self.engine.budget.keep(self.planned(q, &given)).await
     }
 
+    /// The values that say who is asking, as the schema wants them.
+    fn who(&self, q: &Checked) -> Result<HashMap<String, Core>> {
+        let mut given = HashMap::new();
+        for (n, ty) in &q.asking {
+            let v = match self.asking.get(n) {
+                Some(text) => parameter(&q.schema, n, ty, text)?,
+                None if matches!(ty, Ty::Option(_)) => Core::None,
+                None => {
+                    let m = format!("the schema has to know who is asking: give `{n}` a value, as in `--{n} VALUE`");
+                    return Err(Error::Data(m));
+                }
+            };
+            given.insert(n.clone(), v);
+        }
+        if let Some(n) = self.asking.keys().find(|n| !given.contains_key(*n)) {
+            return Err(Error::Data(format!("the schema doesn't ask for `{n}`")));
+        }
+        Ok(given)
+    }
+
     async fn planned(&self, q: &Checked, given: &HashMap<String, Core>) -> Result<LogicalPlan> {
         let mut store = store::Store::new(self.places.clone(), self.engine.budget.clone());
-        let mut open = HashMap::new();
+        // Tables as they are stored, and what the rules leave of them. A query only ever gets the second.
+        let (mut open, mut seen) = (HashMap::new(), HashMap::new());
         loop {
-            match plan::plan(&q.schema, &open, given, &q.main, &q.ty) {
+            match plan::plan(&q.schema, &seen, given, &q.main, &q.ty) {
                 Ok(p) => {
                     if self.check {
                         store.check_references(&self.engine, &q.schema, &open).await?;
@@ -98,8 +132,17 @@ impl Database {
                 }
                 Err(plan::Failure::Error(e)) => return Err(e),
                 Err(plan::Failure::Open(t)) => {
-                    let s = store.open(&self.engine, &q.schema, &t, self.check).await?;
-                    open.insert(t, s);
+                    let s = loop {
+                        match plan::visible(&q.schema, &q.rules, &open, given, &t) {
+                            Ok(s) => break s,
+                            Err(plan::Failure::Error(e)) => return Err(e),
+                            Err(plan::Failure::Open(raw)) => {
+                                let s = store.open(&self.engine, &q.schema, &raw, self.check).await?;
+                                open.insert(raw, s);
+                            }
+                        }
+                    };
+                    seen.insert(t, s);
                 }
             }
         }

@@ -8,13 +8,14 @@
 //! nested pipeline mentions a row further out, that row's columns are joined in first (`import`).
 mod value;
 
-use crate::check::{Schema, Ty};
+use crate::check::needs;
+use crate::check::{Rules, Schema, Ty};
 use crate::core::*;
 use crate::error::Error;
-use crate::exec::Expand as ExpandNode;
 use crate::exec::functions::{self as f, Math};
 use crate::exec::only::UNIQUE;
 use crate::exec::total;
+use crate::exec::{Checked, Expand as ExpandNode};
 use crate::syntax::ast::{Agg, Lit, Op, SetOp};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::metadata::FieldMetadata;
@@ -152,6 +153,38 @@ fn total_of(agg: Agg, s: Option<Scalar>, v: &[Expr], any: Expr) -> R<Val> {
     }
 }
 
+impl<'a> Planner<'a> {
+    fn new(schema: &'a Schema, sources: &'a HashMap<String, Source>, params: &HashMap<String, Core>) -> R<Self> {
+        let mut p = Planner {
+            schema,
+            sources,
+            params: HashMap::new(),
+            frames: vec![],
+            env: HashMap::new(),
+            done: HashMap::new(),
+            names: 0,
+            checks: 0,
+        };
+        let unit = LogicalPlanBuilder::empty(true).build()?;
+        p.push(
+            Rel {
+                plan: unit,
+                row: Val::Rec(vec![]),
+                link: vec![],
+                ident: vec![],
+                order: None,
+                followed: HashMap::new(),
+            },
+            vec![],
+        );
+        for (n, c) in params {
+            let v = p.ev(c)?;
+            p.params.insert(n.clone(), v);
+        }
+        Ok(p)
+    }
+}
+
 /// Plans a whole query. The output has a column per field, or one called `value`.
 pub fn plan(
     schema: &Schema,
@@ -160,25 +193,7 @@ pub fn plan(
     main: &Core,
     ty: &Ty,
 ) -> R<LogicalPlan> {
-    let mut p = Planner {
-        schema,
-        sources,
-        params: HashMap::new(),
-        frames: vec![],
-        env: HashMap::new(),
-        done: HashMap::new(),
-        names: 0,
-        checks: 0,
-    };
-    let unit = LogicalPlanBuilder::empty(true).build()?;
-    p.push(
-        Rel { plan: unit, row: Val::Rec(vec![]), link: vec![], ident: vec![], order: None, followed: HashMap::new() },
-        vec![],
-    );
-    for (n, c) in params {
-        let v = p.ev(c)?;
-        p.params.insert(n.clone(), v);
-    }
+    let mut p = Planner::new(schema, sources, params)?;
     let (row, order) = if matches!(ty, Ty::Coll(_)) {
         let (rel, out) = p.coll(main)?;
         p.push(rel, out);
@@ -203,6 +218,91 @@ pub fn plan(
         b = b.sort(sort_exprs(&o))?;
     }
     Ok(b.project(cols)?.build()?)
+}
+
+/// The rows of a table that the rules let anyone see, with the columns of its source. An optional reference to a
+/// hidden row becomes `none`.
+pub fn visible(
+    schema: &Schema,
+    rules: &Rules,
+    raw: &HashMap<String, Source>,
+    params: &HashMap<String, Core>,
+    table: &str,
+) -> R<Source> {
+    let mut kept = HashMap::new();
+    let mut plan = keep(schema, rules, raw, params, table, &mut kept)?;
+    let fields = &schema.table(table).unwrap().fields;
+    for (i, (n, ty)) in fields.iter().enumerate() {
+        let Ty::Option(t) = ty else { continue };
+        let Ty::Id(to) = &**t else { continue };
+        if !rules.narrowed.contains(to) {
+            continue;
+        }
+        let there = format!("#seen{i}");
+        let seen = keys(schema, to, keep(schema, rules, raw, params, to, &mut kept)?, &there)?;
+        let cols: Vec<Expr> = fields
+            .iter()
+            .map(|(f, _)| match f == n {
+                true => when(col(&there).is_not_null(), col(f)).end().map(|e| e.alias(f)),
+                false => Ok(col(f)),
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        plan = LogicalPlanBuilder::from(plan)
+            .join(seen, JoinType::Left, (vec![n.as_str()], vec![there.as_str()]), None)?
+            .project(cols)?
+            .build()?;
+    }
+    Ok(Source { plan })
+}
+
+/// The keys of these rows, in a column called `name`.
+fn keys(schema: &Schema, table: &str, rows: LogicalPlan, name: &str) -> R<LogicalPlan> {
+    let key = &schema.table(table).unwrap().key[0];
+    Ok(LogicalPlanBuilder::from(rows).project(vec![col(key).alias(name)])?.build()?)
+}
+
+/// The rows of a table that stay: those that pass its rule and only need rows that stay as well.
+fn keep(
+    schema: &Schema,
+    rules: &Rules,
+    raw: &HashMap<String, Source>,
+    params: &HashMap<String, Core>,
+    table: &str,
+    kept: &mut HashMap<String, LogicalPlan>,
+) -> R<LogicalPlan> {
+    if let Some(p) = kept.get(table) {
+        return Ok(p.clone());
+    }
+    let mut plan = match rules.of(table) {
+        Some((_, slot, test)) => {
+            let mut p = Planner::new(schema, raw, params)?;
+            let rows = Core::Where(Core::Table(table.into()).into(), *slot, test.clone().into());
+            let (rel, _) = p.coll(&rows)?;
+            let Val::Rec(fields) = &rel.row else { return not_scalar() };
+            let cols = fields.iter().filter(|f| !f.virt).map(|f| match &f.val {
+                Val::S(s) => Ok(s.e.clone().alias(&f.name)),
+                Val::Opt(_, v) => match &**v {
+                    Val::S(s) => Ok(s.e.clone().alias(&f.name)),
+                    _ => not_scalar(),
+                },
+                _ => not_scalar(),
+            });
+            let cols = cols.collect::<R<Vec<_>>>()?;
+            LogicalPlanBuilder::from(rel.plan.clone()).project(cols)?.build()?
+        }
+        None => raw.get(table).ok_or_else(|| Failure::Open(table.into()))?.plan.clone(),
+    };
+    for (i, (n, to)) in needs(schema, table).enumerate() {
+        if rules.narrowed.contains(to) {
+            let name = format!("#kept{i}");
+            let to = keys(schema, to, keep(schema, rules, raw, params, to, kept)?, &name)?;
+            plan = LogicalPlanBuilder::from(plan)
+                .join(to, JoinType::LeftSemi, (vec![n.as_str()], vec![name.as_str()]), None)?
+                .build()?;
+        }
+    }
+    kept.insert(table.into(), plan.clone());
+    Ok(plan)
 }
 
 /// `none` sorts first, so it comes last when descending.
@@ -763,27 +863,16 @@ impl Planner<'_> {
         }
         let risky = parts.iter().any(|p| p.risky);
         let whole = parts.iter().fold(lit(true), |a, p| and(a, p.e.clone()));
-        let mut keep: Vec<Expr> = parts.into_iter().filter(|p| !p.risky).map(|p| p.e).collect();
-        if risky {
-            // A false part settles the matter even if another part overflowed, as `&&` promises.
-            // The optimizer may work out that a part is true for every row a join keeps, and then move the check to
-            // before that join. Naming the columns such parts use stops it.
-            // The same goes for what earlier filters tested: a row they dropped can't overflow.
-            let mut used: Vec<Column> = keep.iter().flat_map(|e| e.column_refs()).cloned().collect();
-            let mut check = self.need(&Scalar::bool(whole, true), lit(true))?;
-            used.extend(tested(&self.top().rel.plan));
-            let used = dedup(&used.into_iter().map(Expr::Column).collect::<Vec<_>>());
-            if let Expr::ScalarFunction(f) = &mut check {
-                f.args.extend(used);
-            }
-            keep.push(check);
-        }
+        let keep = parts.into_iter().filter(|p| !p.risky && !yes(&p.e)).map(|p| p.e).reduce(Expr::and);
+        // A false part settles the matter even if another part overflowed, as `&&` promises.
+        let check = if risky { Some(self.need(&Scalar::bool(whole, true), lit(true))?) } else { None };
         let top = self.top();
-        let mut b = LogicalPlanBuilder::from(top.rel.plan.clone());
-        if let Some(e) = keep.into_iter().filter(|e| !yes(e)).reduce(Expr::and) {
-            b = b.filter(e)?;
+        if let Some(e) = keep {
+            top.rel.plan = LogicalPlanBuilder::from(top.rel.plan.clone()).filter(e)?.build()?;
         }
-        top.rel.plan = b.build()?;
+        if let Some(e) = check {
+            top.rel.plan = Checked::plan(top.rel.plan.clone(), e);
+        }
         Ok(())
     }
 
@@ -1718,24 +1807,6 @@ impl Planner<'_> {
             });
         }
         Ok((rel, out))
-    }
-}
-
-/// The columns that filters inside a plan have tested, as far as the plan still has them.
-fn tested(p: &LogicalPlan) -> Vec<Column> {
-    match p {
-        LogicalPlan::Filter(f) => f.predicate.column_refs().into_iter().cloned().chain(tested(&f.input)).collect(),
-        LogicalPlan::Join(j) => [tested(&j.left), tested(&j.right)].concat(),
-        LogicalPlan::Projection(x) => {
-            let inner = tested(&x.input);
-            let columns = x.schema.columns();
-            let kept = |c: &Column| {
-                let at = x.expr.iter().position(|e| matches!(e.clone().unalias(), Expr::Column(e) if e == *c));
-                at.map(|i| columns[i].clone())
-            };
-            inner.iter().filter_map(kept).collect()
-        }
-        _ => vec![],
     }
 }
 

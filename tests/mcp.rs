@@ -102,6 +102,27 @@ fn an_assistant_is_told_about_metrics() {
 }
 
 #[test]
+fn an_assistant_sees_what_the_rules_allow() {
+    let path = std::env::temp_dir().join(format!("rustle-{}-rules.rustle", std::process::id()));
+    let schema = std::fs::read_to_string("examples/shop/schema.rustle").unwrap();
+    let rule = "asking user { city: Text }\ncustomers visible where city == some(user.city)\n";
+    std::fs::write(&path, schema + rule).unwrap();
+    let args = ["--schema", path.to_str().unwrap(), "--data", "examples/shop"];
+    let mut c = Client::new(&[&args[..], &["--user.city", "Boone"]].concat());
+    assert!(c.hello["instructions"].as_str().unwrap().contains("hide some rows, by `customers`"));
+    let q = "customers | sort id | select { id, city }";
+    let r = c.run(json!({ "query": q, "params": {} }));
+    assert_eq!(r["rows"][0], json!({ "id": 4, "city": "Boone" }), "{r}");
+    assert_eq!(r["rows"].as_array().unwrap().len(), 3);
+    // Whoever writes the query can't say who is asking.
+    let r = c.run(json!({ "query": q, "params": { "user.city": "Durham" } }));
+    assert!(r["error"]["message"].as_str().unwrap().contains("no parameter `user.city`"), "{r}");
+    // Without knowing who asks, it doesn't start.
+    let out = Command::new(env!("CARGO_BIN_EXE_rustle")).arg("mcp").args(args).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--user.city VALUE"));
+}
+
+#[test]
 fn a_run_has_limits() {
     let c = |more: &[&str]| Client::new(&[&SHOP, more].concat());
     let r = c(&["--max-read", "1KB"]).run(json!({ "query": "orders | count" }));

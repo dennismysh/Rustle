@@ -97,6 +97,38 @@ It only measures whole rows of its table, each once. After a `flatten` that repe
 and so is a bare `revenue` beside other fields, which would be the same total in every row. The text in quotes is
 optional. `rustle metrics --schema FILE` lists them, and an AI assistant is told to use them.
 
+## Decide who sees which rows
+
+```
+asking user { region: Text  id: employees }
+
+let my_regions = access | where person == user.id | select { region }
+
+orders visible where region == user.region
+customers visible where { region } in my_regions
+```
+
+A rule belongs in the schema file, one for each table that needs one. It applies to every query, however the query gets to
+a row: by the table, through a reference, in a total, by a metric or in `expand`. Whoever starts Rustle says who is asking:
+
+```
+rustle run QUERY.rustle --schema shop.rustle --user.region EU --user.id 7
+```
+
+Without those values nothing runs, unless they are optional, as in `region: Text?`. A query can read `user.region` but
+can't set it.
+
+- **What is left still fits together.** A row whose required reference points at a hidden row is hidden too, so the items
+  of a hidden order are gone. An optional reference to a hidden row reads as `none`, and a `loose` one finds nothing.
+- **A rule sees everything,** also rows that other rules hide. It can use only what is defined above it in the schema,
+  and no `param`, so nothing in a query can change what it means.
+- **Totals count what can be seen.** `orders | count` gives a smaller number to someone who sees fewer orders.
+- **It guards against the query, not against whoever holds the data.** Someone who can open the files, use the database's
+  password or edit the schema can go around it. An error about broken data, such as a repeated key, can name a hidden key.
+  In Rust, use `Program::compile_guarded` for a query you don't trust, and `Database::asking` to say who is asking.
+
+A rule can't hide rows of a table whose required references lead back to the table itself.
+
 ## Limit what a run may use
 
 ```
@@ -136,9 +168,10 @@ clients take a configuration like this:
 The assistant gets five tools: `guide` (how to write Rustle), `schema`, `check`, `explain` and `run`. Without `--schema`,
 the server drafts one when it starts. It only reads, only from the tables in the schema, and gives at most 1,000 rows at
 a time. Each query has [limits](#limit-what-a-run-may-use). Rows that the assistant reads go to whoever runs its model, so leave out
-of the schema what it shouldn't see.
+of the schema what it shouldn't see, or hide some rows with [rules](#decide-who-sees-which-rows). The assistant can't change
+who is asking: that is set where the server starts, as in `"args": ["mcp", "--user.region", "EU", …]`.
 
-**The guide** is [docs/guide.md](docs/guide.md), about 1,400 words. `rustle guide` prints it, for an assistant without MCP.
+**The guide** is [docs/guide.md](docs/guide.md), about 1,500 words. `rustle guide` prints it, for an assistant without MCP.
 
 **Mistakes come with a repair,** for people and for programs:
 
@@ -198,6 +231,7 @@ python3 tests/differential/draft.py             # reads tables back through sche
 python3 tests/differential/expand.py            # recursion on random graphs, some with cycles
 python3 tests/differential/metrics.py           # metrics against their definitions written out
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
+RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables
 DATABASE=sqlite python3 tests/differential/random_queries.py      # the same from a database; common.py has the others
 ```

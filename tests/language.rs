@@ -280,6 +280,28 @@ async fn an_earlier_filter_across_a_join_settles_a_later_one() {
     assert_eq!(run(&d, &format!("{schema}{q}")).await, Ok(vec!["{\"id\":1}".into()]));
 }
 
+/// Even when nothing that the first filter looked at is left.
+#[tokio::test]
+async fn a_dropped_row_cannot_overflow() {
+    let notes = format!("id,by,size\n1,1,8\n2,2,{}\n", i64::MAX);
+    let d = folder("dropped", &[("people.csv", "id,region\n1,E\n2,W\n"), ("notes.csv", &notes)]);
+    let schema = "table people { key id: Id  region: Text }\ntable notes { key id: Id  by: people  size: Int }\n";
+    for q in [
+        "notes | where by.region == \"E\" | group size as s | select { s } | where s + 1 > 6",
+        "notes | where by.region == \"E\" | where size + 1 > 6 | select { s: size }",
+    ] {
+        assert_eq!(run(&d, &format!("{schema}{q}")).await, Ok(vec!["{\"s\":8}".into()]), "{q}");
+    }
+}
+
+/// A bracket on a new line begins the query, whatever the definition above it ends with.
+#[tokio::test]
+async fn a_query_can_begin_with_a_bracket() {
+    let d = folder("bracket", &[("t.csv", "id,a\n1,5\n")]);
+    let q = "table t { key id: Id  a: Int }\nfn same(x: t) = x.a\n(t | where a > 1) | count";
+    assert_eq!(run(&d, q).await, Ok(vec!["{\"value\":1}".into()]));
+}
+
 #[tokio::test]
 async fn rows_whose_grandparents_are_gone_are_not_needed() {
     let schema = include_str!("../examples/shop/schema.rustle");

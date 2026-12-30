@@ -1,5 +1,6 @@
 //! Running plans on DataFusion, including what to do when memory runs out.
 mod budget;
+mod checked;
 mod codes;
 mod expand;
 pub mod functions;
@@ -11,6 +12,7 @@ mod texts;
 pub mod total;
 
 pub use budget::{Budget, Limits};
+pub use checked::Checked;
 pub use expand::Expand;
 
 use crate::error::{Error, Result};
@@ -77,7 +79,10 @@ impl datafusion::execution::context::QueryPlanner for Planner {
         plan: &LogicalPlan,
         session: &dyn datafusion::catalog::Session,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        let p = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(expand::ExpandPlanner)]);
+        let p = DefaultPhysicalPlanner::with_extension_planners(vec![
+            Arc::new(expand::ExpandPlanner),
+            Arc::new(checked::CheckedPlanner),
+        ]);
         p.create_physical_plan(plan, session).await
     }
 }
