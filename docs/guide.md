@@ -43,7 +43,9 @@ orders
 | `with total = …` | the same rows with one more field |
 | `group status` or `group month(placed) as m` | one record per value: the key, and `rows`, the set of its rows |
 | `sort a desc, b` then `take 5` or `first` | a list; `first` gives an option; both need a `sort` before them |
-| `distinct` | each value once |
+| `skip 20` | a sorted list without its first rows, so `skip 20 \| take 10` is the third page of 10 |
+| `number as n`, `rank as r` | the row's place in a sorted list, from 1; with `rank`, rows that sort the same share a place: 1, 2, 2, 4 |
+| `distinct` | each value once; of a list, the set of its rows, which can be grouped or joined again |
 | `flatten items as i` | one row per item, with the item in `i`; on a `loose` or optional reference, the row it finds |
 | `a \| union b`, `minus`, `intersect` | sets of the same type; a field can be `none` throughout one side of a `union` |
 | `count`, `empty`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)`, `any(c)`, `all(c)` | one value |
@@ -92,8 +94,10 @@ order_items
   }
 ```
 
-- Results can hold sets and lists, as `top` does. That replaces window functions such as `row_number`.
+- Results can hold sets and lists, as `top` does. That replaces most window functions.
 - `where` after `group` does what `having` does.
+- To give each row its place in its group, sort inside the group and unfold it again:
+  `products | group category | flatten (rows | sort name | rank as place) as r | select { r.sku, category, r.place }`.
 - A total that would count a value more than once is an error, as in `order_items | sum(order.fee)`. Add it up from the
   table that has it once, here `orders`. Write `repeated(x)` only if counting it many times is what you mean.
 - `sum` of nothing is 0. `avg`, `min` and `max` of nothing are `none`.
@@ -161,11 +165,13 @@ Dividing gives an option, because the divisor may be 0: `(a / b) ?? 0`.
 | Kind | How it looks |
 | --- | --- |
 | Text | `"Oslo"`, double quotes only; `+` joins |
-| Date, Instant | `@2026-01-31`, `@2026-01-31T09:30:00Z`; `placed + 30.days`; `month(d)` and `year(d)` give its first day |
+| Date, Instant | `@2026-01-31`, `@2026-01-31T09:30:00Z`; `placed + 30.days`; `month(d)` and `year(d)` give its first day, `date(t)` the day of an Instant, all in UTC |
 | Enum case | `Paid`, a plain word, not text |
 | Conditions | `==`, `!=`, `<`, `&&`, `\|\|` and `!(…)`; there is no `and`, `or`, `not`, `=` |
 | Choice | `if qty > 5 then "bulk" else "single"`; `match status { Paid, Shipped => 1, Placed, Cancelled => 0 }` names all cases |
-| Functions | `divide(a, b, digits)`, `lower`, `upper`, `trim`, `contains(text, part)`, `starts_with`, `ends_with` |
+| Functions | `divide(a, b, digits)`, `lower`, `upper`, `trim`, `contains(text, part)`, `starts_with`, `ends_with`, `like(text, "a%b_")`, `length(text)`, `substring(text, from, count)` counting from 1 |
+| From a text | `int(t)`, `decimal(t, digits)`, `date(t)`, `instant(t)`: an option, `none` if it isn't written like one |
+| To a text | `text(n)` of an Int or a Date |
 
 `in` looks for a record in a set of records: `{ c: city } in (db.customers | select { c: city })`. Following a `many`
 field is usually simpler. There is no list of values to use with `in`; write `(status == Paid || status == Shipped)`.

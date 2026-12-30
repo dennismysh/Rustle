@@ -1,0 +1,157 @@
+//! Reading values out of plain text, and parts of it. What can't be read is missing.
+use super::json::{arrow, instant, scaled};
+use crate::core::Read;
+use crate::syntax::literal::parse_date;
+use datafusion::arrow::array::*;
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::*;
+use datafusion::common::{Result, internal_err};
+use datafusion::logical_expr::*;
+use std::sync::Arc;
+
+/// Numbers as people type them, such as ` +007` or `.5`, in the form that JSON has.
+fn tidy(s: &str) -> Option<String> {
+    let s = s.trim();
+    let (sign, s) = match s.as_bytes().first()? {
+        b'-' => ("-", &s[1..]),
+        b'+' => ("", &s[1..]),
+        _ => ("", s),
+    };
+    let s = s.strip_suffix('.').filter(|s| !s.is_empty()).unwrap_or(s);
+    let short = s.trim_start_matches('0');
+    // What starts with another sign, or with nothing before an exponent, is no number.
+    if !s.starts_with(|c: char| c.is_ascii_digit() || c == '.') || s == "." {
+        return None;
+    }
+    let zero = if short.starts_with(|c: char| c.is_ascii_digit()) { "" } else { "0" };
+    Some(format!("{sign}{zero}{short}"))
+}
+
+fn moment(s: &str) -> Option<i64> {
+    let s = s.trim().replacen(' ', "T", 1);
+    instant(&s).or_else(|| instant(&format!("{s}Z")))
+}
+
+/// `count` characters from the one at `from`, counting from 1. What is outside of the text is left out.
+fn part(s: &str, from: i64, count: i64) -> &str {
+    let end = from.saturating_add(count.max(0)).max(1);
+    let from = from.max(1);
+    let at = |n: i64| {
+        let n = usize::try_from(n - 1).unwrap_or(usize::MAX);
+        s.char_indices().nth(n).map_or(s.len(), |c| c.0)
+    };
+    if end <= from { "" } else { &s[at(from)..at(end)] }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ReadFn {
+    read: Read,
+    sig: Signature,
+}
+
+impl ScalarUDFImpl for ReadFn {
+    fn name(&self) -> &str {
+        "read"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(arrow(self.read))
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let a = cast(&args.args[0].to_array(args.number_rows)?, &DataType::Utf8)?;
+        let some = a.as_string::<i32>().iter();
+        Ok(ColumnarValue::Array(match self.read {
+            Read::Int => {
+                let int = |s| i64::try_from(scaled(&tidy(s)?, 0, false)?).ok();
+                Arc::new(some.map(|s| int(s?)).collect::<Int64Array>())
+            }
+            Read::Decimal(places) => {
+                let most = 10i128.pow(38);
+                let dec = |s| scaled(&tidy(s)?, places, true).filter(|n| n.abs() < most);
+                Arc::new(some.map(|s| dec(s?)).collect::<Decimal128Array>().with_data_type(arrow(self.read)))
+            }
+            Read::Date => Arc::new(some.map(|s| parse_date(s?.trim())).collect::<Date32Array>()),
+            Read::Instant => {
+                Arc::new(some.map(|s| moment(s?)).collect::<TimestampMicrosecondArray>().with_timezone("UTC"))
+            }
+            r => return internal_err!("a text read as {r:?}"),
+        }))
+    }
+}
+
+pub fn read(e: Expr, read: Read) -> Expr {
+    ScalarUDF::from(ReadFn { read, sig: Signature::any(1, Volatility::Immutable) }).call(vec![e])
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PartFn {
+    sig: Signature,
+}
+
+impl ScalarUDFImpl for PartFn {
+    fn name(&self) -> &str {
+        "part"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let col = |i: usize, t| {
+            Ok::<_, datafusion::error::DataFusionError>(cast(&args.args[i].to_array(args.number_rows)?, &t)?)
+        };
+        let (a, from) = (col(0, DataType::Utf8)?, col(1, DataType::Int64)?);
+        let count = if args.args.len() > 2 { Some(col(2, DataType::Int64)?) } else { None };
+        let count = count.as_ref().map(|c| c.as_primitive::<Int64Type>());
+        let rows = a.as_string::<i32>().iter().zip(from.as_primitive::<Int64Type>()).enumerate();
+        let out: StringArray = rows
+            .map(|(i, (s, from))| {
+                let n = match count {
+                    Some(c) => c.is_valid(i).then(|| c.value(i))?,
+                    None => i64::MAX,
+                };
+                Some(part(s?, from?, n))
+            })
+            .collect();
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
+pub fn substring(args: Vec<Expr>) -> Expr {
+    let sig = Signature::variadic_any(Volatility::Immutable);
+    ScalarUDF::from(PartFn { sig }).call(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_as_people_type_them() {
+        let int = |s: &str| tidy(s).and_then(|s| scaled(&s, 0, false));
+        for (s, n) in [("7", 7), (" 007 ", 7), ("+5", 5), ("-0", 0), ("0", 0), ("5.0", 5), ("5.", 5), ("1e3", 1000)] {
+            assert_eq!(int(s), Some(n), "{s}");
+        }
+        for s in ["", " ", ".", "-", "+-5", "--5", "1,000", "5x", "x", "1.5", "0x10", "1 2", "NaN", "e5", "é"] {
+            assert_eq!(int(s), None, "{s}");
+        }
+        assert_eq!(tidy("-.25").and_then(|s| scaled(&s, 2, true)), Some(-25));
+    }
+
+    #[test]
+    fn parts_of_texts_count_characters() {
+        assert_eq!(part("añb👍c", 2, 3), "ñb👍");
+        assert_eq!(part("abc", 0, 2), "a");
+        assert_eq!(part("abc", -5, 3), "");
+        assert_eq!(part("abc", 3, 9), "c");
+        assert_eq!(part("abc", 4, 1), "");
+        assert_eq!(part("abc", 2, -1), "");
+        assert_eq!(part("abc", i64::MIN, i64::MAX), "");
+        assert_eq!(part("abc", 2, i64::MAX), "bc");
+        assert_eq!(part("abc", i64::MAX, i64::MAX), "");
+    }
+}

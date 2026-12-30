@@ -53,7 +53,11 @@ fn has(text: &str, all: &[&str], none: &[&str]) {
 #[test]
 fn stages_fit_the_rows() {
     has("orders | §", &["where", "sum", "group", "expand", "revenue"], &["take", "lag", "total"]);
-    has("orders | sort placed | wh§", &["take", "first", "lag", "scan", "where"], &["group", "union", "distinct"]);
+    has(
+        "orders | sort placed | wh§",
+        &["take", "first", "lag", "scan", "where", "skip", "number", "rank", "distinct"],
+        &["group", "union"],
+    );
     has("orders | select { status } | §", &["where", "distinct"], &["sum", "count", "expand", "revenue"]);
     has("orders | group status | select { status, n: rows | §", &["count", "revenue"], &[]);
     has("orders\n| select\n    id\n    s: items\n      | §", &["sum"], &["take", "revenue"]);

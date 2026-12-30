@@ -5,7 +5,7 @@ use crate::error::{Error, Pos, Result};
 use std::cell::RefCell;
 
 /// Words that start a stage.
-pub(crate) const STAGES: [&str; 23] = [
+pub(crate) const STAGES: [&str; 26] = [
     "where",
     "with",
     "select",
@@ -16,11 +16,14 @@ pub(crate) const STAGES: [&str; 23] = [
     "intersect",
     "sort",
     "take",
+    "skip",
     "first",
     "distinct",
     "expand",
     "scan",
     "lag",
+    "number",
+    "rank",
     "count",
     "empty",
     "sum",
@@ -597,6 +600,7 @@ impl Parser {
                 StageKind::Sort(keys)
             }
             "take" => StageKind::Take(self.or()?),
+            "skip" => StageKind::Skip(self.or()?),
             "first" => StageKind::First,
             "distinct" => StageKind::Distinct,
             "expand" => {
@@ -615,6 +619,10 @@ impl Parser {
             "lag" => {
                 self.need("as")?;
                 StageKind::Lag(self.ident()?)
+            }
+            "number" | "rank" => {
+                self.need("as")?;
+                StageKind::Number(self.ident()?, n == "rank")
             }
             "count" => agg(Agg::Count)?,
             "empty" => agg(Agg::Empty)?,

@@ -4,14 +4,16 @@ use super::*;
 use crate::exec::every;
 use crate::syntax::literal;
 use sqlparser::ast::{
-    BinaryOperator, CaseWhen, CeilFloorKind, DataType, DateTimeField, DuplicateTreatment, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, UnaryOperator, Value as Lit,
+    BinaryOperator, CaseWhen, CeilFloorKind, DataType, DateTimeField, DuplicateTreatment, ExactNumberInfo, Function,
+    FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator, Value as Lit,
 };
 
 const TODAY: &str = "today";
 const NOW: &str = "now";
 pub(super) const ALPHABET: &str =
     "Texts are ordered by their characters' numbers here, so `Z` comes before `a`. A database can have another order.";
+pub(super) const SEVERAL: &str = "it can give several rows. Ask for a total, or sort it and add LIMIT 1";
+const ZONE: &str = "Days, months and years start at midnight in UTC. A database can use its own time zone.";
 pub(super) const NOTHING: &str = "A `sum` of nothing is 0 here, and NULL in SQL.";
 
 pub(super) fn yes(b: bool) -> Value {
@@ -56,6 +58,18 @@ pub(super) fn some(v: &Value) -> Value {
     if v.optional() { v.clone() } else { Value::atom(format!("some({})", v.text), v.ty.clone().opt()) }
 }
 
+/// The same comparison with its sides swapped.
+fn flipped(op: &BinaryOperator) -> BinaryOperator {
+    use BinaryOperator::*;
+    match op {
+        Lt => Gt,
+        LtEq => GtEq,
+        Gt => Lt,
+        GtEq => LtEq,
+        op => op.clone(),
+    }
+}
+
 fn negated(op: &BinaryOperator) -> BinaryOperator {
     use BinaryOperator::*;
     match op {
@@ -81,11 +95,42 @@ fn day(s: &str) -> Option<(&str, &str)> {
     (shape(d, "0000-00-00") && (t.is_empty() || shape(whole, "00:00:00") || shape(whole, "00:00"))).then_some((d, t))
 }
 
-fn literal(e: &Expr) -> Option<&Lit> {
+pub(super) fn literal(e: &Expr) -> Option<&Lit> {
     match e {
         Expr::Nested(e) => literal(e),
         Expr::Value(v) => Some(&v.value),
         _ => None,
+    }
+}
+
+/// A part of a pattern for LIKE.
+#[derive(PartialEq)]
+enum Piece {
+    Any,
+    One,
+    Is(char),
+}
+
+fn pieces(pattern: &str, escape: Option<char>) -> Option<Vec<Piece>> {
+    let mut out = vec![];
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        out.push(match c {
+            c if Some(c) == escape => Piece::Is(chars.next()?),
+            '%' => Piece::Any,
+            '_' => Piece::One,
+            c => Piece::Is(c),
+        });
+    }
+    Some(out)
+}
+
+/// Whether this is how a number is written in Rustle as well.
+fn whole(s: &str, fraction: bool) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.len() < 19 && s.bytes().all(|b| b.is_ascii_digit());
+    match s.split_once('.') {
+        Some((a, b)) => fraction && digits(a) && digits(b),
+        None => digits(s),
     }
 }
 
@@ -142,6 +187,9 @@ impl Writer<'_> {
             }
             Expr::BinaryOp { left, op: op @ (Op::Eq | Op::NotEq | Op::Lt | Op::LtEq | Op::Gt | Op::GtEq), right } => {
                 let op = if truth { op.clone() } else { negated(op) };
+                if let Some(v) = self.any_of(left, &op, right)? {
+                    return Ok(v);
+                }
                 let (a, b) = (self.value(left)?, self.value(right)?);
                 self.compare(&op, a, b)
             }
@@ -170,7 +218,7 @@ impl Writer<'_> {
                 let both = vec![self.compare(&from, x.clone(), low)?, self.compare(&to, x, high)?];
                 Ok(if is { and(both) } else { or(both) })
             }
-            Expr::Like { negated, any: false, expr, pattern, escape_char: None } => {
+            Expr::Like { negated, any: false, expr, pattern, escape_char } => {
                 let fold = match self.flavour {
                     Flavour::Postgres => false,
                     Flavour::MySql | Flavour::Sqlite => true,
@@ -179,10 +227,10 @@ impl Writer<'_> {
                         false
                     }
                 };
-                self.like(expr, pattern, fold, *negated != truth)
+                self.like(expr, pattern, escape_char.as_deref(), fold, *negated != truth)
             }
-            Expr::ILike { negated, any: false, expr, pattern, escape_char: None } => {
-                self.like(expr, pattern, true, *negated != truth)
+            Expr::ILike { negated, any: false, expr, pattern, escape_char } => {
+                self.like(expr, pattern, escape_char.as_deref(), true, *negated != truth)
             }
             Expr::Exists { subquery, negated } => {
                 let set = self.inside(subquery, |_, _| Ok(None))?.0;
@@ -253,6 +301,43 @@ impl Writer<'_> {
         }
         let what = if is { "none" } else { "some" };
         Ok(Value::new(format!("{} is {what}", v.at(tight::DEFAULT)), Ty::Bool, tight::COMPARE))
+    }
+
+    /// `x = (SELECT …)`, where nothing says that there is only one row.
+    fn any_of(&mut self, left: &Expr, op: &BinaryOperator, right: &Expr) -> Result<Option<Value>> {
+        let inner = |mut e: &Expr| loop {
+            match e {
+                Expr::Nested(x) => e = x,
+                Expr::Subquery(q) => return Some(q.clone()),
+                _ => return None,
+            }
+        };
+        let (x, op, q) = match (inner(left), inner(right)) {
+            (None, Some(q)) => (left, flipped(op), q),
+            (Some(q), None) => (right, op.clone(), q),
+            _ => return Ok(None),
+        };
+        let before = (self.notes.len(), self.params.len(), self.taken.clone(), self.given.clone(), self.scopes.len());
+        let several = self.scalar(&q).is_err_and(|e| e.to_string().contains(SEVERAL));
+        self.notes.truncate(before.0);
+        self.params.truncate(before.1);
+        (self.taken, self.given) = (before.2, before.3);
+        self.scopes.truncate(before.4);
+        if !several {
+            return Ok(None);
+        }
+        let (set, test) = self.inside(&q, |w, column| {
+            let Some(e) = column else { return cant(&q, "it has to give one column") };
+            let y = w.value(e)?;
+            w.scope().hidden = true;
+            let x = w.value(x);
+            w.scope().hidden = false;
+            w.compare(&op, y, x?).map(Some)
+        })?;
+        self.note(
+            "Where a query in brackets gives several rows, any of them will do here. Postgres and MySQL stop there, and SQLite takes one.",
+        );
+        Ok(Some(Value::new(format!("{set} | any({})", test.unwrap().text), Ty::Bool, tight::LOOSE)))
     }
 
     /// Equality for which NULL is a value like any other.
@@ -371,7 +456,7 @@ impl Writer<'_> {
         Ok(Value { rows, ..r })
     }
 
-    fn like(&mut self, e: &Expr, pattern: &Expr, fold: bool, is: bool) -> Result<Value> {
+    fn like(&mut self, e: &Expr, pattern: &Expr, escape: Option<&Expr>, fold: bool, is: bool) -> Result<Value> {
         // SQLite takes a pattern in double quotes as a text too, unless a column is called that.
         let named = match pattern {
             Expr::Identifier(n) if n.quote_style == Some('"') && self.flavour == Flavour::Sqlite => {
@@ -382,23 +467,50 @@ impl Writer<'_> {
         let Some(p) = text_of(pattern).or(named) else {
             return cant(pattern, "a pattern has to be written out");
         };
-        let inner = p.trim_start_matches('%').trim_end_matches('%');
-        if inner.contains(['%', '_', '\\']) {
-            return cant(
-                format!("LIKE '{p}'"),
-                "only patterns with `%` at the ends work: starts with, ends with, contains",
-            );
-        }
+        // SQLite has no way to write a plain `%`, unless the query says which.
+        let escape = match escape.map(|e| (e, text_of(e))) {
+            None => (self.flavour != Flavour::Sqlite).then_some('\\'),
+            Some((_, Some(s))) if s.chars().count() < 2 => s.chars().next(),
+            Some((e, _)) => return cant(format!("ESCAPE {e}"), "it has to be one character"),
+        };
+        let Some(pattern) = pieces(&p, escape) else {
+            return cant(format!("LIKE '{p}'"), "nothing follows the character that escapes the next one");
+        };
         let v = self.value(e)?;
-        if *v.plain() != Ty::Text {
-            return cant(e, "LIKE needs a text");
+        let v = self.bare(v);
+        let v = match (v.plain(), self.flavour) {
+            (Ty::Text, _) => v,
+            (_, Flavour::Sqlite) => self.written(e, v)?,
+            _ => return cant(e, "LIKE needs a text"),
+        };
+        let (starts, ends) = (pattern.first() == Some(&Piece::Any), pattern.last() == Some(&Piece::Any));
+        let mut inner = &pattern[..];
+        while let [Piece::Any, rest @ ..] = inner {
+            inner = rest;
         }
-        let inner = if fold { inner.to_lowercase() } else { inner.to_string() };
-        let part = quoted(&inner)?;
+        while let [rest @ .., Piece::Any] = inner {
+            inner = rest;
+        }
+        let same = |c: char| if fold { c.to_lowercase().collect::<String>() } else { c.to_string() };
+        let simple: Option<String> =
+            inner.iter().map(|p| if let Piece::Is(c) = p { Some(same(*c)) } else { None }).collect();
+        let part = match &simple {
+            Some(s) => quoted(s)?,
+            None => {
+                let whole = pattern.iter().map(|p| match p {
+                    Piece::Any => "%".to_string(),
+                    Piece::One => "_".to_string(),
+                    Piece::Is(c @ ('%' | '_' | '\\')) => format!("\\{c}"),
+                    Piece::Is(c) => same(*c),
+                });
+                quoted(&whole.collect::<String>())?
+            }
+        };
         let r = self.lift(&[v], yes(false), |v| {
             let x = if fold { format!("lower({})", v[0].text) } else { v[0].text.clone() };
-            let r = match (p.starts_with('%'), p.ends_with('%')) {
-                _ if inner.is_empty() && !p.is_empty() => yes(true),
+            let r = match (starts, ends) {
+                _ if simple.is_none() => Value::atom(format!("like({x}, {part})"), Ty::Bool),
+                _ if inner.is_empty() && !pattern.is_empty() => yes(true),
                 (true, true) => Value::atom(format!("contains({x}, {part})"), Ty::Bool),
                 (true, false) => Value::atom(format!("ends_with({x}, {part})"), Ty::Bool),
                 (false, true) => Value::atom(format!("starts_with({x}, {part})"), Ty::Bool),
@@ -428,6 +540,9 @@ impl Writer<'_> {
             (Open::Number, _) if other.open == Open::Year && v.text.len() == 4 => {
                 return Ok(Value::atom(format!("@{}-01-01", v.text), Ty::Date));
             }
+            (Open::Text(s), _) if other.open == Open::Year && s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) => {
+                return Ok(Value::atom(format!("@{s}-01-01"), Ty::Date));
+            }
             (Open::Text(s), Ty::Date | Ty::Instant) => return self.moment(s, &want),
             (Open::Text(s), Ty::Enum(n)) => {
                 let cases = self.schema.cases(n);
@@ -435,6 +550,22 @@ impl Writer<'_> {
                     return cant(format!("'{s}'"), format!("{n} has no such case; it has {}", cases.join(", ")));
                 }
                 return Ok(Value::atom(s.clone(), want));
+            }
+            // A number in quotes, beside a column of numbers.
+            (Open::Text(s), Ty::Int | Ty::Decimal) if whole(s, want == Ty::Decimal) => {
+                return Ok(Value { open: Open::No, ..Value::atom(s.clone(), want) });
+            }
+            // SQLite writes a number as a text to compare it with a column of texts.
+            (Open::Number, Ty::Text)
+                if self.flavour == Flavour::Sqlite
+                    && !other.text.contains([' ', '(', '"'])
+                    && v.text.bytes().all(|b| b.is_ascii_digit())
+                    && (v.text == "0" || !v.text.starts_with('0')) =>
+            {
+                self.note(
+                    "SQLite compares a column of texts with a number as two texts, so `\"10\"` comes before `\"9\"`.",
+                );
+                return Ok(Value::atom(format!("\"{}\"", v.text), Ty::Text));
             }
             _ => {}
         }
@@ -648,7 +779,12 @@ impl Writer<'_> {
                 self.case(operand.as_deref(), conditions, else_result.as_deref())
             }
             Expr::Extract { field: DateTimeField::Year, expr, .. } => self.year(expr),
-            Expr::Extract { .. } => cant(e, "Rustle has no parts of a date but its month and year"),
+            Expr::Extract { field: DateTimeField::Month, expr, .. } => self.part_of(expr, 6),
+            Expr::Extract { field: DateTimeField::Day, expr, .. } => self.part_of(expr, 9),
+            Expr::Extract { .. } => cant(e, "Rustle has only the year, the month and the day of a date"),
+            Expr::Substring { expr, substring_from, substring_for, .. } => {
+                self.substring(e, expr, substring_from.as_deref(), substring_for.as_deref())
+            }
             Expr::Floor { field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime), .. }
             | Expr::Ceil { .. }
             | Expr::Floor { .. } => cant(e, "Rustle has no rounding up or down"),
@@ -797,6 +933,11 @@ impl Writer<'_> {
 
     fn cast(&mut self, e: &Expr, x: &Expr, to: &DataType) -> Result<Value> {
         let v = self.value(x)?;
+        let v = self.bare(v);
+        let given = match to {
+            DataType::Numeric(i) | DataType::Decimal(i) | DataType::Dec(i) => *i,
+            _ => ExactNumberInfo::None,
+        };
         let to = to.to_string().to_ascii_lowercase();
         let to = to.split('(').next().unwrap().trim();
         if v.text == "none" {
@@ -822,7 +963,11 @@ impl Writer<'_> {
             };
             return self.param(&p.clone(), &ty, "value");
         }
-        let whole = ["int", "integer", "bigint", "smallint", "signed"].contains(&to);
+        let whole = ["int", "integer", "bigint", "smallint", "signed", "signed integer", "int4", "int8"].contains(&to);
+        let text = ["text", "varchar", "char", "character varying"].contains(&to);
+        if v.open == Open::Year && (whole || text) {
+            return Ok(v);
+        }
         let number = ["numeric", "decimal", "real", "float", "double", "double precision"].contains(&to);
         match v.plain() {
             Ty::Int if whole => Ok(v),
@@ -832,8 +977,39 @@ impl Writer<'_> {
                 let ty = if v.optional() { Ty::Decimal.opt() } else { Ty::Decimal };
                 Ok(Value { ty, ..v })
             }
-            Ty::Text if ["text", "varchar", "char"].contains(&to) => Ok(v),
+            Ty::Text if text => Ok(v),
             Ty::Date if to == "date" => Ok(v),
+            Ty::Instant if to == "date" => self.day_of(v),
+            Ty::Int | Ty::Date if text => {
+                self.lift(&[v], Value::none(), |v| Ok(Value::atom(format!("text({})", v[0].text), Ty::Text)))
+            }
+            Ty::Text if whole || number => {
+                self.note(match self.flavour {
+                    Flavour::Postgres => "A text that isn't a number is `none` here. Postgres stops there.",
+                    Flavour::MySql | Flavour::Sqlite => {
+                        "A text that isn't a number is `none` here. SQL takes the digits it starts with, or 0."
+                    }
+                    Flavour::Any => {
+                        "A text that isn't a number is `none` here. Postgres stops there, and MySQL and SQLite take the \
+                         digits it starts with, or 0."
+                    }
+                });
+                let digits = match given {
+                    ExactNumberInfo::PrecisionAndScale(_, s) if (0..=20).contains(&s) => s,
+                    ExactNumberInfo::Precision(_) => 0,
+                    // MySQL's `DECIMAL` has no fraction.
+                    ExactNumberInfo::None if self.flavour == Flavour::MySql && to == "decimal" => 0,
+                    _ => 12,
+                };
+                self.lift(&[v], Value::none(), |v| {
+                    let x = &v[0].text;
+                    Ok(if whole {
+                        Value::atom(format!("int({x})"), Ty::Int.opt())
+                    } else {
+                        Value::atom(format!("decimal({x}, {digits})"), Ty::Decimal.opt())
+                    })
+                })
+            }
             t => cant(e, format!("Rustle doesn't turn a `{t}` into another type")),
         }
     }
@@ -925,6 +1101,7 @@ impl Writer<'_> {
 
     fn call(&mut self, name: &str, e: &Expr) -> Result<Value> {
         let v = self.value(e)?;
+        let v = self.bare(v);
         if v.text != "none" && *v.plain() != Ty::Text {
             return cant(e, format!("`{name}` needs a text"));
         }
@@ -934,10 +1111,86 @@ impl Writer<'_> {
     /// The first day of the month or year of a date.
     fn start(&mut self, unit: &str, e: &Expr) -> Result<Value> {
         let v = self.value(e)?;
-        if *v.plain() != Ty::Date {
-            return cant(e, format!("`{unit}` needs a Date, and this is `{}`", v.plain()));
+        match v.plain() {
+            Ty::Date => {}
+            Ty::Instant => self.note(ZONE),
+            t => return cant(e, format!("`{unit}` needs a Date or an Instant, and this is `{t}`")),
         }
         self.lift(&[v], Value::none(), |v| Ok(Value::atom(format!("{unit}({})", v[0].text), Ty::Date)))
+    }
+
+    fn day(&mut self, f: &Function, x: &Expr) -> Result<Value> {
+        let v = self.value(x)?;
+        match v.plain() {
+            Ty::Date | Ty::Instant => self.day_of(v),
+            _ => cant(f, "it needs a Date or an Instant"),
+        }
+    }
+
+    /// The day of a time, or the day itself.
+    fn day_of(&mut self, v: Value) -> Result<Value> {
+        if *v.plain() != Ty::Instant {
+            return Ok(v);
+        }
+        self.note(ZONE);
+        self.lift(&[v], Value::none(), |v| Ok(Value::atom(format!("date({})", v[0].text), Ty::Date)))
+    }
+
+    /// A value the way SQL writes it as a text.
+    fn written(&mut self, e: &Expr, v: Value) -> Result<Value> {
+        let v = self.day_of(v)?;
+        match v.plain() {
+            Ty::Text | Ty::Never => Ok(v),
+            Ty::Int | Ty::Date => {
+                self.lift(&[v], Value::none(), |v| Ok(Value::atom(format!("text({})", v[0].text), Ty::Text)))
+            }
+            t => cant(e, format!("it needs a text, and this is `{t}`")),
+        }
+    }
+
+    /// Characters `from` to `to` of a date the way it is written, `2024-05-31`.
+    fn digits(&mut self, x: &Expr, from: usize, count: usize) -> Result<Value> {
+        let v = self.value(x)?;
+        if !matches!(v.plain(), Ty::Date | Ty::Instant | Ty::Never) {
+            return cant(x, format!("it needs a Date or an Instant, and this is `{}`", v.plain()));
+        }
+        let v = self.written(x, v)?;
+        self.lift(&[v], Value::none(), |v| {
+            Ok(Value::atom(format!("substring({}, {from}, {count})", v[0].text), Ty::Text))
+        })
+    }
+
+    /// The number of a month in its year, or of a day in its month.
+    fn part_of(&mut self, x: &Expr, from: usize) -> Result<Value> {
+        let v = self.digits(x, from, 2)?;
+        self.lift(&[v], Value::none(), |v| Ok(Value::atom(format!("int({})", v[0].text), Ty::Int.opt())))
+    }
+
+    fn substring(&mut self, e: &Expr, x: &Expr, from: Option<&Expr>, count: Option<&Expr>) -> Result<Value> {
+        let written = |x: Option<&Expr>| match x.and_then(literal) {
+            Some(Lit::Number(n, _)) => n.parse::<u32>().ok(),
+            _ => None,
+        };
+        let from = match (from, written(from)) {
+            (None, _) => 1,
+            (_, Some(n)) if n > 0 => n,
+            _ => return cant(e, "where a part starts has to be written out, as a number from 1"),
+        };
+        let count = match (count, written(count)) {
+            (None, _) => String::new(),
+            (_, Some(n)) => format!(", {n}"),
+            _ => return cant(e, "how long a part is has to be written out"),
+        };
+        let v = self.value(x)?;
+        let v = self.bare(v);
+        let v = if self.flavour == Flavour::Postgres && *v.plain() != Ty::Text {
+            return cant(x, "`substring` needs a text");
+        } else {
+            self.written(x, v)?
+        };
+        self.lift(&[v], Value::none(), |v| {
+            Ok(Value::atom(format!("substring({}, {from}{count})", v[0].text), Ty::Text))
+        })
     }
 
     fn year(&mut self, e: &Expr) -> Result<Value> {
@@ -949,22 +1202,11 @@ impl Writer<'_> {
     fn function(&mut self, f: &Function) -> Result<Value> {
         let name = f.name.to_string().to_ascii_lowercase();
         if f.over.is_some() {
-            return cant(
-                f,
-                match name.as_str() {
-                    "row_number" | "rank" | "dense_rank" => {
-                        "Rustle has no window functions. For the first few of each group, sort inside it: \
-                     `group category | select { category, top: rows | sort sold desc | take 3 }`"
-                    }
-                    "lag" | "lead" => {
-                        "Rustle has no window functions. `… | sort day | lag as prev` gives each row the one before it"
-                    }
-                    _ => {
-                        "Rustle has no window functions. For a running total use `… | sort day | scan total = 0 then total + x`, and \
-                     for the total of a group put the rows in it: `group city | select { city, all: rows | sum(x), rows: rows }`"
-                    }
-                },
-            );
+            let sql = f.to_string();
+            return match self.scope().windows.iter().find(|w| w.0 == sql) {
+                Some((_, v)) => Ok(v.clone()),
+                None => cant(f, "a function with OVER can only stand in SELECT and ORDER BY"),
+            };
         }
         if is_total(f) {
             return self.total(f, &name);
@@ -1113,25 +1355,50 @@ impl Writer<'_> {
             }
             ("date_trunc", [unit, x]) => match text_of(unit).map(|u| u.to_ascii_lowercase()).as_deref() {
                 Some(u @ ("month" | "year")) => self.start(u, x),
-                Some("day") if matches!(self.value(x)?.plain(), Ty::Date) => self.value(x),
+                Some("day") => self.day(f, x),
                 _ => cant(f, "Rustle has the first day of a month or a year"),
             },
-            ("date", [x]) if matches!(self.value(x)?.plain(), Ty::Date) => self.value(x),
             ("date", [x]) if text_of(x).is_some() => self.moment(&text_of(x).unwrap(), &Ty::Date),
+            ("date", [x]) => self.day(f, x),
             ("date", [x, how]) => match text_of(how).as_deref() {
                 Some("start of month") => self.start("month", x),
                 Some("start of year") => self.start("year", x),
                 _ => cant(f, "Rustle has the first day of a month or a year"),
             },
-            ("strftime", [how, x]) if text_of(how).as_deref() == Some("%Y-%m") => {
-                self.note("`month(x)` is the first day of the month, and not a text.");
-                self.start("month", x)
+            ("strftime", [how, x]) | ("date_format" | "to_char", [x, how]) => {
+                let how = text_of(how).unwrap_or_default();
+                match (name.as_str(), how.as_str()) {
+                    (_, "%Y-%m" | "YYYY-MM") => {
+                        self.note("`month(x)` is the first day of the month, and not a text.");
+                        self.start("month", x)
+                    }
+                    (_, "%Y" | "YYYY") => self.year(x),
+                    (_, "%Y-%m-%d" | "YYYY-MM-DD") => self.digits(x, 1, 10),
+                    (_, "%m" | "MM") => self.digits(x, 6, 2),
+                    (_, "%d" | "DD") => self.digits(x, 9, 2),
+                    _ => cant(f, "only the year, the month and the day can be written out"),
+                }
             }
-            ("date_format" | "to_char", [x, how]) if matches!(text_of(how).as_deref(), Some("%Y-%m" | "YYYY-MM")) => {
-                self.note("`month(x)` is the first day of the month, and not a text.");
-                self.start("month", x)
+            ("month", [x]) => self.part_of(x, 6),
+            ("day" | "dayofmonth", [x]) => self.part_of(x, 9),
+            ("substring" | "substr", [x, from]) => self.substring(&Expr::Function(f.clone()), x, Some(from), None),
+            ("substring" | "substr", [x, from, n]) => {
+                self.substring(&Expr::Function(f.clone()), x, Some(from), Some(n))
             }
-            ("strftime", [how, x]) if text_of(how).as_deref() == Some("%Y") => self.year(x),
+            ("left", [x, n]) => self.substring(&Expr::Function(f.clone()), x, None, Some(n)),
+            ("length" | "len" | "char_length" | "character_length", [x]) => {
+                if name == "length" && matches!(self.flavour, Flavour::MySql | Flavour::Any) {
+                    self.note("`length` counts characters. MySQL's `LENGTH` counts bytes.");
+                }
+                let v = self.value(x)?;
+                let v = self.bare(v);
+                let v = if self.flavour == Flavour::Postgres && *v.plain() != Ty::Text {
+                    return cant(*x, "`length` needs a text");
+                } else {
+                    self.written(x, v)?
+                };
+                self.lift(&[v], Value::none(), |v| Ok(Value::atom(format!("length({})", v[0].text), Ty::Int)))
+            }
             ("year", [x]) => self.year(x),
             _ => cant(f, "Rustle has no such function"),
         }
@@ -1161,7 +1428,7 @@ impl Writer<'_> {
     }
 
     /// What a sum adds up, marked if it counts a value more than once.
-    fn once(&mut self, set: &str, stages: &[String], x: String) -> String {
+    pub fn once(&mut self, set: &str, stages: &[String], x: String) -> String {
         let name = format!("{set} | {} | {x}", stages.join(" | "));
         let twice = self.repeated.contains(&name);
         if !self.sums.contains(&name) {
@@ -1170,21 +1437,22 @@ impl Writer<'_> {
         if twice { format!("repeated({x})") } else { x }
     }
 
-    /// Whether a total ignores the rows that a LEFT JOIN gives where there is no match: its value is missing there.
+    /// Whether a total ignores the rows that a LEFT JOIN gives where there is no match: its value is missing there, or it
+    /// is a 0 to add. Gives whether it is that 0.
     fn ignores_missing(
         &mut self,
         name: &str,
         arg: Option<&Expr>,
         filter: Option<&Expr>,
         way: &[usize],
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         let before = (self.scope().sources.clone(), self.scope().groups.take(), self.notes.len());
-        let mut fine = true;
+        let (mut fine, mut zero) = (true, false);
         for k in 0..way.len() {
             for (i, s) in way.iter().enumerate() {
                 self.scope().sources[*s].reach = if i < k { Reach::Field("x".into()) } else { Reach::Missing };
             }
-            let known = |w: &mut Self| -> Result<bool> {
+            let mut known = |w: &mut Self| -> Result<bool> {
                 if let Some(f) = filter
                     && w.holds(f, true)?.text == "false"
                 {
@@ -1192,18 +1460,20 @@ impl Writer<'_> {
                 }
                 let Some(e) = arg else { return Ok(false) };
                 let v = w.value(e)?;
-                Ok(v.text == "none" || name == "sum" && ["0", "false"].contains(&v.text.as_str()))
+                let adds = name == "sum" && ["0", "false"].contains(&v.text.as_str());
+                zero |= adds;
+                Ok(v.text == "none" || adds)
             };
             fine &= known(self)?;
         }
         let s = self.scope();
         (s.sources, s.groups) = (before.0, before.1);
         self.notes.truncate(before.2);
-        Ok(fine)
+        Ok(fine.then_some(zero))
     }
 
     /// `count(…)`, `sum(…)` and so on.
-    fn total(&mut self, f: &Function, name: &str) -> Result<Value> {
+    pub fn total(&mut self, f: &Function, name: &str) -> Result<Value> {
         let Some(totals) = self.scopes.last().and_then(|s| s.totals.clone()) else {
             return cant(f, "a total can't stand here");
         };
@@ -1261,11 +1531,15 @@ impl Writer<'_> {
                 );
             }
         }
-        if !way.is_empty() && !self.ignores_missing(name, arg, f.filter.as_deref(), &way)? {
-            return cant(
-                f,
-                "with a LEFT JOIN it also counts the rows without a match, because its value isn't NULL there",
-            );
+        let mut adds = false;
+        if !way.is_empty() {
+            let Some(zero) = self.ignores_missing(name, arg, f.filter.as_deref(), &way)? else {
+                return cant(
+                    f,
+                    "with a LEFT JOIN it also counts the rows without a match, because its value isn't NULL there",
+                );
+            };
+            adds = zero;
         }
         if arg.is_none() && !many.is_empty() {
             // A row without any on the other side is there once.
@@ -1470,6 +1744,10 @@ impl Writer<'_> {
                         return cant(f, format!("a sum needs numbers, and this is `{ty}`"));
                     }
                     let x = self.once(&set, &stages, x.text);
+                    if adds && any.is_none() && !v.optional() && f.filter.is_none() {
+                        // The rows without a match give a 0, so it is a sum of something.
+                        any = Some(vec![]);
+                    }
                     if name == "sum" && !(grouped && stages.is_empty() && !v.optional()) {
                         let mut own = stages.clone();
                         if v.optional() && !distinct {

@@ -16,7 +16,7 @@ Q = '`' if MY else '"'
 
 
 class Gen:
-    def __init__(self, r): self.r, self.n = r, 0
+    def __init__(self, r): self.r, self.n, self.quiet = r, 0, r.random() < .5
 
     def pick(self, *xs): return self.r.choice(xs)
     def maybe(self, p): return self.r.random() < p
@@ -36,6 +36,8 @@ class Gen:
         if d and k < .46: return f'coalesce({self.num(scope, 0)}, {self.r.randint(0, 3)})'
         if d and k < .52: return f'nullif({self.num(scope, 0)}, {self.r.randint(0, 3)})'
         if d and k < .56: return f'abs({self.num(scope, 0)})'
+        if d and k < .6: return f'{"char_length" if MY else "length"}({self.text(scope, 0)[0]})'
+        if d and k < .64 and (c := self.col(scope, 'date')): return self.part(c[0], self.pick('month', 'day'))
         c = self.col(scope, self.pick('int', 'num')) if self.maybe(.8) else None
         return c[0] if c else str(self.r.randint(0, 5))
 
@@ -46,7 +48,27 @@ class Gen:
         if d and k < .12: return f'coalesce({c[0]}, {self.text(scope, 0)[0]})', c[1]
         if d and k < .2: return f'{self.pick("lower", "upper")}({c[0]})', c[1]
         if d and k < .26 and not MY: return f"({c[0]} || '-' || {self.text(scope, 0)[0]})", c[1]
+        if d and k < .34: return f"{self.pick('substr', 'substring')}({c[0]}, {self.r.randint(1, 4)}{self.pick('', f', {self.r.randint(0, 3)}')})", c[1]
+        if d and k < .38 and (e := self.col(scope, 'date')):
+            how = self.pick(('%Y', 'YYYY'), ('%m', 'MM'), ('%d', 'DD'))
+            if how[0] != '%Y': return (f"strftime('{how[0]}', {e[0]})" if LITE else f"to_char({e[0]}, '{how[1]}')" if PG else f"date_format({e[0]}, '{how[0]}')"), c[1]
         return c
+
+    def part(self, x, unit):
+        return f"cast(strftime('{'%m' if unit == 'month' else '%d'}', {x}) as int)" if LITE else f'extract({unit} from {x})'
+
+    def over(self, scope):
+        """A function with OVER. The keys of all tables say which row is which."""
+        keys = [f'{a}.{Q}{c}{Q}' for a, t in scope for c in (('order', 'line') if t == 'order_items' else ('sku',) if t == 'products' else ('id',))]
+        by = f"partition by {', '.join(self.text(scope, 0)[0] for _ in range(self.pick(1, 1, 2)))} " if self.maybe(.6) else ''
+        by = '' if "'" in by else by
+        k = self.pick('row_number', 'rank', 'total', 'running', 'lag', 'lead')
+        order = f"order by {', '.join(x + self.pick('', ' desc') for x in keys)}"
+        if k == 'rank': return f"rank() over ({by}order by {self.text(scope, 0)[0]}{self.pick('', ' desc')})"
+        if k == 'total': return f'{self.agg(scope, {scope[0][0]})} over ({by})'
+        if k == 'running': return f"{self.pick('count(*)', f'sum({self.num(scope, 0)})')} over ({by}{order} rows unbounded preceding)"
+        if k in ('lag', 'lead'): return f"{k}({self.col(scope, self.pick('text', 'date', 'int')) and self.text(scope, 0)[0]}) over ({by}{order})"
+        return f'row_number() over ({by}{order})'
 
     def cond(self, scope, d=2):
         k = self.r.random()
@@ -74,7 +96,7 @@ class Gen:
         if what == 'between':
             return f"{self.num(scope, 0)} {self.pick('between', 'not between')} {self.r.randint(0, 3)} and {self.r.randint(1, 5)}"
         if what == 'like':
-            return f"{self.text(scope, 0)[0]} {self.pick('like', 'not like')} '{self.pick('%o%', 'C%', '%s', 'Bo', '%', 'b%')}'"
+            return f"{self.text(scope, 0)[0]} {self.pick('like', 'not like')} '{self.pick('%o%', 'C%', '%s', 'Bo', '%', 'b%', 'B_', '_o%', '%a%e', 'L%t%e', '_%', '__')}'"
         if what == 'refs':
             got = [(a, c, t2) for a, t in scope for (t1, c, t2, _) in LINKS if t1 == t]
             keys = [(a, t) for a, t in scope if t in ('customers', 'orders')]
@@ -124,6 +146,7 @@ class Gen:
 
     def value(self, scope):
         k = self.r.random()
+        if k < .06 and not self.quiet: return self.over(scope)
         if k < .3: return self.num(scope)
         if k < .6: return self.text(scope)[0]
         if k < .7: return (self.col(scope, 'date') or self.text(scope))[0]
@@ -190,6 +213,10 @@ class Gen:
         if k < .14:
             t, a = self.pick(('customers', 'city'), ('products', 'name'), ('customers', 'name')), self.pick('union', 'union', 'intersect', 'except')
             return f'select {t[1]} as c0 from {t[0]} {a} select name as c0 from products', 1, None
+        if k < .2:
+            keys = ', '.join(f'c{i}{self.pick("", " desc")}' for i in range(n))
+            page = f'limit {self.r.randint(0, 6)}{self.pick("", f" offset {self.r.randint(0, 9)}")}'
+            return f'{q} order by {keys} {page}', n, None
         if k < .4:
             keys = self.r.sample(range(n), self.r.randint(1, n))
             down = [self.pick('', ' desc') for _ in keys]
@@ -288,6 +315,8 @@ if __name__ == '__main__':
             if zero and re.search(r'\bdistinct\b|\bunion\b', q):
                 rows, want = ([list(y) for y in {tuple('0' if v is None else str(v) for v in x) for x in side}] for side in (rows, want))
             if same(rows, want, zero, order): tally['same'] += 1; tally['same, with rows'] += bool(want)
+            # `status` is an enum here, and a sum of nothing 0, so a page of rows sorted by them holds others.
+            elif ' limit ' in q and any('sorts in the order of its cases' in x or 'sum` of nothing' in x for x in t['notes']): tally['another page'] += 1
             elif MY and any('differ in capitals' in x or 'characters\' numbers' in x for x in t['notes']): tally['differs as noted'] += 1
             else: bad.append((q, t['text'], *([x for x in a if x not in b][:6] or f'{len(a)} rows' for a, b in ((rows, want), (want, rows)))))
     for b in bad[:int(os.environ.get('SHOW', 5))]: print('WRONG', *b, sep='\n  ', end='\n\n')

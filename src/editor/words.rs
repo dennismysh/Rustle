@@ -30,7 +30,7 @@ pub enum Needs {
     KeyedList,
 }
 
-pub const STAGES: [(Needs, Word); 23] = {
+pub const STAGES: [(Needs, Word); 26] = {
     use Needs::*;
     [
         (Rows, word("where", " $0", "`where condition` keeps the rows that pass.")),
@@ -47,8 +47,18 @@ pub const STAGES: [(Needs, Word); 23] = {
         ),
         (Rows, word("sort", " $0", "`sort a desc, b` makes a list in this order.")),
         (List, word("take", " $0", "`take 5` keeps the first rows of a list.")),
+        (List, word("skip", " $0", "`skip 20 | take 10` leaves out the first rows of a list, as for the third page.")),
+        (List, word("number", " as $0", "`number as n` adds each row's place in the list, from 1.")),
+        (
+            List,
+            word(
+                "rank",
+                " as $0",
+                "`rank as place` adds the place, which rows that sort alike share, as in 1, 2, 2, 4.",
+            ),
+        ),
         (List, word("first", "", "`first` gives the first row of a list as an option.")),
-        (Set, word("distinct", "", "`distinct` keeps each value once.")),
+        (Rows, word("distinct", "", "`distinct` keeps each value once, and makes a list a set again.")),
         (
             SetOfRecords,
             word(
@@ -83,11 +93,32 @@ pub const STAGES: [(Needs, Word); 23] = {
 };
 
 /// Functions, each with the type of its first value if it can be written after that, as in `name.lower()`.
-pub const FUNCTIONS: [(&str, Word); 12] = [
+pub const FUNCTIONS: [(&str, Word); 20] = [
     ("", word("divide", "($0)", "`divide(a, b, 2)` is `a / b` with this many digits, `none` if `b` is 0.")),
     ("", word("repeated", "($0)", "`sum(repeated(x))` allows a total that counts a value more than once.")),
-    ("Date", word("month", "($0)", "`month(date)` is the first day of its month.")),
-    ("Date", word("year", "($0)", "`year(date)` is the first day of its year.")),
+    ("Date", word("month", "($0)", "`month(date)` is the first day of its month. It takes an Instant too.")),
+    ("Date", word("year", "($0)", "`year(date)` is the first day of its year. It takes an Instant too.")),
+    (
+        "Instant",
+        word("date", "($0)", "`date(instant)` is its day in UTC. `date(text)` reads a day, `none` if it isn't one."),
+    ),
+    ("Text", word("instant", "($0)", "`instant(text)` reads a moment, `none` if it isn't one.")),
+    ("Text", word("int", "($0)", "`int(text)` reads a whole number, `none` if it isn't one.")),
+    (
+        "Text",
+        word("decimal", "($0)", "`decimal(text, 2)` reads a number with this many digits, `none` if it isn't one."),
+    ),
+    ("Int", word("text", "($0)", "`text(number)` writes a whole number or a date as a text.")),
+    ("Text", word("length", "($0)", "`length(text)` is how many characters it has.")),
+    ("Text", word("substring", "($0)", "`substring(text, 1, 3)` has the first three characters.")),
+    (
+        "Text",
+        word(
+            "like",
+            "($0)",
+            "`like(text, \"a%b\")` says whether it has this form. `%` stands for any text and `_` for one character.",
+        ),
+    ),
     ("Text", word("lower", "($0)", "`lower(text)` has small letters only.")),
     ("Text", word("upper", "($0)", "`upper(text)` has capital letters only.")),
     ("Text", word("trim", "($0)", "`trim(text)` has no spaces around it.")),

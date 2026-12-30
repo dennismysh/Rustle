@@ -500,3 +500,70 @@ async fn doubling() {
         assert!(e.contains("inside each other"), "{e}");
     }
 }
+
+#[tokio::test]
+async fn places_in_a_list() {
+    let d = numbers("places");
+    let of = async |q: &str| run(&d, &format!("{NUMBERS}{q}")).await.unwrap();
+    assert_eq!(of("n | sort b | skip 1 | select { b }").await, ["{\"b\":1}", "{\"b\":2}"]);
+    assert_eq!(of("n | sort b desc | skip 1 | take 1 | select { b }").await, ["{\"b\":1}"]);
+    assert_eq!(of("n | sort b | skip 9 | select { b }").await, [""; 0]);
+    assert_eq!(of("{ n: n | sort b | skip 9 | count }").await, ["{\"n\":0}"]);
+    // Rows that sort the same share a rank, but not a number.
+    assert_eq!(
+        of("n | sort g | number as i | rank as r | select { i, r }").await,
+        ["{\"i\":1,\"r\":1}", "{\"i\":2,\"r\":1}", "{\"i\":3,\"r\":3}"]
+    );
+    assert_eq!(of("n | sort 1 | rank as r | select { r }").await, ["{\"r\":1}"; 3]);
+    // Within each group.
+    assert_eq!(
+        of("n | group g | flatten (rows | sort b desc | number as i) as r | select { r.b, r.i }").await,
+        ["{\"b\":0,\"i\":1}", "{\"b\":1,\"i\":2}", "{\"b\":2,\"i\":1}"]
+    );
+    // A list is a set again after `distinct`.
+    assert_eq!(of("n | sort b desc | take 2 | select { g } | distinct | group g | select { g }").await, ["{\"g\":1}"]);
+    let e = run(&d, &format!("{NUMBERS}n | skip 1")).await.unwrap_err();
+    assert!(e.contains("`skip` needs a sorted list"), "{e}");
+    let e = run(&d, &format!("{NUMBERS}n | sort b | number as b")).await.unwrap_err();
+    assert!(e.contains("field `b` already exists"), "{e}");
+}
+
+#[tokio::test]
+async fn texts_are_read_and_written() {
+    let d =
+        folder("texts", &[("t.csv", "id,x,at\n1,\" 12 \",2024-05-31T23:30:00-02:00\n2,añb👍c,2024-01-01T00:00:00Z\n")]);
+    let of = async |q: &str| {
+        run(&d, &format!("table t {{ key id: Id  x: Text  at: Instant }}\n t | select {{ {q} }}")).await.unwrap()
+    };
+    assert_eq!(
+        of("id, i: int(x), d: decimal(x, 1)").await,
+        ["{\"id\":1,\"i\":12,\"d\":12.0}", "{\"id\":2,\"i\":null,\"d\":null}"]
+    );
+    assert_eq!(
+        of("id, n: length(x), p: substring(x, 2, 3)").await,
+        ["{\"id\":1,\"n\":4,\"p\":\"12 \"}", "{\"id\":2,\"n\":5,\"p\":\"ñb👍\"}"]
+    );
+    assert_eq!(
+        of("id, a: like(x, \"a_b%\"), b: like(x, \"%c\"), c: like(x, \"%C\")").await,
+        ["{\"id\":1,\"a\":false,\"b\":false,\"c\":false}", "{\"id\":2,\"a\":true,\"b\":true,\"c\":false}"]
+    );
+    // Days, months and years are those of UTC.
+    assert_eq!(
+        of("id, d: date(at), m: month(at), y: text(date(at))").await,
+        [
+            "{\"id\":1,\"d\":\"2024-06-01\",\"m\":\"2024-06-01\",\"y\":\"2024-06-01\"}",
+            "{\"id\":2,\"d\":\"2024-01-01\",\"m\":\"2024-01-01\",\"y\":\"2024-01-01\"}"
+        ]
+    );
+    assert_eq!(of("id, d: date(\"2024-02-30\") is none, t: text(-5)").await[0], "{\"id\":1,\"d\":true,\"t\":\"-5\"}");
+}
+
+#[tokio::test]
+async fn an_unclosed_quote_is_an_error() {
+    let table = "table t { key id: Id  x: Text }\n t | sort id";
+    let d = folder("quote", &[("t.csv", "id,x\n1,\"a\n2,b\n3,c\n")]);
+    let e = run(&d, table).await.unwrap_err();
+    assert!(e.contains("quote"), "{e}");
+    let d = folder("quoted", &[("t.csv", "id,x\n1,\"a\nb \"\"c\"\"\"\n2,b\n")]);
+    assert_eq!(run(&d, table).await.unwrap().len(), 2);
+}

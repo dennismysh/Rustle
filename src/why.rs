@@ -124,6 +124,9 @@ impl Trace {
             Core::Where(s, slot, p) => self.at(s, path)?.map(|s| Core::Where(s.into(), *slot, p.clone())),
             Core::Sort(s, slot, by) => self.at(s, path)?.map(|s| Core::Sort(s.into(), *slot, by.clone())),
             Core::Take(s, n) => self.at(s, path)?.map(|s| Core::Take(s.into(), n.clone())),
+            Core::Skip(s, n) => self.at(s, path)?.map(|s| Core::Skip(s.into(), n.clone())),
+            Core::Number(s, n, _) if n == head => merged(self.at(s, rest)?, "number` or `rank")?,
+            Core::Number(s, n, r) => self.at(s, path)?.map(|s| Core::Number(s.into(), n.clone(), *r)),
             Core::First(s) => self.at(s, path)?.map(|s| Core::First(s.into())),
             // Rows that were several rows before.
             Core::Distinct(s) => merged(self.at(s, path)?, "distinct")?,

@@ -7,7 +7,7 @@
     { "name": "constant.other.date.rustle", "match": "@[A-Za-z0-9:.-]+" },
     { "name": "constant.numeric.rustle", "match": "\\b[0-9]+(\\.[0-9]+)?\\b" },
     {
-      "match": "(\\|)\\s*(where|with|select|group|flatten|union|minus|intersect|sort|take|first|distinct|expand|scan|lag|count|empty|sum|min|max|avg|any|all)\\b",
+      "match": "(\\|)\\s*(where|with|select|group|flatten|union|minus|intersect|sort|take|skip|number|rank|first|distinct|expand|scan|lag|count|empty|sum|min|max|avg|any|all)\\b",
       "captures": { "1": { "name": "keyword.operator.pipe.rustle" }, "2": { "name": "keyword.control.stage.rustle" } }
     },
     { "match": "(\\.)([A-Za-z_][A-Za-z0-9_]*)", "captures": { "2": { "name": "variable.other.property.rustle" } } },

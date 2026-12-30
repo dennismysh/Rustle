@@ -172,9 +172,12 @@ impl Writer<'_> {
         if matches!(
             &*q.body,
             SetExpr::SetOperation { set_quantifier: SetQuantifier::None | SetQuantifier::Distinct, .. }
-        ) {
+        ) || matches!(&*q.body, SetExpr::Select(s) if s.distinct.is_some())
+        {
             // What is left of two sets has no key of a table.
             out.stages.push("distinct".into());
+        } else {
+            out.unlist();
         }
         let text = format!("({})", out.line());
         let mut known = out.known_as.into_iter();

@@ -16,7 +16,7 @@ use crate::exec::functions::{self as f, Math};
 use crate::exec::only::UNIQUE;
 use crate::exec::total;
 use crate::exec::{Checked, Expand as ExpandNode};
-use crate::exec::{arrange, every, json, vector};
+use crate::exec::{arrange, every, json, reading, vector};
 use crate::syntax::ast::{Agg, Lit, Op, SetOp};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::metadata::FieldMetadata;
@@ -186,6 +186,7 @@ impl<'a> Planner<'a> {
                 link: vec![],
                 ident: vec![],
                 order: None,
+                asked: 0,
                 followed: HashMap::new(),
             },
             vec![],
@@ -705,6 +706,7 @@ impl Planner<'_> {
             row: r.row.map(&mut |e| rename(e, &names)),
             link: go(&r.link),
             ident: go(&r.ident),
+            asked: r.asked,
             order: r.order.as_ref().map(|o| o.iter().map(|(e, d)| (rename(e, &names), *d)).collect()),
             followed: HashMap::new(),
         })
@@ -746,6 +748,7 @@ impl Planner<'_> {
             link: vec![],
             ident,
             order: None,
+            asked: 0,
             followed: HashMap::new(),
         })
     }
@@ -1041,10 +1044,106 @@ impl Planner<'_> {
             link: rel.link.iter().map(|e| names[e].clone()).collect(),
             ident,
             order: None,
+            asked: 0,
             followed: HashMap::new(),
         };
         top.imports.clear();
         Ok(())
+    }
+
+    /// A function with its arguments. It is apart from `ev` so that every step inwards needs less of the stack there.
+    fn call(&mut self, func: &Func, args: &[Core]) -> R<Val> {
+        let a = args.iter().map(|x| self.scalar(x)).collect::<R<Vec<_>>>()?;
+        if let Func::Divide(scale) = func {
+            return divide(&a[0], &a[1], *scale as i8);
+        }
+        if let Func::Read(read) = func {
+            let s =
+                Scalar { risky: a[0].risky, ..Scalar::new(reading::read(a[0].e.clone(), *read), json::arrow(*read)) };
+            return Ok(Val::nullable(s));
+        }
+        let risky = a.iter().any(|x| x.risky);
+        let x = |i: usize| a[i].e.clone();
+        let (e, dt) = match func {
+            Func::Month | Func::Year => {
+                let part = if *func == Func::Month { "month" } else { "year" };
+                (cast(sf::date_trunc(lit(part), x(0)), DataType::Date32), DataType::Date32)
+            }
+            Func::Date => (cast(x(0), DataType::Date32), DataType::Date32),
+            Func::Text => (cast(x(0), DataType::Utf8), DataType::Utf8),
+            Func::Length => (cast(sf::character_length(x(0)), DataType::Int64), DataType::Int64),
+            Func::Substring => (reading::substring(a.iter().map(|x| x.e.clone()).collect()), DataType::Utf8),
+            Func::Like => (x(0).like(x(1)), DataType::Boolean),
+            Func::Lower => (sf::lower(x(0)), DataType::Utf8),
+            Func::Upper => (sf::upper(x(0)), DataType::Utf8),
+            Func::Trim => (sf::btrim(vec![x(0)]), DataType::Utf8),
+            Func::Contains => (sf::contains(x(0), x(1)), DataType::Boolean),
+            Func::StartsWith => (sf::starts_with(x(0), x(1)), DataType::Boolean),
+            Func::EndsWith => (sf::ends_with(x(0), x(1)), DataType::Boolean),
+            Func::Near => (vector::near(x(0), x(1)), vector::distance_type()),
+            Func::Mentions => (vector::mention(x(0), x(1)), DataType::Int64),
+            Func::Divide(_) | Func::Repeated | Func::Read(_) => unreachable!("returned above"),
+        };
+        let s = Scalar { e, dt, tag: Tag::Plain, risky };
+        Ok(if s.dt == DataType::Utf8 { s.cast_to_text().into() } else { s.into() })
+    }
+
+    // The stages below have functions of their own, so that `coll` needs less of the stack at every step inwards.
+
+    /// The set of the rows of a list.
+    fn unlisted(&mut self, from: (Rel, Vec<Expr>)) -> R<(Rel, Vec<Expr>)> {
+        // Planned sets never hold two equal rows, so there is nothing left to merge. A list can.
+        if from.0.order.is_none() {
+            return Ok(from);
+        }
+        self.enter(from, Slot::MAX);
+        let rel = &mut self.top().rel;
+        (rel.order, rel.asked) = (None, 0);
+        let mut seen = vec![];
+        rel.row.visible(&mut seen);
+        if !rel.ident.iter().all(|k| seen.contains(k)) {
+            self.distinct()?;
+        }
+        Ok(self.pop())
+    }
+
+    fn skipped(&mut self, (mut rel, out): (Rel, Vec<Expr>), n: u64) -> R<(Rel, Vec<Expr>)> {
+        let order = sort_exprs(rel.order.as_ref().unwrap());
+        let b = LogicalPlanBuilder::from(rel.plan);
+        rel.plan = if rel.link.is_empty() {
+            b.sort(order)?.limit(n.try_into().unwrap_or(usize::MAX), None)?.build()?
+        } else {
+            let w = wf::row_number().partition_by(rel.link.clone()).order_by(order).build()?;
+            let name = self.fresh();
+            b.window(vec![w.alias(&name)])?.filter(col(&name).gt(lit(n)))?.build()?
+        };
+        Ok((rel, out))
+    }
+
+    /// Adds the place of each row, which rows that sort the same can share.
+    fn placed(&mut self, (mut rel, out): (Rel, Vec<Expr>), n: &str, shared: bool) -> R<(Rel, Vec<Expr>)> {
+        let mut order = rel.order.clone().unwrap();
+        let w = if shared {
+            order.truncate(rel.asked);
+            wf::rank()
+        } else {
+            wf::row_number()
+        };
+        let name = self.fresh();
+        let b = LogicalPlanBuilder::from(rel.plan);
+        rel.plan = if order.is_empty() {
+            // Sorted by something that is the same in every row.
+            let mut all: Vec<Expr> = b.schema().columns().into_iter().map(Expr::Column).collect();
+            all.push(lit(1i64).alias(&name));
+            b.project(all)?.build()?
+        } else {
+            let w = w.partition_by(rel.link.clone()).order_by(sort_exprs(&order)).build()?;
+            b.window(vec![w.alias(&name)])?.build()?
+        };
+        let place = Scalar::new(cast(col(&name), DataType::Int64), DataType::Int64);
+        let Val::Rec(fs) = &mut rel.row else { return not_scalar() };
+        fs.push(Field { name: n.into(), val: place.into(), virt: false });
+        Ok((rel, out))
     }
 
     /// Numbers with room for any total: at most 10^19 rows can be added up.
@@ -1456,31 +1555,7 @@ impl Planner<'_> {
                 }
             }
             Core::Func(Func::Repeated, args) => self.ev(&args[0])?,
-            Core::Func(func, args) => {
-                let a = args.iter().map(|x| self.scalar(x)).collect::<R<Vec<_>>>()?;
-                if let Func::Divide(scale) = func {
-                    return divide(&a[0], &a[1], *scale as i8);
-                }
-                let risky = a.iter().any(|x| x.risky);
-                let x = |i: usize| a[i].e.clone();
-                let (e, dt) = match func {
-                    Func::Month | Func::Year => {
-                        let part = if *func == Func::Month { "month" } else { "year" };
-                        (cast(sf::date_trunc(lit(part), x(0)), DataType::Date32), DataType::Date32)
-                    }
-                    Func::Lower => (sf::lower(x(0)), DataType::Utf8),
-                    Func::Upper => (sf::upper(x(0)), DataType::Utf8),
-                    Func::Trim => (sf::btrim(vec![x(0)]), DataType::Utf8),
-                    Func::Contains => (sf::contains(x(0), x(1)), DataType::Boolean),
-                    Func::StartsWith => (sf::starts_with(x(0), x(1)), DataType::Boolean),
-                    Func::EndsWith => (sf::ends_with(x(0), x(1)), DataType::Boolean),
-                    Func::Near => (vector::near(x(0), x(1)), vector::distance_type()),
-                    Func::Mentions => (vector::mention(x(0), x(1)), DataType::Int64),
-                    Func::Divide(_) | Func::Repeated => unreachable!("returned above"),
-                };
-                let s = Scalar { e, dt, tag: Tag::Plain, risky };
-                if s.dt == DataType::Utf8 { s.cast_to_text().into() } else { s.into() }
-            }
+            Core::Func(func, args) => self.call(func, args)?,
 
             Core::Json(x, steps, read) => {
                 let e = json::json(self.json(x)?, steps, *read);
@@ -1653,8 +1728,10 @@ impl Planner<'_> {
                 }
                 Ok(self.pop())
             }
-            // Planned sets never hold two equal rows, so there is nothing left to merge.
-            Core::Distinct(src) => self.coll(src),
+            Core::Distinct(src) => {
+                let from = self.coll(src)?;
+                self.unlisted(from)
+            }
             Core::Group(src, slot, k, n) => {
                 let from = self.coll(src)?;
                 self.enter(from, *slot);
@@ -1687,6 +1764,7 @@ impl Planner<'_> {
                     link: link.to_vec(),
                     ident: ident.to_vec(),
                     order: None,
+                    asked: 0,
                     followed: HashMap::new(),
                 };
                 Ok((rel, out))
@@ -1786,6 +1864,7 @@ impl Planner<'_> {
                     let v = self.ev(k)?;
                     self.order_by(&v, lit(true), *desc, &mut order)?;
                 }
+                let asked = order.iter().filter(|x| has_columns(&x.0)).count();
                 // Ties go to the row's plain fields by name, until the key has settled them. Comparing nested
                 // sets would mean computing them, so they come last, by way of `ident`.
                 let rel = self.top().rel.clone();
@@ -1816,6 +1895,7 @@ impl Planner<'_> {
                 let (mut rel, out) = self.pop();
                 let exprs = self.extend(&mut rel.plan, &exprs)?;
                 rel.order = Some(exprs.into_iter().zip(desc).collect());
+                rel.asked = asked;
                 Ok((rel, out))
             }
             Core::Take(src, n) => {
@@ -1823,6 +1903,15 @@ impl Planner<'_> {
                 let (mut rel, out) = self.coll(src)?;
                 self.take(&mut rel, n)?;
                 Ok((rel, out))
+            }
+            Core::Skip(src, n) => {
+                let n = self.constant(n, "skip")?;
+                let from = self.coll(src)?;
+                self.skipped(from, n)
+            }
+            Core::Number(src, n, shared) => {
+                let from = self.coll(src)?;
+                self.placed(from, n, *shared)
             }
             Core::Lag(src, n) => {
                 let (mut rel, out) = self.coll(src)?;
@@ -1909,6 +1998,7 @@ impl Planner<'_> {
                     link: out.clone(),
                     ident: vec![],
                     order: None,
+                    asked: 0,
                     followed: HashMap::new(),
                 };
                 let own = self.copy(&own)?;

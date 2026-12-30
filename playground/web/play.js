@@ -25,7 +25,7 @@ let running = false
 // The editor: a text field without colours over a copy of the text that has them.
 
 const WORDS =
-  'where|select|with|group|as|sort|desc|asc|take|first|distinct|flatten|union|minus|intersect|count|empty|sum|avg|min|max|any|all|scan|then|expand|depth|to|lag|every|from|table|enum|key|many|via|param|fn|let|match|end|metric|asking|visible|ask|loose|test|given|expect|none|some|true|false|this|db|in'
+  'where|select|with|group|as|sort|desc|asc|take|skip|number|rank|first|distinct|flatten|union|minus|intersect|count|empty|sum|avg|min|max|any|all|scan|then|expand|depth|to|lag|every|from|table|enum|key|many|via|param|fn|let|match|end|metric|asking|visible|ask|loose|test|given|expect|none|some|true|false|this|db|in'
 const PARTS = new RegExp(`(//.*)|("[^"\\n]*"?|@[\\w:.+-]+)|\\b(${WORDS})\\b|\\b([A-Z]\\w*)\\b`, 'g')
 
 function paint() {

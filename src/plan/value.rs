@@ -74,6 +74,8 @@ pub struct Rel {
     pub ident: Vec<Expr>,
     /// Set for lists. True means descending.
     pub order: Option<Vec<(Expr, bool)>>,
+    /// How many of those were asked for. The others settle ties.
+    pub asked: usize,
     /// References already followed, so each is joined once.
     pub followed: HashMap<(String, Expr), Val>,
 }
