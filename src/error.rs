@@ -19,6 +19,8 @@ pub enum Error {
     Data(String),
     /// A whole number or decimal left its range.
     Overflow(String),
+    /// A limit on the run was passed.
+    Limit(String),
     /// Reported by DataFusion or the operating system.
     Engine(String),
 }
@@ -34,6 +36,7 @@ impl fmt::Display for Error {
             Error::Unsupported(m) => write!(f, "not supported yet: {m}"),
             Error::Data(m) => write!(f, "bad data: {m}"),
             Error::Overflow(m) => write!(f, "overflow: {m}"),
+            Error::Limit(m) => write!(f, "stopped: {m}"),
             Error::Engine(m) => write!(f, "engine error: {m}"),
         }
     }

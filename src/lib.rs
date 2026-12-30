@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use syntax::ast::Lit;
 
-pub use exec::Options;
+pub use exec::{Limits, Options};
 pub use problem::{Problem, Program};
 
 /// A short guide to the language, for people and for AI assistants.
@@ -52,9 +52,18 @@ impl Database {
         self.places.push(place.into());
     }
 
+    /// The same places, with the limits unused: they count from here on. All of these share one amount of memory.
+    pub fn again(&self) -> Result<Database> {
+        Ok(Database { engine: self.engine.again()?, places: self.places.clone(), check: self.check })
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.engine.budget.limits
+    }
+
     /// Drafts a schema for everything stored here, as text to save in a `.rustle` file.
     pub async fn draft(&self) -> Result<String> {
-        store::draft(&self.engine, self.places.clone()).await
+        self.engine.budget.keep(store::draft(&self.engine, self.places.clone())).await
     }
 
     /// Plans a query, opening the tables it needs. Parameters are given as text.
@@ -73,10 +82,14 @@ impl Database {
         if let Some(n) = params.keys().find(|n| !q.params.iter().any(|p| p.0 == **n)) {
             return Err(Error::Data(format!("this query has no parameter `{n}`")));
         }
-        let mut store = store::Store::new(self.places.clone());
+        self.engine.budget.keep(self.planned(q, &given)).await
+    }
+
+    async fn planned(&self, q: &Checked, given: &HashMap<String, Core>) -> Result<LogicalPlan> {
+        let mut store = store::Store::new(self.places.clone(), self.engine.budget.clone());
         let mut open = HashMap::new();
         loop {
-            match plan::plan(&q.schema, &open, &given, &q.main, &q.ty) {
+            match plan::plan(&q.schema, &open, given, &q.main, &q.ty) {
                 Ok(p) => {
                     if self.check {
                         store.check_references(&self.engine, &q.schema, &open).await?;
@@ -92,9 +105,21 @@ impl Database {
         }
     }
 
-    /// Runs a plan, handing over the rows in batches.
-    pub async fn run(&self, plan: LogicalPlan, each: impl FnMut(RecordBatch) -> Result<()>) -> Result<()> {
-        self.engine.run(plan, each).await
+    /// Runs a plan, handing over the rows in batches. Hands over no more rows than the limit allows, then fails if
+    /// there are others.
+    pub async fn run(&self, plan: LogicalPlan, mut each: impl FnMut(RecordBatch) -> Result<()>) -> Result<()> {
+        let mut left = self.engine.budget.limits.rows.unwrap_or(usize::MAX);
+        let counted = |b: RecordBatch| {
+            let n = b.num_rows().min(left);
+            left -= n;
+            if n == b.num_rows() {
+                return each(b);
+            }
+            each(b.slice(0, n))?;
+            let max = self.engine.budget.limits.rows.unwrap();
+            Err(Error::Limit(format!("this query gives more than {max} rows, the most it may; these are the first")))
+        };
+        self.engine.budget.keep(self.engine.run(plan, counted)).await
     }
 
     /// Runs a plan and returns its rows as one JSON object per line.
@@ -120,7 +145,7 @@ impl Database {
     }
 
     pub async fn explain(&self, plan: LogicalPlan) -> Result<String> {
-        self.engine.explain(plan).await
+        self.engine.budget.keep(self.engine.explain(plan)).await
     }
 }
 

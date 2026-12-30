@@ -1,4 +1,5 @@
 //! Running plans on DataFusion, including what to do when memory runs out.
+mod budget;
 mod codes;
 mod expand;
 pub mod functions;
@@ -9,14 +10,17 @@ mod same;
 mod texts;
 pub mod total;
 
+pub use budget::{Budget, Limits};
 pub use expand::Expand;
 
 use crate::error::{Error, Result};
+use budget::Counted;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-use datafusion::execution::memory_pool::{FairSpillPool, TrackConsumersPool};
+use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool, TrackConsumersPool};
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::execution::{SendableRecordBatchStream, SessionState};
@@ -35,6 +39,7 @@ pub struct Options {
     /// Bytes the engine may use for joins, sorts and grouping. Unlimited when absent.
     pub memory: Option<usize>,
     pub threads: Option<usize>,
+    pub limits: Limits,
     /// Take shortcuts meant for large tables on small ones too, so that tests can reach them.
     pub eager: bool,
 }
@@ -55,7 +60,11 @@ const BATCH: usize = 16384;
 
 pub struct Engine {
     ctx: SessionContext,
+    /// Opens files to see what is in them, which doesn't count as reading data.
+    files: SessionContext,
     options: Options,
+    memory: Option<Arc<dyn MemoryPool>>,
+    pub budget: Arc<Budget>,
 }
 
 #[derive(Debug)]
@@ -73,7 +82,7 @@ impl datafusion::execution::context::QueryPlanner for Planner {
     }
 }
 
-fn state(o: &Options, mode: Mode) -> Result<SessionState> {
+fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: &Arc<Budget>) -> Result<SessionState> {
     let mut config = SessionConfig::new().with_batch_size(BATCH);
     if let Some(n) = o.threads {
         config = config.with_target_partitions(n);
@@ -97,11 +106,13 @@ fn state(o: &Options, mode: Mode) -> Result<SessionState> {
     }
     let disk = DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory);
     let mut env = RuntimeEnvBuilder::new().with_disk_manager_builder(disk);
-    if let Some(m) = o.memory {
-        let pool = TrackConsumersPool::new(FairSpillPool::new(m), std::num::NonZeroUsize::new(3).unwrap());
-        env = env.with_memory_pool(Arc::new(pool));
+    if let Some(pool) = memory {
+        env = env.with_memory_pool(pool.clone());
     }
     let env = env.build_arc()?;
+    if budget.limits.read.is_some() {
+        env.register_object_store(ObjectStoreUrl::local_filesystem().as_ref(), Arc::new(Counted::new(budget.clone())));
+    }
     let mut rules = PhysicalOptimizer::new().rules;
     if mode == Mode::Hash {
         rules.insert(1, Arc::new(group::UseGroupExec { eager: o.eager }));
@@ -148,12 +159,33 @@ fn sort_everything(plan: Arc<dyn ExecutionPlan>, mode: Mode) -> datafusion::erro
 
 impl Engine {
     pub fn new(options: Options) -> Result<Engine> {
-        Ok(Engine { ctx: SessionContext::new_with_state(state(&options, Mode::Hash)?), options })
+        let memory = options.memory.map(|m| {
+            let most = std::num::NonZeroUsize::new(3).unwrap();
+            Arc::new(TrackConsumersPool::new(FairSpillPool::new(m), most)) as Arc<dyn MemoryPool>
+        });
+        Engine::sharing(options, memory)
     }
 
-    /// For reading files.
+    /// An engine with its limits unused. Both take from the same memory.
+    pub fn again(&self) -> Result<Engine> {
+        Engine::sharing(self.options.clone(), self.memory.clone())
+    }
+
+    fn sharing(options: Options, memory: Option<Arc<dyn MemoryPool>>) -> Result<Engine> {
+        let budget = Budget::new(options.limits);
+        let ctx = SessionContext::new_with_state(state(&options, Mode::Hash, &memory, &budget)?);
+        let free = Budget::new(Limits::default());
+        let files = if options.limits.read.is_none() {
+            ctx.clone()
+        } else {
+            SessionContext::new_with_state(state(&options, Mode::Hash, &memory, &free)?)
+        };
+        Ok(Engine { ctx, files, options, memory, budget })
+    }
+
+    /// For opening files.
     pub fn context(&self) -> &SessionContext {
-        &self.ctx
+        &self.files
     }
 
     pub async fn collect(&self, plan: LogicalPlan) -> Result<Vec<RecordBatch>> {
@@ -212,7 +244,9 @@ impl Engine {
         let ctx = if mode == Mode::Hash {
             self.ctx.clone()
         } else {
-            SessionContext::new_with_state(state(&self.options, mode).map_err(Failure::Output)?)
+            SessionContext::new_with_state(
+                state(&self.options, mode, &self.memory, &self.budget).map_err(Failure::Output)?,
+            )
         };
         let mut physical = ctx.state().create_physical_plan(plan).await?;
         physical = sort_everything(physical, mode)?;

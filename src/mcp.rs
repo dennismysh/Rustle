@@ -13,6 +13,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 const ROWS: usize = 100;
 const MOST_ROWS: usize = 1000;
@@ -135,11 +136,13 @@ impl Shared {
                 _ => return Err(wrong(&format!("`limit` must be a whole number from 1 to {MOST_ROWS}"))),
             },
         };
-        let plan = self.db.plan(&checked, &params).await?;
+        // The limits start again for each query.
+        let db = self.db.again()?;
+        let plan = db.plan(&checked, &params).await?;
         if tool == "explain" {
-            return Ok(self.db.explain(plan).await?);
+            return Ok(db.explain(plan).await?);
         }
-        let (rows, more) = self.db.first(plan, limit, BYTES).await?;
+        let (rows, more) = db.first(plan, limit, BYTES).await?;
         // Rows stay text, because reading them back would round long decimals.
         let mut out = format!("{{\"type\":{},\"more\":{more},", json!(ty));
         if more && rows.len() < limit {
@@ -179,8 +182,21 @@ impl ServerHandler for Server {
             let args = request.arguments.unwrap_or_default();
             shared.answer(&request.name, &args).await
         });
+        // A query notices that its time is up when it waits for something. This is for the ones that don't.
+        let late = self.0.db.limits().time.map(|t| t + Duration::from_secs(1));
+        let late = async {
+            match late {
+                Some(t) => tokio::time::sleep(t).await,
+                None => std::future::pending().await,
+            }
+        };
         let done = tokio::select! {
             r = &mut work => r,
+            _ = late => {
+                work.abort();
+                let e = Error::Limit("this query ran for longer than it may".into());
+                Ok(Err(e.into()))
+            }
             _ = context.ct.cancelled() => {
                 work.abort();
                 return Err(ErrorData::internal_error("cancelled", None));

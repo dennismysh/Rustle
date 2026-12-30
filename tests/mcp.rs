@@ -102,6 +102,19 @@ fn an_assistant_is_told_about_metrics() {
 }
 
 #[test]
+fn a_run_has_limits() {
+    let c = |more: &[&str]| Client::new(&[&SHOP, more].concat());
+    let r = c(&["--max-read", "1KB"]).run(json!({ "query": "orders | count" }));
+    assert_eq!(r["error"]["kind"], "limit", "{r}");
+    // Each query starts with its limits unused.
+    let mut c = c(&["--max-read", "20KB"]);
+    for _ in 0..20 {
+        let r = c.run(json!({ "query": "customers | count" }));
+        assert!(r["rows"].is_array(), "{r}");
+    }
+}
+
+#[test]
 fn a_refused_query_comes_back_repaired() {
     let mut c = Client::new(&SHOP);
     let (ok, text) = c.call("check", json!({ "query": "orders | where status = 'paid'" }));

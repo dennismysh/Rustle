@@ -6,7 +6,7 @@ pub mod scan;
 
 use crate::check::{Schema, Table, Ty};
 use crate::error::{Error, Result};
-use crate::exec::Engine;
+use crate::exec::{Budget, Engine};
 use crate::plan::Source;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema as ArrowSchema, TimeUnit};
@@ -38,6 +38,7 @@ struct Raw {
 
 pub struct Store {
     places: Vec<PathBuf>,
+    budget: Arc<Budget>,
     /// The same, once they're needed. Databases stay connected until the query is done.
     ready: Vec<Place>,
     raw: HashMap<String, Raw>,
@@ -66,8 +67,8 @@ fn is_int(e: &Expr) -> Expr {
 }
 
 impl Store {
-    pub fn new(places: Vec<PathBuf>) -> Store {
-        Store { places, ready: vec![], raw: HashMap::new(), ids: HashMap::new() }
+    pub fn new(places: Vec<PathBuf>, budget: Arc<Budget>) -> Store {
+        Store { places, budget, ready: vec![], raw: HashMap::new(), ids: HashMap::new() }
     }
 
     fn find(dir: &Path, t: &Table) -> Option<PathBuf> {
@@ -84,7 +85,7 @@ impl Store {
     async fn connect(&mut self) -> Result<()> {
         while let Some(p) = self.places.get(self.ready.len()) {
             self.ready.push(match p.to_str().filter(|p| remote::is_database(p)) {
-                Some(p) => Place::Database(Remote::connect(p).await?.into()),
+                Some(p) => Place::Database(Remote::connect(p, &self.budget).await?.into()),
                 None => Place::Folder(p.clone()),
             });
         }

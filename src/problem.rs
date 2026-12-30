@@ -149,6 +149,7 @@ impl Problem {
             Error::Unsupported(_) => "unsupported",
             Error::Data(_) => "data",
             Error::Overflow(_) => "overflow",
+            Error::Limit(_) => "limit",
             Error::Engine(_) => "engine",
         };
         o.insert("kind".into(), kind.into());
@@ -201,7 +202,7 @@ fn position(e: &Error) -> Option<Pos> {
 fn message(e: &Error) -> &str {
     match e {
         Error::Parse(_, m) | Error::Type(_, m) => m,
-        Error::Unsupported(m) | Error::Data(m) | Error::Overflow(m) | Error::Engine(m) => m,
+        Error::Unsupported(m) | Error::Data(m) | Error::Overflow(m) | Error::Limit(m) | Error::Engine(m) => m,
     }
 }
 
