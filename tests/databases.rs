@@ -179,3 +179,34 @@ async fn a_draft_of_files_keeps_codes_as_text() {
         when: Date\n} from \"Order List.csv\"\n";
     assert!(d.contains(want), "{d}");
 }
+
+#[tokio::test]
+async fn sqlite_columns_hold_what_they_like() {
+    let sql = "create table t (code, name text, x real, at datetime);
+        insert into t values (1, 'a', 3.0, 1700000000), (2, cast(x'ff41' as text), 4.0, 1700000000);
+        create table u (id integer primary key, t int); insert into u values (1, 2);";
+    let f = database("likes", sql).await;
+    let t = "table t { key code: Id  x: Int }\ntable u { key id: Id  t: t }\n";
+    assert_eq!(run(&f, &format!("{t}u | select {{ x: this.t.x }}")).await.unwrap(), "{\"x\":4}\n");
+    // A count of seconds, or of thousandths? A name that isn't text?
+    for (field, want) in [("at: Instant", "\"1700000000\" isn't a moment"), ("name: Text", "isn't stored as UTF-8")] {
+        let e = run(&f, &format!("table t {{ key code: Id  {field} }}\nt")).await.unwrap_err();
+        assert!(e.contains(want), "{field}: {e}");
+    }
+    let d = draft(&f).await;
+    assert!(d.contains("left out name"), "{d}");
+    assert!(d.contains("t: t"), "{d}");
+}
+
+#[tokio::test]
+async fn a_draft_does_without_what_cannot_be_read() {
+    let sql = "create table film (film_id integer primary key, title text); insert into film values (1, 'a'), (2, 'b');
+        create table film_text (film_id integer primary key, t text); insert into film_text values (1, 'a'), (2, 'b');
+        create view gone as select * from nowhere;";
+    let f = database("without", sql).await;
+    let d = draft(&f).await;
+    assert!(d.contains("// Left out gone: "), "{d}");
+    // Its own key doesn't refer to another table that has the same one.
+    assert!(d.contains("table film {\n  key film_id: Id\n"), "{d}");
+    assert!(run(&f, &format!("{d}\nfilm | count")).await.is_ok());
+}

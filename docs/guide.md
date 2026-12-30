@@ -44,7 +44,7 @@ orders
 | `group status` or `group month(placed) as m` | one record per value: the key, and `rows`, the set of its rows |
 | `sort a desc, b` then `take 5` or `first` | a list; `first` gives an option; both need a `sort` before them |
 | `distinct` | each value once |
-| `flatten items as i` | one row per item, with the item in `i` |
+| `flatten items as i` | one row per item, with the item in `i`; on a `loose` or optional reference, the row it finds |
 | `a \| union b`, `minus`, `intersect` | sets of the same type; a field can be `none` throughout one side of a `union` |
 | `count`, `empty`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)`, `any(c)`, `all(c)` | one value |
 | `scan r = 0 then r + x` | running total over a sorted list; `lag as prev` adds the row before, as an option |

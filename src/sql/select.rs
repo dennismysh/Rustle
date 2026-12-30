@@ -160,6 +160,13 @@ impl Writer<'_> {
             if matches!(plain, Ty::Json | Ty::Vector | Ty::Never) {
                 return cant(&s.text, "it has no order");
             }
+            // A field can have the name of a table.
+            let head = s.text.split(['.', '?']).next().unwrap();
+            let text = if s.text.contains([' ', '{']) {
+                format!("({})", s.text)
+            } else {
+                format!("{}{}", self.first(head), &s.text[head.len()..])
+            };
             if optional {
                 // `none` comes first in Rustle, and last with `desc`.
                 let first = s.nulls_first.unwrap_or((self.flavour == Flavour::Postgres) == s.desc);
@@ -169,10 +176,9 @@ impl Writer<'_> {
                     );
                 }
                 if first == s.desc {
-                    all.push(format!("({} is {})", s.text, if first { "some" } else { "none" }));
+                    all.push(format!("({text} is {})", if first { "some" } else { "none" }));
                 }
             }
-            let text = if s.text.contains([' ', '{']) { format!("({})", s.text) } else { s.text.clone() };
             let one = format!("{text}{}", if s.desc { " desc" } else { "" });
             if !all.contains(&one) {
                 all.push(one);
@@ -230,14 +236,18 @@ impl Writer<'_> {
         let other = Like::new(&y);
         // A column that is NULL throughout goes with any other.
         let more = |a: &[bool], b: &[bool]| a.iter().zip(b).any(|(a, b)| *b && !a);
-        if !more(&same.optional, &other.optional) && !more(&same.decimal, &other.decimal) {
+        if !more(&same.optional, &other.optional)
+            && !more(&same.decimal, &other.decimal)
+            && !more(&same.bare, &other.bare)
+        {
             return Ok((x, y));
         }
         let both = |a: &[bool], b: &[bool]| a.iter().zip(b).map(|(a, b)| *a || *b).collect();
+        let bare = both(&same.bare, &other.bare);
         let (optional, decimal) = (both(&same.optional, &other.optional), both(&same.decimal, &other.decimal));
         self.lets.truncate(start.0);
         self.taken = start.1;
-        let same = Like { names: same.names, optional, decimal };
+        let same = Like { names: same.names, optional, decimal, bare };
         Ok((a(self, Some(&same))?, b(self, Some(&same))?))
     }
 
@@ -295,6 +305,16 @@ impl Writer<'_> {
             let optional = matches!(x, Ty::Option(_)) || matches!(y, Ty::Option(_));
             if optional && !(matches!(x, Ty::Option(_)) && matches!(y, Ty::Option(_))) {
                 return cant(e, format!("`{n}` can be missing on one side only; use COALESCE there"));
+            }
+            let id = |t: &Ty| matches!(bare(t), Ty::Id(_) | Ty::Loose(_));
+            if id(x) != id(y) && ![bare(x), bare(y)].contains(&Ty::Never) {
+                return cant(
+                    e,
+                    format!("`{n}` is an id on one side and an ordinary value on the other, and those don't mix"),
+                );
+            }
+            if matches!((bare(x), bare(y)), (Ty::Id(_), Ty::Loose(_)) | (Ty::Loose(_), Ty::Id(_))) {
+                return cant(e, format!("`{n}` is a `loose` reference on one side only, and those don't mix"));
             }
             if let (Ty::Id(x), Ty::Id(y)) = (bare(x), bare(y))
                 && x != y
@@ -399,7 +419,8 @@ impl Writer<'_> {
             self.close(f);
             let v = v?;
             let named = |s: &String| s.replace(NAME, &name);
-            return Ok(Value { text: named(&v.text), rows: v.rows.as_ref().map(named), ..v });
+            let rows = v.rows.as_ref().map(|r| Rows { of: r.of.iter().map(named).collect(), zero: r.zero });
+            return Ok(Value { text: named(&v.text), rows, ..v });
         }
         // `(SELECT name FROM customers c WHERE c.id = o.customer)` is what the reference leads to.
         if let Some(v) = self.lookup(s, e)? {
@@ -828,6 +849,7 @@ impl Writer<'_> {
                 self.note(value::NOTHING);
             }
             let on = |l: fn(&Like) -> &Vec<bool>| like.is_some_and(|x| l(x).get(i) == Some(&true));
+            let value = if on(|l| &l.bare) { self.bare(value) } else { value };
             let value = if on(|l| &l.decimal) { self.decimal(value)? } else { value };
             let value = if on(|l| &l.optional) { value::some(&value) } else { value };
             let name = match like {

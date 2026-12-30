@@ -48,6 +48,7 @@ struct Draft {
     dropped: Vec<String>,
     /// What the database declares, with its columns by their stored names.
     promises: Promises,
+    remote: Option<Arc<Remote>>,
 }
 
 /// What the values of a column have in common.
@@ -70,6 +71,8 @@ struct Seen {
     /// For SQLite, how many values are stored as text, and how many as binary fractions.
     texts: usize,
     reals: usize,
+    /// Whether some text isn't UTF-8.
+    broken: bool,
 }
 
 impl Seen {
@@ -89,6 +92,7 @@ impl Seen {
             few: Some(BTreeSet::new()),
             texts: 0,
             reals: 0,
+            broken: false,
         }
     }
 
@@ -122,6 +126,7 @@ impl Seen {
     fn cell(&mut self, c: &Cell) {
         match c {
             Cell::Null => self.missing += 1,
+            Cell::Broken(_) => self.broken = true,
             Cell::Int(i) => self.text(&i.to_string()),
             Cell::Text(s) => {
                 self.texts += 1;
@@ -169,11 +174,13 @@ impl Seen {
     }
 
     /// The type of a SQLite column. Each of its values has a type of its own, and `declared` is only a hint.
-    fn sqlite(&self, declared: &str) -> std::result::Result<Ty, &'static str> {
+    /// An `id` is a key, a reference or named like one. Those are whole numbers even in a column of type `real`.
+    fn sqlite(&self, declared: &str, id: bool) -> std::result::Result<Ty, &'static str> {
         let has = |xs: &[&str]| xs.iter().any(|x| declared.contains(x));
         let whole = has(&["int"]);
         let text = !whole && has(&["char", "clob", "text"]);
         Ok(match self {
+            _ if self.broken => return Err("holds text that isn't stored as UTF-8"),
             _ if self.values == 0 => match () {
                 _ if has(&["bool"]) => Ty::Bool,
                 _ if has(&["datetime", "timestamp"]) => Ty::Instant,
@@ -191,6 +198,7 @@ impl Seen {
             _ if self.texts > 0 => return Err("mixes numbers and text"),
             _ if self.int && has(&["bool"]) && self.zero_one => Ty::Bool,
             _ if self.int && !has(&["dec", "num"]) => Ty::Int,
+            _ if id && self.decimal() && self.digits.1 == 0 && self.digits.0 <= 15 => Ty::Int,
             _ if self.decimal() => Ty::Decimal,
             _ => return Err("holds rounded numbers"),
         })
@@ -441,7 +449,10 @@ async fn columns(
                 continue;
             }
             let s = seen.next().unwrap();
-            let ty = s.sqlite(&f.ty).map_err(String::from);
+            let id = stem(&f.name).is_some()
+                || p.refers.iter().any(|r| r.0 == f.name)
+                || p.unique.iter().any(|u| u.contains(&f.name));
+            let ty = s.sqlite(&f.ty, id).map_err(String::from);
             let note = ty.as_ref().map_or(String::new(), |ty| s.note(ty));
             let optional = !p.present.contains(&f.name) && (s.missing > 0 || s.values == 0);
             out.add(&f.name, ty, optional, note);
@@ -484,6 +495,7 @@ struct Drafter<'a> {
     store: Store,
     schema: Schema,
     tables: Vec<Draft>,
+    notes: Vec<String>,
 }
 
 impl Drafter<'_> {
@@ -492,8 +504,18 @@ impl Drafter<'_> {
         Ok(self.store.open(self.e, &self.schema, &name, false).await?.plan)
     }
 
+    /// The SQLite database that holds a table, if one does.
+    fn lite(&self, t: usize) -> Option<(Arc<Remote>, String)> {
+        let d = &self.tables[t];
+        Some((d.remote.clone().filter(|r| r.product == Product::Sqlite)?, d.from.clone().unwrap_or(d.name.clone())))
+    }
+
     /// Whether every row has these, and no two rows have the same.
     async fn unique(&mut self, t: usize, key: &[usize]) -> Result<bool> {
+        if let Some((r, name)) = self.lite(t) {
+            let cols: Vec<&str> = key.iter().map(|i| self.tables[t].fields[*i].stored.as_str()).collect();
+            return r.unique(&name, &cols).await;
+        }
         let cols: Vec<Expr> = key.iter().map(|i| col(&self.tables[t].fields[*i].name)).collect();
         let missing: Vec<Expr> = cols.iter().map(|c| c.clone().is_null()).collect();
         let twice = LogicalPlanBuilder::from(self.plan(t).await?)
@@ -506,6 +528,12 @@ impl Drafter<'_> {
 
     /// How many rows refer to something, and how many of those don't find it.
     async fn lost(&mut self, t: usize, f: usize, to: usize) -> Result<(i64, i64)> {
+        if let (Some((r, a)), Some((s, b))) = (self.lite(t), self.lite(to))
+            && Arc::ptr_eq(&r, &s)
+        {
+            let (d, key) = (&self.tables[t], &self.tables[to]);
+            return r.lost((&a, &d.fields[f].stored), (&b, &key.fields[key.key[0]].stored)).await;
+        }
         let (from, key) = (&self.tables[t].fields[f].name, &self.tables[to].fields[self.tables[to].key[0]].name);
         let (from, key) = (col(from), col(key));
         let from = LogicalPlanBuilder::from(self.plan(t).await?)
@@ -522,6 +550,29 @@ impl Drafter<'_> {
             *n = number(&self.e.collect(count.build()?).await?, 0);
         }
         Ok((n[0], n[1]))
+    }
+
+    /// Leaves out what the database describes but can't give, such as a materialized view that was never filled.
+    async fn readable(&mut self) -> Result<()> {
+        for t in (0..self.tables.len()).rev() {
+            let d = &self.tables[t];
+            let Some(r) = d.remote.clone().filter(|_| d.promises.unique.is_empty()) else { continue };
+            if r.product == Product::Sqlite {
+                continue;
+            }
+            r.postgres("SAVEPOINT readable").await?;
+            let first = LogicalPlanBuilder::from(self.plan(t).await?).limit(0, Some(1))?.build()?;
+            match self.e.collect(first).await {
+                Err(Error::Data(m)) => {
+                    r.postgres("ROLLBACK TO SAVEPOINT readable").await?;
+                    let d = self.tables.remove(t);
+                    let why = m.lines().next().unwrap_or("");
+                    self.notes.push(format!("Left out {}: {why}", d.from.unwrap_or(d.name)));
+                }
+                r => drop(r?),
+            }
+        }
+        Ok(())
     }
 
     /// Keys of one column, declared or found.
@@ -572,8 +623,14 @@ impl Drafter<'_> {
                 let mut to = declared.first().copied();
                 // SQLite declares references without making sure of them.
                 let mut sure = to.is_some() && d.promises.enforced;
-                if to.is_none() && plain(&field.ty) {
-                    let score = |to: usize| fits(d, field, &self.tables[to]);
+                // `film_id` in `film` is what others refer to, unless the database says otherwise.
+                let own = d.key == [f]
+                    && stem(&field.stored).is_some_and(|s| s.is_empty() || same(&s.concat(), &words(&d.name).concat()));
+                if to.is_none() && plain(&field.ty) && !own {
+                    let score = |to: usize| match fits(d, field, &self.tables[to]) {
+                        1 if d.key == [f] => 0,
+                        n => n,
+                    };
                     let all = (0..self.tables.len()).filter(single).filter(|to| key(*to).ty == field.ty);
                     let best = all.map(|to| (score(to), std::cmp::Reverse(to))).filter(|x| x.0 > 0).max();
                     to = best.map(|x| x.1.0);
@@ -654,9 +711,9 @@ impl Drafter<'_> {
         }
     }
 
-    fn write(&self, places: &[String], enums: &[(String, Vec<String>)], notes: &[String]) -> String {
+    fn write(&self, places: &[String], enums: &[(String, Vec<String>)]) -> String {
         let mut out = format!("// Drafted by `rustle init` from {}.\n", places.join(" and "));
-        for n in notes {
+        for n in &self.notes {
             out += &format!("// {n}\n");
         }
         for (n, cases) in enums {
@@ -809,24 +866,27 @@ pub async fn draft(e: &Engine, places: Vec<PathBuf>) -> Result<String> {
                 key_note: String::new(),
                 dropped: cols.dropped,
                 promises,
+                remote: r.clone(),
             });
         }
     }
     let shown: Vec<String> = store.shown(e);
     if tables.is_empty() {
-        return Err(Error::Data(format!("found no tables in {}", shown.join(" or "))));
+        let why = if notes.is_empty() { String::new() } else { format!(". {}", notes.join(" ")) };
+        return Err(Error::Data(format!("found no tables in {}{why}", shown.join(" or "))));
     }
     store.ready = ready;
     let schema = Schema {
         enums: enums.clone(),
         tables: tables.iter().map(|d| stored(&d.name, d.from.clone(), &d.fields)).collect(),
     };
-    let mut d = Drafter { e, store, schema, tables };
+    let mut d = Drafter { e, store, schema, tables, notes };
+    d.readable().await?;
     d.keys().await?;
     d.links().await?;
     d.pairs().await?;
     d.rename();
-    let out = d.write(&shown, &enums, &notes);
+    let out = d.write(&shown, &enums);
     // The draft has to be a schema that Rustle accepts.
     let test = format!("{out}\n{} | count", d.tables[0].name);
     crate::compile(&test).map_err(|e| Error::Engine(format!("the draft has a mistake: {e}\n{out}")))?;

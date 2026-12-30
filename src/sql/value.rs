@@ -1,6 +1,8 @@
 //! Expressions. SQL has true, false and unknown; Rustle has only the first two. So a condition is written as "this is
 //! true" or as "this is false", and `NOT` turns one into the other on its way down to the comparisons.
 use super::*;
+use crate::exec::every;
+use crate::syntax::literal;
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CeilFloorKind, DataType, DateTimeField, DuplicateTreatment, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, UnaryOperator, Value as Lit,
@@ -233,8 +235,18 @@ impl Writer<'_> {
             return Ok(yes(is));
         }
         if let Some(r) = &v.rows {
-            let empty = Value::new(format!("{r} | empty"), Ty::Bool, tight::LOOSE);
-            return Ok(if is { empty } else { not(&empty) });
+            let empty = r.empty();
+            let rest = Value { rows: None, ..v.clone() };
+            let gone = |v: &Value, is| {
+                let what = if is { "none" } else { "some" };
+                Value::new(format!("{} is {what}", v.at(tight::DEFAULT)), Ty::Bool, tight::COMPARE)
+            };
+            return Ok(match (is, rest.optional()) {
+                (true, false) => empty,
+                (true, true) => or(vec![empty, gone(&rest, true)]),
+                (false, false) => not(&empty),
+                (false, true) => and(vec![not(&empty), gone(&rest, false)]),
+            });
         }
         if !v.optional() {
             return Ok(yes(!is));
@@ -268,8 +280,7 @@ impl Writer<'_> {
     pub fn compare(&mut self, op: &BinaryOperator, a: Value, b: Value) -> Result<Value> {
         // A sum of nothing compares with nothing.
         let sums = [&a, &b].into_iter().filter_map(|v| v.rows.as_ref());
-        let mut all: Vec<Value> =
-            sums.map(|r| not(&Value::new(format!("{r} | empty"), Ty::Bool, tight::LOOSE))).collect();
+        let mut all: Vec<Value> = sums.map(|r| not(&r.empty())).collect();
         self.unsure |= !all.is_empty();
         all.push(self.compare_values(op, a, b)?);
         Ok(and(all))
@@ -325,9 +336,16 @@ impl Writer<'_> {
     fn lift(&mut self, vs: &[Value], none: Value, f: impl FnOnce(&[Value]) -> Result<Value>) -> Result<Value> {
         let mut plain = vs.to_vec();
         let mut around = vec![];
-        if vs.iter().any(|v| v.rows.is_some()) {
+        // What is worked out from a sum of nothing is NULL in SQL as well.
+        let strict = none.text == "none";
+        let mut of: Vec<String> = vec![];
+        for r in vs.iter().filter_map(|v| v.rows.as_ref()) {
+            of.extend(r.of.iter().filter(|r| !of.contains(r)).cloned().collect::<Vec<_>>());
+        }
+        if !of.is_empty() && !strict {
             self.note(NOTHING);
         }
+        let rows = (strict && !of.is_empty()).then_some(Rows { of, zero: false });
         for v in &mut plain {
             if v.text == "none" {
                 return Ok(none);
@@ -342,7 +360,7 @@ impl Writer<'_> {
         let mut r = f(&plain)?;
         self.taken.retain(|t| !around.iter().any(|a| a.1 == *t));
         if around.is_empty() {
-            return Ok(r);
+            return Ok(Value { rows, ..r });
         }
         if none.optional() {
             r = some(&r);
@@ -350,11 +368,20 @@ impl Writer<'_> {
         for (v, name) in around.into_iter().rev() {
             r = Value::atom(format!("match {v} {{ some({name}) => {}, none => {} }}", r.text, none.text), r.ty);
         }
-        Ok(r)
+        Ok(Value { rows, ..r })
     }
 
     fn like(&mut self, e: &Expr, pattern: &Expr, fold: bool, is: bool) -> Result<Value> {
-        let Some(p) = text_of(pattern) else { return cant(pattern, "a pattern has to be written out") };
+        // SQLite takes a pattern in double quotes as a text too, unless a column is called that.
+        let named = match pattern {
+            Expr::Identifier(n) if n.quote_style == Some('"') && self.flavour == Flavour::Sqlite => {
+                self.find(None, n)?.is_none().then(|| n.value.clone())
+            }
+            _ => None,
+        };
+        let Some(p) = text_of(pattern).or(named) else {
+            return cant(pattern, "a pattern has to be written out");
+        };
         let inner = p.trim_start_matches('%').trim_end_matches('%');
         if inner.contains(['%', '_', '\\']) {
             return cant(
@@ -424,6 +451,20 @@ impl Writer<'_> {
             return Ok(Value::atom(text, if optional { ty.opt() } else { ty }));
         }
         Ok(v)
+    }
+
+    /// A reference as the key it holds, to stand in a set with that key.
+    pub fn bare(&mut self, v: Value) -> Value {
+        let (Ty::Id(t) | Ty::Loose(t)) = v.plain() else { return v };
+        if !self.has_plain_key(t) {
+            return v;
+        }
+        let loose = matches!(v.plain(), Ty::Loose(_));
+        let t = self.schema.table(t).unwrap();
+        let ty = t.fields.iter().find(|f| f.0 == t.key[0]).unwrap().1.clone();
+        let optional = v.optional() || loose;
+        let text = format!("{}{}{}", v.at(tight::ATOM), if optional { "?." } else { "." }, t.key[0]);
+        Value::atom(text, if optional { ty.opt() } else { ty })
     }
 
     /// Whether the key of a table is an ordinary value, and not an `Id`.
@@ -676,8 +717,30 @@ impl Writer<'_> {
             };
             let unit = unit.to_ascii_lowercase();
             let unit = unit.trim_end_matches('s');
+            let known = v.text.strip_prefix('@').and_then(literal::parse_date).filter(|_| *v.plain() == Ty::Date);
             let (n, unit) = match (n.parse::<u32>(), unit) {
-                (Ok(n), "week") => (n * 7, "day"),
+                // A day that is written out can be worked out here. The 31st becomes the last day of a shorter month.
+                (Ok(n), "month" | "quarter" | "year") if known.is_some() => {
+                    let n = n as i64
+                        * if unit == "month" {
+                            1
+                        } else if unit == "quarter" {
+                            3
+                        } else {
+                            12
+                        };
+                    if n > 12 * 2000 {
+                        return cant(e, "that is too far away");
+                    }
+                    let day = every::months(known.unwrap() as i64, if *op == Plus { n } else { -n });
+                    let (y, m, d) = literal::civil(day);
+                    let day = format!("{y:04}-{m:02}-{d:02}");
+                    if literal::parse_date(&day).is_none() {
+                        return cant(e, "that is too far away");
+                    }
+                    return Ok(Value::atom(format!("@{day}"), Ty::Date));
+                }
+                (Ok(n), "week") if n <= u32::MAX / 7 => (n * 7, "day"),
                 (Ok(n), "day" | "hour" | "minute") => (n, unit),
                 _ => return cant(e, "Rustle adds whole weeks, days, hours and minutes, but not months or years"),
             };
@@ -719,15 +782,17 @@ impl Writer<'_> {
                 Ok(Value::new(format!("{} / {}", v[0].at(level), v[1].at(level + 1)), Ty::Decimal.opt(), level))
             })?;
             return Ok(if sure && r.tight == level {
-                Value::new(format!("{} ?? 0", r.text), Ty::Decimal, tight::DEFAULT)
+                Value { rows: r.rows, ..Value::new(format!("{} ?? 0", r.text), Ty::Decimal, tight::DEFAULT) }
             } else {
                 r
             });
         }
-        self.lift(&[a, b], Value::none(), |v| {
+        let zero = *op == Multiply && [&a, &b].iter().any(|v| v.rows.as_ref().is_some_and(|r| r.zero));
+        let v = self.lift(&[a, b], Value::none(), |v| {
             let ty = if v.iter().any(|v| v.ty == Ty::Decimal) { Ty::Decimal } else { v[0].ty.clone() };
             Ok(Value::new(format!("{} {sign} {}", v[0].at(level), v[1].at(level + 1)), ty, level))
-        })
+        })?;
+        Ok(Value { rows: v.rows.map(|r| Rows { zero, ..r }), ..v })
     }
 
     fn cast(&mut self, e: &Expr, x: &Expr, to: &DataType) -> Result<Value> {
@@ -919,7 +984,7 @@ impl Writer<'_> {
                 {
                     let notes = self.notes.len();
                     let v = self.value(first)?;
-                    if !v.optional() {
+                    if !v.optional() && v.rows.as_ref().is_none_or(|r| r.zero) {
                         self.notes.truncate(notes);
                         return Ok(Value { rows: None, ..v });
                     }
@@ -930,16 +995,28 @@ impl Writer<'_> {
                     vs.push(self.value(a)?);
                 }
                 self.settle(&mut vs)?;
-                if vs.iter().any(|v| v.rows.is_some()) {
-                    self.note(NOTHING);
-                }
                 vs.retain(|v| v.text != "none");
-                if let Some(i) = vs.iter().position(|v| !v.optional()) {
+                if let Some(i) = vs.iter().position(|v| !v.optional() && v.rows.is_none()) {
                     vs.truncate(i + 1);
                 }
                 let Some(mut r) = vs.pop() else { return Ok(Value::none()) };
                 while let Some(v) = vs.pop() {
-                    r = if r.optional() {
+                    r = if let Some(rows) = &v.rows {
+                        // A sum of nothing isn't a missing value here, so its rows decide.
+                        let (x, y) =
+                            if v.optional() || r.optional() { (some(&v), some(&r)) } else { (v.clone(), r.clone()) };
+                        let there = and(vec![not(&rows.empty())]
+                            .into_iter()
+                            .chain(v.optional().then(|| {
+                                Value::new(format!("{} is some", v.at(tight::DEFAULT)), Ty::Bool, tight::COMPARE)
+                            }))
+                            .collect());
+                        Value::new(
+                            format!("if {} then {} else {}", there.text, x.at(tight::OR), y.at(tight::OR)),
+                            y.ty.clone(),
+                            tight::LOOSE,
+                        )
+                    } else if r.optional() {
                         let v = v.at(tight::DEFAULT);
                         Value::new(
                             format!("if {v} is some then {v} else {}", r.at(tight::OR)),
@@ -1436,6 +1513,10 @@ impl Writer<'_> {
         let some = any.as_ref().is_some_and(|a| (grouped || joined && !hide) && a.is_empty());
         let rows = rows.filter(|_| !some).map(|r| any.unwrap_or(r));
         let rows = rows.map(|r| std::iter::once(set.clone()).chain(r).collect::<Vec<_>>().join(" | "));
-        Ok(Value { text: format!("{set} | {}", stages.join(" | ")), rows, ..v })
+        Ok(Value {
+            text: format!("{set} | {}", stages.join(" | ")),
+            rows: rows.map(|r| Rows { of: vec![r], zero: true }),
+            ..v
+        })
     }
 }

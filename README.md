@@ -25,6 +25,7 @@ cargo run -- run tests/queries/16.rustle --schema examples/shop/schema.rustle --
 
 `--data` is a folder with a `TABLE.csv` or `TABLE.parquet` for each table, or a database (below). The result is a
 table in a terminal, and otherwise one JSON object per row; [Get results out](#get-results-out) has the other forms.
+A value that its column's type can't hold as it is, such as `1.5` for an `Int`, stops the query with its column's name.
 `rustle check` prints the type of a query without reading data, and `rustle explain` prints the plan.
 
 ## Get results out

@@ -135,6 +135,14 @@ fn inherited(id: &str) -> String {
     )
 }
 
+/// Whether SQLite keeps whatever goes into a column of this type as text, or turns what looks like a number into one.
+fn is_text(ty: &str) -> bool {
+    !ty.contains("int") && ["char", "clob", "text"].iter().any(|x| ty.contains(x))
+}
+fn is_number(ty: &str) -> bool {
+    !is_text(ty) && !ty.is_empty() && !ty.contains("blob")
+}
+
 /// One value of a row.
 #[derive(Debug)]
 pub enum Cell {
@@ -142,6 +150,8 @@ pub enum Cell {
     Int(i64),
     Real(f64),
     Text(String),
+    /// Text that isn't UTF-8, as well as it can be shown. Only SQLite stores that.
+    Broken(String),
 }
 
 /// A failure while reading rows: the database's, or ours in handling them.
@@ -176,6 +186,10 @@ fn int(c: &Cell) -> Option<i64> {
         _ => None,
     }
 }
+/// A whole number of up to 15 digits that is stored as a fraction, as SQLite does in columns of type `real`.
+fn whole(x: f64) -> Option<i64> {
+    (x.fract() == 0.0 && x.abs() < 1e15).then_some(x as i64)
+}
 
 impl Remote {
     pub async fn connect(place: &str, budget: &Arc<Budget>) -> Result<Remote> {
@@ -196,13 +210,18 @@ impl Remote {
         mut each: impl FnMut(Vec<Cell>) -> std::result::Result<(), datafusion::error::DataFusionError> + Send,
     ) -> std::result::Result<(), Trouble> {
         let each = |cells: Vec<Cell>| {
-            let size = |c: &Cell| if let Cell::Text(s) = c { s.len() } else { 8 };
+            let size = |c: &Cell| if let Cell::Text(s) | Cell::Broken(s) = c { s.len() } else { 8 };
             if !self.budget.read(cells.iter().map(size).sum::<usize>() as u64) {
                 return Err(datafusion::error::DataFusionError::External(Box::new(self.budget.too_much())));
             }
             each(cells)
         };
         self.link.lock().await.read(sql, binds, each).await
+    }
+
+    /// Runs a statement if this is Postgres.
+    pub async fn postgres(&self, sql: &'static str) -> Result<()> {
+        self.link.lock().await.postgres(sql).await.map_err(|e| Error::Data(format!("{}: {}", self.place, said(&e))))
     }
 
     pub fn failed(&self, e: &Fault) -> String {
@@ -424,7 +443,7 @@ impl Remote {
                 )));
             };
             let want = if let Ty::Option(t) = ty { t } else { ty };
-            let Some((mut kind, comparable, wide)) = self.kind(f, want) else {
+            let Some((mut kind, mut comparable, wide)) = self.kind(f, want) else {
                 let what = if ["float4", "float8", "float", "double"].contains(&f.ty.as_str()) {
                     "which holds rounded numbers; cast it to an exact type in a view".to_string()
                 } else {
@@ -433,6 +452,14 @@ impl Remote {
                 return Err(Error::Data(format!("`{}.{n}` is stored as {}, {what}", t.name, f.full)));
             };
             let sql = self.quote(from);
+            // The type `decimal(6, 0)` or `real` doesn't say whether SQLite keeps numbers or text there.
+            let id = matches!(want, Ty::Id(_) | Ty::Loose(_));
+            if self.product == Sqlite && id && kind == Kind::Text && !is_text(&f.ty) {
+                let sql = format!("SELECT 1 FROM {quoted} WHERE typeof({sql}) IN ('integer', 'real') LIMIT 1");
+                if !self.all(sql, &[]).await?.is_empty() {
+                    (kind, comparable) = (Kind::Int, is_number(&f.ty));
+                }
+            }
             if let Kind::Decimal(0, s) = kind {
                 kind = self.measure(&t.name, n, &quoted, &sql, s).await?;
             }
@@ -557,6 +584,30 @@ impl Remote {
         })
     }
 
+    /// Whether no two rows of a SQLite table share these columns and none lacks one. The database finds out, since
+    /// handing over every row takes many times as long.
+    pub async fn unique(&self, table: &str, all: &[&str]) -> Result<bool> {
+        let cols: Vec<_> = all.iter().map(|c| self.quote(c)).collect();
+        let by: Vec<_> = cols.iter().map(|c| format!("{c} COLLATE BINARY")).collect();
+        let missing: Vec<_> = cols.iter().map(|c| format!("{c} IS NULL")).collect();
+        let (from, by, missing) = (self.quote(table), by.join(", "), missing.join(" OR "));
+        let none = self.all(format!("SELECT 1 FROM {from} WHERE {missing} LIMIT 1"), &[]).await?.is_empty();
+        let twice = format!("SELECT 1 FROM {from} GROUP BY {by} HAVING count(*) > 1 LIMIT 1");
+        Ok(none && self.all(twice, &[]).await?.is_empty())
+    }
+
+    /// How many rows of a SQLite table have something in a column, and how many of those aren't in another's.
+    pub async fn lost(&self, from: (&str, &str), to: (&str, &str)) -> Result<(i64, i64)> {
+        let (c, k) = (self.quote(from.1), self.quote(to.1));
+        let keys = format!("SELECT {k} COLLATE BINARY FROM {} WHERE {k} IS NOT NULL", self.quote(to.0));
+        let sql = format!(
+            "SELECT count(*), coalesce(sum({c} COLLATE BINARY NOT IN ({keys})), 0) FROM {} WHERE {c} IS NOT NULL",
+            self.quote(from.0)
+        );
+        let r = self.all(sql, &[]).await?;
+        Ok((int(&r[0][0]).unwrap_or(0), int(&r[0][1]).unwrap_or(0)))
+    }
+
     /// How many rows have nothing in these fields, or a text that isn't one of those given. The database counts.
     pub async fn count(&self, t: &Table, tests: &[(&str, Option<&[String]>)]) -> Result<Vec<i64>> {
         let name = t.from.as_deref().unwrap_or(&t.name);
@@ -618,8 +669,8 @@ impl Remote {
             // SQLite's rules for what a declared type prefers to store.
             let has = |xs: &[&str]| xs.iter().any(|x| f.ty.contains(x));
             let whole = has(&["int"]);
-            let text = !whole && has(&["char", "clob", "text"]);
-            let number = !text && !f.ty.is_empty() && !has(&["blob"]);
+            let text = is_text(&f.ty);
+            let number = is_number(&f.ty);
             return Some(match want {
                 Ty::Int | Ty::Duration => (Kind::Int, number, false),
                 Ty::Bool => (Kind::Bool, number, false),
@@ -662,6 +713,11 @@ impl Remote {
             }
             (Kind::Decimal(..), Some((_, s))) if self.product == MySql => Kind::Decimal(0, s as i8),
             (k, _) => k,
+        };
+        // Databases that came from Oracle have keys of type numeric(6, 0).
+        let kind = match (want, kind) {
+            (Ty::Id(_) | Ty::Loose(_) | Ty::Int, Kind::Decimal(1..=18, 0)) => Kind::Int,
+            (_, k) => k,
         };
         let fits = match want {
             Ty::Int | Ty::Duration => kind == Kind::Int,
@@ -742,6 +798,8 @@ impl Column {
         match (p, &self.kind) {
             // A column of JSON may hold numbers, which SQLite keeps as such.
             (Sqlite, Kind::Printed) => format!("CAST({c} AS TEXT)"),
+            // It has no type for these. A number could be a count of seconds, of thousandths or of days, so it's refused.
+            (Sqlite, Kind::Date | Kind::Instant) => format!("CAST({c} AS TEXT)"),
             (Sqlite, _) => c.clone(),
             (Postgres, Kind::Int) => format!("{c}::int8"),
             (Postgres, Kind::Bool) => format!("{c}::int4::int8"),
@@ -766,6 +824,7 @@ pub fn decimal(c: &Cell) -> std::result::Result<Option<(i128, u8)>, String> {
         Cell::Null => Ok(None),
         Cell::Int(i) => Ok(Some((*i as i128, 0))),
         Cell::Text(s) => parse_decimal(s).map(Some).ok_or_else(|| odd(s)),
+        Cell::Broken(s) => Err(odd(s)),
         Cell::Real(x) => {
             let s = format!("{x}");
             let digits = s.trim_start_matches(['-', '0', '.']).bytes().filter(u8::is_ascii_digit).count();
@@ -811,6 +870,7 @@ impl Builder {
         let odd = |c: &Cell, what: &str| {
             let v = match c {
                 Cell::Text(s) => format!("{s:?}"),
+                Cell::Broken(s) => return Err(format!("{s:?} isn't stored as UTF-8")),
                 Cell::Real(x) => x.to_string(),
                 c => text(c),
             };
@@ -819,6 +879,7 @@ impl Builder {
         match self {
             Builder::Int(b) => match (&c, int(&c)) {
                 (Cell::Null, _) => b.append_null(),
+                (Cell::Real(x), _) if whole(*x).is_some() => b.append_option(whole(*x)),
                 (_, Some(i)) => b.append_value(i),
                 _ => return odd(&c, "a whole number that fits in 64 bits"),
             },

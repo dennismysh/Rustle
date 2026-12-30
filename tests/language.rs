@@ -414,3 +414,89 @@ async fn a_value_picked_by_comparing_it_can_be_told_apart() {
     let with = format!("{NUMBERS}{pick} | union ({pick})");
     assert_eq!(run(&d, &with).await.unwrap(), all);
 }
+
+#[tokio::test]
+async fn files_are_read_as_they_are_or_not_at_all() {
+    let d = folder("asis", &[("t.csv", "id,a,at,day\n1,NULL,2026-01-31T09:30:00Z,2026-01-31T00:00:00\n")]);
+    for (field, want) in [
+        ("a: Int", "`t.a`: 1 row has a value that isn't a whole number that fits in 64 bits, such as \"NULL\""),
+        ("a: Bool", "that isn't true or false"),
+        ("a: Date", "that isn't a day like 2026-01-31"),
+        ("a: Instant", "that isn't a moment like"),
+        ("at: Date", "or that has a time of day too"),
+    ] {
+        let e = run(&d, &format!("table t {{ key id: Id  {field} }}\nt")).await.unwrap_err();
+        assert!(e.starts_with("bad data") && e.contains(want), "{field}: {e}");
+    }
+    let t = "table t { key id: Id  day: Date }\n";
+    assert_eq!(run(&d, &format!("{t}t | select {{ day }}")).await.unwrap(), [r#"{"day":"2026-01-31"}"#]);
+
+    // Parquet has types of its own.
+    let d = folder("astypes", &[("t.csv", "id\n1\n")]);
+    let q =
+        "table t { key id: Id }\nt | select { id, x: 1.5, y: 2.0, l: db.t | select { id }, at: @2026-01-31T09:30:00Z }";
+    let db = Database::open(&d, Options::default()).unwrap();
+    let format = rustle_lang::output::Format::named("parquet").unwrap();
+    let bytes = db.write(&compile(q).unwrap(), &HashMap::new(), format, vec![], Default::default()).await.unwrap();
+    std::fs::write(d.join("p.parquet"), bytes).unwrap();
+    for (field, want) in [
+        ("x: Int", "a value that isn't a whole number"),
+        ("l: Text", "which can't be a `Text`"),
+        ("at: Date", "has a time of day too"),
+        ("at: Int", "which can't be a `Int`"),
+    ] {
+        let e = run(&d, &format!("table p {{ key id: Id  {field} }}\np")).await.unwrap_err();
+        assert!(e.starts_with("bad data") && e.contains(want), "{field}: {e}");
+    }
+    assert_eq!(run(&d, "table p { key id: Id  y: Int }\np | sum(y)").await.unwrap(), [r#"{"value":2}"#]);
+
+    std::fs::write(d.join("p.csv"), "id,y\n2,3\n").unwrap();
+    let e = run(&d, "table p { key id: Id  y: Int }\np | sum(y)").await.unwrap_err();
+    assert!(e.contains("table `p` is in two places"), "{e}");
+    assert_eq!(run(&d, "table p { key id: Id  y: Int } from \"p.csv\"\np | sum(y)").await.unwrap(), [r#"{"value":3}"#]);
+}
+
+#[tokio::test]
+async fn a_date_no_calendar_has_is_an_overflow() {
+    let d = people("far");
+    let q = "people | select { id, far: born + 99999999.days }";
+    let e = run(&d, &format!("{PEOPLE}{q}")).await.unwrap_err();
+    assert!(e.contains("a date in this query is too far away"), "{e}");
+}
+
+#[tokio::test]
+async fn a_loose_reference_can_be_flattened() {
+    let d = people("flat");
+    let q = "people as p | flatten p.mentor as m | select { p.id, m: m.id }";
+    let all = run(&d, &format!("{PEOPLE}{q}")).await.unwrap();
+    let q = "people | where mentor?.id is some | count";
+    let n = run(&d, &format!("{PEOPLE}{q}")).await.unwrap();
+    assert_eq!(n, [format!(r#"{{"value":{}}}"#, all.len())]);
+}
+
+#[test]
+fn queries_that_double_at_every_step_finish() {
+    // The program runs on a stack this large too.
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    std::thread::Builder::new().stack_size(256 << 20).spawn(move || rt.block_on(doubling())).unwrap().join().unwrap();
+}
+
+async fn doubling() {
+    let d = numbers("doubles");
+    let steps = |f: &str| {
+        (0..40).map(|i| f.replace("$1", &(i + 1).to_string()).replace('$', &i.to_string())).collect::<String>()
+    };
+    // Written out, each of these would be longer than any memory.
+    let q = format!("n | with a0 = b {} | where a40 == 0 | count", steps("| with a$1 = a$ + a$ "));
+    assert_eq!(run(&d, &format!("{NUMBERS}{q}")).await.unwrap(), [r#"{"value":1}"#]);
+    let q = format!("let v0 = 0\n{}v40", steps("let v$1 = v$ + v$\n"));
+    let f = format!("fn f0(x: Int) = x\n{}f40(0)", steps("fn f$1(x: Int) = f$(x) + f$(x)\n"));
+    for q in [q, f] {
+        let e = compile(&format!("{NUMBERS}{q}")).err().unwrap().to_string();
+        assert!(e.contains("gets too long to run"), "{e}");
+    }
+    for (open, close) in [("(", ")"), ("!", ""), ("-", "")] {
+        let e = compile(&format!("{}true{}", open.repeat(100_000), close.repeat(100_000))).err().unwrap().to_string();
+        assert!(e.contains("inside each other"), "{e}");
+    }
+}

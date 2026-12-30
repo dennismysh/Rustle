@@ -30,7 +30,7 @@ fn fields(dt: &DataType) -> Fields {
 }
 
 /// This many months after a day, or the last day of that month if it is shorter.
-fn months(day: i64, n: i64) -> i64 {
+pub fn months(day: i64, n: i64) -> i64 {
     let (y, m, d) = civil(day);
     let at = y * 12 + m - 1 + n;
     let first = |at: i64| days(at.div_euclid(12), at.rem_euclid(12) + 1, 1);

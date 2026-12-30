@@ -36,6 +36,8 @@ struct Parser {
     at: usize,
     /// For a program that breaks off: what could stand at its end.
     open: Option<RefCell<Wanted>>,
+    /// How many parts are being read inside each other.
+    deep: usize,
 }
 
 /// What fits where a program breaks off, as far as grammar can tell. Everything else is up to the types there.
@@ -59,8 +61,13 @@ pub(crate) enum Names {
     Given,
 }
 
+/// More levels than anyone writes, and far fewer than would overflow the stack.
+const DEEPEST: usize = 1_000;
+/// Brackets around brackets leave nothing behind, so there can be more of them.
+const BRACKETS: usize = 10;
+
 pub fn program(toks: Vec<Token>) -> Result<Program> {
-    Parser { toks, at: 0, open: None }.program()
+    Parser { toks, at: 0, open: None, deep: 0 }.program()
 }
 
 /// Parses the start of a program, which can break off anywhere. If it ends in a name without letters, that stands for
@@ -72,7 +79,7 @@ pub(crate) fn beginning(mut toks: Vec<Token>) -> (Program, Wanted, bool) {
         toks.push(Token { kind: Kind::End, text: String::new(), pos: toks[i].pos, tab: false });
     }
     let mut d = Program::default();
-    let mut p = Parser { toks, at: 0, open: Some(Default::default()) };
+    let mut p = Parser { toks, at: 0, open: Some(Default::default()), deep: 0 };
     // What comes before a mistake is still good.
     let well = p.items(&mut d).is_ok();
     (d, p.open.unwrap().into_inner(), well)
@@ -338,6 +345,10 @@ impl Parser {
 
     /// A value in a test, which is written out.
     fn value(&mut self) -> Result<Value> {
+        self.inside(Self::written)
+    }
+
+    fn written(&mut self) -> Result<Value> {
         let pos = self.pos();
         if self.over() {
             return Ok(Value { pos, kind: ValueKind::None });
@@ -455,6 +466,10 @@ impl Parser {
     }
 
     fn ty(&mut self) -> Result<TypeExpr> {
+        self.inside(Self::named)
+    }
+
+    fn named(&mut self) -> Result<TypeExpr> {
         let pos = self.pos();
         let t = if self.eat("[") {
             let t = self.ty()?;
@@ -680,7 +695,23 @@ impl Parser {
     fn default(&mut self) -> Result<Expr> {
         self.left(&[Op::Default], |p| p.left(&[Op::Add, Op::Sub], |p| p.left(&[Op::Mul, Op::Div], Self::unary)))
     }
+    /// Reads a part that can hold others like it, which takes room on the stack for each level.
+    fn inside<T>(&mut self, part: fn(&mut Self) -> Result<T>) -> Result<T> {
+        if self.deep >= DEEPEST * BRACKETS {
+            return self.fail(format!("more than {DEEPEST} brackets or signs inside each other"));
+        }
+        let level = if self.at("(") && self.peek(1).is("(") { 1 } else { BRACKETS };
+        self.deep += level;
+        let r = part(self);
+        self.deep -= level;
+        r
+    }
+
     fn unary(&mut self) -> Result<Expr> {
+        self.inside(Self::signed)
+    }
+
+    fn signed(&mut self) -> Result<Expr> {
         let pos = self.pos();
         if self.eat("!") {
             return Ok(Expr { pos, kind: ExprKind::Not(self.unary()?.into()) });

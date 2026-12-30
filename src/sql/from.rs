@@ -1,7 +1,8 @@
 //! Tables and joins. A join along a reference needs no join in Rustle: the row has the other one, or the set of them.
 use super::*;
 use sqlparser::ast::{
-    BinaryOperator, JoinConstraint, JoinOperator, Select, TableAlias, TableFactor, visit_expressions,
+    BinaryOperator, JoinConstraint, JoinOperator, Select, SetExpr, SetQuantifier, TableAlias, TableFactor,
+    visit_expressions,
 };
 use std::ops::ControlFlow;
 
@@ -167,6 +168,14 @@ impl Writer<'_> {
         if out.single {
             return cant(q, "a query that gives one row of totals can't be joined; put it in SELECT, in brackets");
         }
+        let mut out = out;
+        if matches!(
+            &*q.body,
+            SetExpr::SetOperation { set_quantifier: SetQuantifier::None | SetQuantifier::Distinct, .. }
+        ) {
+            // What is left of two sets has no key of a table.
+            out.stages.push("distinct".into());
+        }
         let text = format!("({})", out.line());
         let mut known = out.known_as.into_iter();
         let columns = out.columns.into_iter().map(|(n, ty)| {
@@ -311,7 +320,17 @@ impl Writer<'_> {
                         let (path, optional) = self.path(0, x)?;
                         if optional {
                             let alias = self.alias(x);
-                            stages.push(format!("flatten {path} as {alias}"));
+                            let head = path.split(['.', '?']).next().unwrap();
+                            let path = format!("{}{}", self.first(head), &path[head.len()..]);
+                            // `loose people?` has two ways to be missing.
+                            let ty = &self.scope().sources[y].columns[column].ty;
+                            if matches!(ty, Ty::Option(t) if matches!(**t, Ty::Loose(_))) {
+                                let link = self.fresh("link");
+                                stages.push(format!("flatten {path} as {link}"));
+                                stages.push(format!("flatten {link} as {alias}"));
+                            } else {
+                                stages.push(format!("flatten {path} as {alias}"));
+                            }
                             self.scope().sources[x].reach = Reach::Field(alias);
                         }
                     }
