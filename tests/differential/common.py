@@ -1,6 +1,6 @@
 """Shared by the comparison tests: random shops as files, and answers in a form that can be compared.
 PARQUET=1 writes Parquet instead of CSV, and JSON=1 writes JSON in all the forms Rustle reads;
-JSON=plain writes each number one way. DATABASE=sqlite, or the address of a Postgres or MySQL server to write to,
+JSON=plain writes each number one way. DATABASE=sqlite, or the address of a Postgres, MySQL or MongoDB server to write to,
 puts each shop in a database there; the server's own client has to be installed. All of them start with `test_`.
 WEB=1 asks the build of Rustle for web pages, which `playground/build.sh` makes.
 EAGER=1 makes Rustle use the shortcuts it keeps for large tables."""
@@ -62,6 +62,7 @@ def write_database(folder, data, columns):
     """Every other shop declares its keys and references, so both what a database promises and what it doesn't are tested."""
     to = os.environ['DATABASE']
     name, strict = f'test_{os.path.basename(folder)}', os.path.basename(folder)[-1] in '02468'
+    if to.startswith('mongodb'): return write_mongo(to, name, strict, data, columns)
     mysql, pg = to.startswith('mysql'), to.startswith('postgres')
     q = '`' if mysql else '"'
     types = dict(placed='date', day='date', a='date', b='date', at='timestamptz', c='timestamptz', d='timestamptz', price='decimal(12, 2)', amount='decimal(12, 2)' if strict or mysql else 'numeric')
@@ -94,6 +95,26 @@ def write_database(folder, data, columns):
     db.executescript(text)
     db.close()
     return f'{folder}/shop.db'
+
+
+def write_mongo(to, name, strict, data, columns):
+    """Numbers of several types in one field, days as moments or as text, and nothing as null or left out. Needs pymongo."""
+    import pymongo
+    from bson import Decimal128, Int64
+    r, client = random.Random(name), pymongo.MongoClient(to)
+    client.drop_database(name)
+    texts = {(t, c): r.random() < .3 for t in data for c in columns[t].split()}
+    def value(t, c, x):
+        if isinstance(x, D): return r.choice([Decimal128(x), Decimal128(f'{x}0' if '.' in str(x) else x), float(x), *([int(x)] if x == int(x) else [])])
+        if isinstance(x, int) and not isinstance(x, bool): return r.choice([Int64(x), *([float(x)] if abs(x) < 10**15 else []), *([x] if abs(x) < 2**31 else [])])
+        if isinstance(x, (dt.date, dt.datetime)) and not texts[t, c]: return dt.datetime.fromisoformat(str(x))
+        return None if x is None else str(x)
+    for t, rows in data.items():
+        table = client[name].create_collection(t)
+        docs = [{c: value(t, c, x[c]) for c in columns[t].split() if x[c] is not None or r.random() < .5} for x in rows]
+        if docs: table.insert_many(docs)
+        if strict: table.create_index(dict(order_items=['order', 'line'], products=['sku']).get(t, ['id']), unique=True)
+    return to.split('?')[0].rstrip('/') + '/' + name + ('?' + to.split('?')[1] if '?' in to else '')
 
 
 def write_json(folder, data, columns):

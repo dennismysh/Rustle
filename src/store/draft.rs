@@ -3,7 +3,7 @@
 //! What a database declares is taken as it is. The rest is guessed from names and then tested on the data, so a draft
 //! never claims a key that repeats or a reference that finds nothing.
 use super::json_file::{self, moment};
-use super::remote::{Cell, Found, Product, Promises, Remote, decimal, instant};
+use super::remote::{Cell, Found, Product, Promises, Remote, Stored, decimal, instant};
 use super::{Place, Store, col, count_if, number};
 use crate::check::{Schema, Table, Ty};
 use crate::error::{Error, Result};
@@ -24,6 +24,9 @@ use std::sync::Arc;
 const FEW: usize = 8;
 /// With more names than this, a file of JSON is hardly a table.
 const NAMES: usize = 1000;
+/// How many documents of a MongoDB collection to look at.
+const SAMPLE: usize = 10_000;
+const PATHS: &str = "A path makes a column of what is inside an object, as in `city: Text? from \"address.city\"`.";
 
 struct Field {
     stored: String,
@@ -378,7 +381,7 @@ struct Columns {
     fields: Vec<Field>,
     dropped: Vec<String>,
     /// What to say at the top.
-    notes: Vec<&'static str>,
+    notes: Vec<String>,
 }
 
 impl Columns {
@@ -422,6 +425,8 @@ struct Shape {
     names: Vec<String>,
     days: bool,
     moments: bool,
+    /// Whether each of those moments is the start of a day.
+    midnights: bool,
 }
 
 impl Shape {
@@ -438,6 +443,7 @@ impl Shape {
             names: vec![],
             days: true,
             moments: true,
+            midnights: true,
         }
     }
 
@@ -457,7 +463,9 @@ impl Shape {
             Some(b'"') => {
                 let s = unquote(&now).unwrap_or_default();
                 self.days = self.days && parse_date(&s).is_some();
-                self.moments = self.moments && moment(&s).is_some();
+                let at = moment(&s);
+                self.moments = self.moments && at.is_some();
+                self.midnights = self.midnights && at.is_some_and(|t| t % 86_400_000_000 == 0);
                 self.texts.text(&s);
             }
             Some(b'{') => {
@@ -534,7 +542,7 @@ async fn objects(e: &Engine, p: &Path) -> Result<Columns> {
         out.add_at(&n, path, Ok(ty), s.values < rows, note);
     }
     if out.fields.iter().any(|f| f.note.starts_with("with ")) {
-        out.notes.push("A path makes a column of what is inside an object, as in `city: Text? from \"address.city\"`.");
+        out.notes.push(PATHS.into());
     }
     Ok(out)
 }
@@ -594,6 +602,89 @@ async fn file(e: &Engine, p: &Path) -> Result<Columns> {
     Ok(out)
 }
 
+/// The fields of a MongoDB collection. They come from some of its documents, and the server checks the others.
+async fn collection(r: &Remote, from: &str) -> Result<Columns> {
+    let (mut rows, mut all) = (0i64, Vec::<(String, Shape, bool)>::new());
+    let mut places = HashMap::<String, usize>::new();
+    let part = r
+        .mongo_sample(from, SAMPLE, |doc| {
+            rows += 1;
+            for (n, v, rounded) in doc {
+                let i = *places.entry(n).or_insert_with_key(|n| {
+                    all.push((n.clone(), Shape::new(), false));
+                    all.len() - 1
+                });
+                if v != "null" {
+                    all[i].1.add(&v);
+                    all[i].2 |= rounded;
+                }
+            }
+        })
+        .await?;
+    if all.len() > NAMES {
+        return Err(Error::Data(format!("its documents have more than {NAMES} different names")));
+    }
+    let mut out = Columns::default();
+    let mut found = vec![];
+    for (n, s, rounded) in all {
+        let inside = s.inside.as_deref().unwrap_or("");
+        let (mut ty, mut note) = s.ty();
+        if rounded {
+            (ty, note) = (Ty::Json, "some numbers are rounded; `.decimal(2)` reads them".into());
+        } else if ty == Ty::Text && s.values > 0 && s.texts.values < s.values {
+            (ty, note) = (Ty::Json, "some are numbers, and some are text".into());
+        } else if [".$timestamp", ".$other"].contains(&inside) {
+            (ty, note) = (Ty::Json, "a type of MongoDB's own".into());
+        } else if ty == Ty::Instant && s.midnights {
+            note = "always the start of a day; could be a Date".into();
+        } else if !inside.is_empty() && ty == Ty::Text {
+            note.clear();
+        }
+        let stored = match (&ty, inside) {
+            (Ty::Json | Ty::Vector, _) => Stored::Any,
+            (Ty::Int | Ty::Decimal, _) => Stored::Number,
+            (Ty::Bool, _) => Stored::Bool,
+            (_, ".$oid") => Stored::ObjectId,
+            (_, ".$uuid") => Stored::Uuid,
+            (_, ".$date") => Stored::Moment,
+            _ => Stored::Text,
+        };
+        let raw = inside == ".$binary" && !s.mixed;
+        // MongoDB takes a dot for a path and a dollar for something of its own.
+        let ty = match () {
+            _ if raw => Err("holds raw bytes, which Rustle can't read".to_string()),
+            _ if n.contains('.') || n.starts_with('$') => Err("MongoDB can't be asked for this name".into()),
+            _ => Ok(ty),
+        };
+        found.push((n, ty, stored, s.values as i64, note));
+    }
+    let mut strays = vec![(0, 0); found.len()];
+    if let Some(n) = part {
+        let some: Vec<usize> = (0..found.len()).filter(|i| found[*i].1.is_ok()).collect();
+        let ask: Vec<_> =
+            some.iter().map(|i| (found[*i].0.clone(), found[*i].1.clone().unwrap(), found[*i].2)).collect();
+        for (i, x) in some.iter().zip(r.mongo_strays(from, &ask).await?) {
+            strays[*i] = x;
+        }
+        out.notes.push(format!(
+            "{from}: drafted from {SAMPLE} of about {n} documents. The rest fit, but may have names that aren't here."
+        ));
+    }
+    for ((n, ty, _, values, note), (missing, odd)) in found.into_iter().zip(strays) {
+        let optional = values < rows || missing > 0;
+        if odd > 0 {
+            let some = if odd == 1 { "1 document has".into() } else { format!("{odd} documents have") };
+            out.add(&n, Ok(Ty::Json), optional, format!("{some} something else than the others"));
+        } else {
+            out.add(&n, ty, optional, note);
+        }
+    }
+    if out.fields.iter().any(|f| f.note.starts_with("with ")) {
+        out.notes.push(PATHS.into());
+    }
+    Ok(out)
+}
+
 /// The columns of a database table. New enums go in `enums`.
 async fn columns(
     r: &Remote,
@@ -602,6 +693,9 @@ async fn columns(
     p: &Promises,
     enums: &mut Vec<(String, Vec<String>)>,
 ) -> Result<Columns> {
+    if r.product == Product::Mongo {
+        return collection(r, stored).await;
+    }
     let mut out = Columns::default();
     if r.product == Product::Sqlite {
         let blobs = r.blobs(stored, found).await?;
@@ -989,7 +1083,8 @@ pub async fn draft(e: &Engine, places: Vec<PathBuf>) -> Result<String> {
                 notes.push(format!("Left out {stored_as}: there's another table with this name."));
                 continue;
             }
-            let split = r.as_ref().is_some_and(|r| r.product != Product::Sqlite) && stored_as.contains('.');
+            let split = r.as_ref().is_some_and(|r| !matches!(r.product, Product::Sqlite | Product::Mongo))
+                && stored_as.contains('.');
             if stored_as.contains(['"', '\n']) || split {
                 notes.push(format!("Left out {:?}: Rustle can't write this name.", stored_as));
                 continue;
@@ -1019,7 +1114,7 @@ pub async fn draft(e: &Engine, places: Vec<PathBuf>) -> Result<String> {
                     continue;
                 }
             };
-            for n in cols.notes.iter().map(|n| n.to_string()) {
+            for n in cols.notes.clone() {
                 if !notes.contains(&n) {
                     notes.push(n);
                 }

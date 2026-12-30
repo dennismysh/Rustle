@@ -2,7 +2,7 @@
 //!
 //! The database gets every condition it's certain to understand the same way. Rustle tests the rows again, so a
 //! condition may let too many rows through, but never too few.
-use super::remote::{Builder, Column, Kind, Product, Promises, Remote, Trouble};
+use super::remote::{Builder, Column, Find, Kind, Product, Promises, Remote, Stored, Trouble};
 use crate::error::Error;
 use crate::exec::keys::{Set, Wanted};
 use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
@@ -29,6 +29,7 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
 use futures::TryStreamExt;
+use serde_json::{Value as Json, json};
 use std::fmt;
 use std::sync::Arc;
 
@@ -124,17 +125,15 @@ impl Shared {
         match (&c.kind, value(v)) {
             // A database may have its own order for texts.
             (Kind::Text | Kind::Printed, Some(Value::Text(s))) => op == Eq && !s.contains('\0'),
-            (Kind::Uuid, Some(Value::Text(s))) => {
-                let hex = |(i, b): (usize, u8)| match i {
-                    8 | 13 | 18 | 23 => b == b'-',
-                    _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
-                };
-                op == Eq && s.len() == 36 && s.bytes().enumerate().all(hex)
-            }
+            (Kind::Uuid, Some(Value::Text(s))) => op == Eq && s.len() == 36 && dashed_hex(&s),
             (Kind::Int | Kind::Decimal(..), Some(Value::Number(s))) => {
+                let digits = s.bytes().filter(u8::is_ascii_digit).count();
+                if self.remote.product == Product::Mongo {
+                    return digits <= 34;
+                }
                 // SQLite compares numbers with a fraction in binary, which more digits than this could upset.
                 self.remote.product != Product::Sqlite
-                    || s.bytes().filter(u8::is_ascii_digit).count() <= 15
+                    || digits <= 15
                     || !s.contains('.') && s.parse::<i64>().is_ok() && c.kind == Kind::Int
             }
             (Kind::Date, Some(Value::Date(_))) | (Kind::Instant, Some(Value::Instant(_))) => true,
@@ -328,6 +327,62 @@ impl Shared {
         }
     }
 
+    /// The same for MongoDB, in its own JSON.
+    fn filter(&self, t: &Test) -> Json {
+        let path = |i: usize| self.columns[i].sql.as_str();
+        let none = || json!({ "_id": { "$in": [] } });
+        match t {
+            Test::Null(i, true) => json!({ path(*i): null }),
+            Test::Null(i, false) => json!({ path(*i): { "$ne": null } }),
+            Test::Is(i, yes) => json!({ path(*i): yes }),
+            Test::And(ts) if ts.is_empty() => json!({}),
+            Test::And(ts) => json!({ "$and": ts.iter().map(|t| self.filter(t)).collect::<Vec<_>>() }),
+            Test::Or(ts) if ts.is_empty() => none(),
+            Test::Or(ts) => json!({ "$or": ts.iter().map(|t| self.filter(t)).collect::<Vec<_>>() }),
+            Test::In(i, vs) => {
+                let all: Vec<_> = vs.iter().flat_map(|v| self.values(*i, v)).collect();
+                json!({ path(*i): { "$in": all } })
+            }
+            Test::Compare(i, Operator::Eq, v) => self.filter(&Test::In(*i, vec![v.clone()])),
+            Test::Compare(i, op, v) => {
+                // 0.1 is often stored as a number next to it, and moments have thousandths of a second at most. Either
+                // could land on the wrong side.
+                let near = matches!(self.columns[*i].kind, Kind::Decimal(..) | Kind::Instant);
+                let op = match op {
+                    Operator::Lt if !near => "$lt",
+                    Operator::Gt if !near => "$gt",
+                    Operator::Lt | Operator::LtEq => "$lte",
+                    _ => "$gte",
+                };
+                let mut all: Vec<_> = self.values(*i, v).iter().map(|v| json!({ path(*i): { op: v } })).collect();
+                match all.len() {
+                    0 => none(),
+                    1 => all.remove(0),
+                    _ => json!({ "$or": all }),
+                }
+            }
+        }
+    }
+
+    /// The ways a value can be stored in MongoDB. Nothing if it can't be there.
+    fn values(&self, i: usize, v: &ScalarValue) -> Vec<Json> {
+        let c = &self.columns[i];
+        let date = |ms: i64| vec![json!({ "$date": { "$numberLong": ms.to_string() } })];
+        match (value(v).expect("a value that was tested before"), v) {
+            (Value::Number(s), _) if c.kind == Kind::Int && !s.contains('.') => vec![json!({ "$numberLong": s })],
+            (Value::Number(s), _) => vec![json!({ "$numberDouble": s }), json!({ "$numberDecimal": s })],
+            (Value::Text(s), _) => match c.stored {
+                Stored::ObjectId if s.len() == 24 && lower_hex(&s) => vec![json!({ "$oid": s })],
+                Stored::Uuid if s.len() == 36 && dashed_hex(&s) => vec![json!({ "$uuid": s })],
+                Stored::ObjectId | Stored::Uuid => vec![],
+                _ => vec![json!(s)],
+            },
+            (_, ScalarValue::Date32(Some(d))) => date(*d as i64 * 86_400_000),
+            (_, ScalarValue::TimestampMicrosecond(Some(t), _)) => date(t.div_euclid(1000)),
+            _ => vec![],
+        }
+    }
+
     fn query(
         &self,
         read: &[usize],
@@ -349,6 +404,17 @@ impl Shared {
         }
         (sql, binds)
     }
+}
+
+fn lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn dashed_hex(s: &str) -> bool {
+    let hex = |(i, b): (usize, u8)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+    };
+    s.bytes().enumerate().all(hex)
 }
 
 /// A value to compare with, as the database reads it.
@@ -460,7 +526,38 @@ impl RemoteExec {
         Some(self.limit.map_or(n, |l| l.min(n)).max(1))
     }
 
+    /// What to ask MongoDB for: the rows that pass these tests too.
+    fn find(&self, more: Vec<Test>) -> Find {
+        let mut tests: Vec<Test> = self.tests.iter().cloned().chain(more).collect();
+        let filter = match tests.len() {
+            1 => self.table.filter(&tests.remove(0)),
+            _ => self.table.filter(&Test::And(tests)),
+        };
+        Find {
+            table: self.table.name.clone(),
+            from: self.table.from.clone(),
+            columns: self.read.iter().map(|i| self.table.columns[*i].clone()).collect(),
+            filter,
+            limit: self.limit,
+        }
+    }
+
     /// What to ask, now that the rows before this one are known.
+    fn ask_mongo(&self) -> Result<Find> {
+        let mut more = vec![];
+        for f in &self.found {
+            more.extend(self.table.found(&snapshot_physical_expr(f.clone())?, &self.read));
+        }
+        for (i, w) in &self.wanted {
+            let Some((keys, null)) = w.keys().map(Set::list).filter(|k| k.0.len() <= KEYS) else { continue };
+            let mut any = vec![Test::In(*i, keys.iter().map(|k| ScalarValue::Int64(Some(*k))).collect())];
+            any.extend(null.then_some(Test::Null(*i, true)));
+            more.push(Test::Or(any));
+        }
+        Ok(self.find(more))
+    }
+
+    /// The same for the other databases.
     fn ask(&self) -> Result<(String, Vec<String>)> {
         let mut tests = self.tests.clone();
         for f in &self.found {
@@ -495,7 +592,6 @@ impl RemoteExec {
     ) -> Result<(Vec<RecordBatch>, MemoryReservation)> {
         let schema = self.schema();
         let mem = MemoryConsumer::new("Database rows").register(ctx.memory_pool());
-        let (sql, binds) = self.ask()?;
         let columns: Vec<&Column> = self.read.iter().map(|i| &self.table.columns[*i]).collect();
         let new = || columns.iter().map(|c| Builder::new(&c.kind)).collect::<Vec<_>>();
         let (mut out, mut open, mut n) = (vec![], new(), 0);
@@ -517,7 +613,13 @@ impl RemoteExec {
             }
             if n == size { close(&mut open, &mut n) } else { Ok(()) }
         };
-        self.table.remote.read(sql, &binds, each).await.map_err(|e| match e {
+        let read = if self.table.remote.product == Product::Mongo {
+            self.table.remote.find(&self.ask_mongo()?, each).await
+        } else {
+            let (sql, binds) = self.ask()?;
+            self.table.remote.read(sql, &binds, each).await
+        };
+        read.map_err(|e| match e {
             Trouble::Database(e) => ours(self.table.remote.failed(&e)),
             Trouble::Ours(e) => e,
         })?;
@@ -534,7 +636,14 @@ fn ours(m: String) -> DataFusionError {
 
 impl DisplayAs for RemoteExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        let (sql, binds) = self.table.query(&self.read, &self.tests, None, self.limit);
+        let (sql, binds) = if self.table.remote.product == Product::Mongo {
+            let q = self.find(vec![]);
+            let fields: Vec<_> = q.columns.iter().map(|c| c.sql.as_str()).collect();
+            let limit = q.limit.map_or(String::new(), |n| format!(".limit({n})"));
+            (format!("{}.find({}){limit} for [{}]", q.from, q.filter, fields.join(", ")), vec![])
+        } else {
+            self.table.query(&self.read, &self.tests, None, self.limit)
+        };
         write!(f, "RemoteExec: {}: {sql}", self.table.remote.place)?;
         if !binds.is_empty() {
             write!(f, " with {binds:?}")?;

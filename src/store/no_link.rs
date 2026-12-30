@@ -1,5 +1,5 @@
 //! Stands in for `link` in a web page, which can't connect to a database.
-use super::remote::{Cell, Product, Trouble};
+use super::remote::{Cell, Find, Product, Trouble};
 use crate::error::{Error, Result};
 use crate::exec::Budget;
 use std::sync::Arc;
@@ -24,6 +24,14 @@ impl Link {
     }
 
     pub async fn postgres(&mut self, _: &'static str) -> std::result::Result<(), Fault> {
+        match *self {}
+    }
+
+    pub async fn find(
+        &mut self,
+        _: &Find,
+        _: impl FnMut(Vec<Cell>) -> std::result::Result<(), datafusion::error::DataFusionError> + Send,
+    ) -> std::result::Result<(), Trouble> {
         match *self {}
     }
 

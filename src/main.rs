@@ -40,7 +40,7 @@ Rustle: a typed relational query language
   --schema FILE     read this file before the query
   --data PLACE      where the tables are (default: the query's folder); repeat it for several places
                       DIR                      a folder with TABLE.parquet, TABLE.csv, TABLE.json or TABLE.jsonl
-                      postgres://user@host/db  a database; also mysql:// and sqlite:FILE
+                      postgres://user@host/db  a database; also mysql://, mongodb:// and sqlite:FILE
                       env:NAME                 an address kept in the environment variable NAME
   --memory SIZE     memory for joins, sorts and grouping, such as 500MB or 2GB
   --threads N       how many threads to use (default: one per core)

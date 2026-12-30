@@ -189,6 +189,39 @@ table orders {
   The others are, each time a query uses the table. `--no-check` skips that.
 - Times without a zone are read as UTC.
 
+## Query MongoDB in place
+
+```
+rustle init --data mongodb://localhost/shop > shop.rustle
+rustle run QUERY.rustle --schema shop.rustle --data mongodb://localhost/shop --data ./files
+```
+
+Collections are tables, and a path is a column. They join with Postgres tables, CSV files or anything else:
+
+```
+table orders {
+  key id: Id from "_id"
+  user: users? from "user_id"
+  city: Text? from "address.city"
+  lines: Json
+}
+```
+
+- **The draft comes from a sample** of up to 10,000 documents of each collection. The server then checks its types against
+  all the others. Only a name that the sample never had can be missing, and the draft says when that is possible.
+- **Documents that don't match stop the query.** MongoDB counts them first, and the message says how many there are and
+  names one: `` `orders.qty`: 3 rows have a value that isn't a whole number …, such as "7" in the document with _id 81 ``.
+  That reads the whole collection for each query. `--no-check` skips it, and then a document that doesn't match can also
+  go unnoticed when a filter runs in the database.
+- **Filters run in the database,** and so do lookups by key, as [above](#query-a-database-in-place). `rustle explain`
+  prints them. Joins, totals and sorting are Rustle's.
+- **Types:** an `ObjectId` or UUID is an `Id` or a `Text`. A whole number can be stored as any type of number. A `Decimal`
+  reads all of them, but not a double with more than 15 digits, which was rounded already; read that from `Json` with
+  `.decimal(2)`. Inside `Json`, ids and moments are texts. Raw bytes can't be read.
+- **One moment:** on a replica set, or on Atlas, a query sees all collections as they were at one moment (from MongoDB 5).
+  A server on its own can't promise that.
+- `mongodb+srv://` works too. The address has to end with the name of a database.
+
 ## Give a number one definition
 
 ```
@@ -501,7 +534,7 @@ rustle run QUERY.rustle --schema shop.rustle --max-time 30s --max-read 10GB --ma
 | `--max-read` | before reading more than this from files, or after a database has sent more |
 | `--max-rows` | after this many rows of the result, which are printed |
 
-A run that is stopped fails with an error that names the limit. Postgres, MySQL and SQLite are given the same time limit,
+A run that is stopped fails with an error that names the limit. Postgres, MySQL, SQLite and MongoDB are given the same time limit,
 so they stop working on the query too. `--max-read` counts the data that Rustle reads to check keys and references. It
 can't count what a database reads on its own side to answer.
 
@@ -600,6 +633,7 @@ python3 tests/differential/draft.py             # reads tables back through sche
 python3 tests/differential/expand.py            # recursion on random graphs, some with cycles
 python3 tests/differential/metrics.py           # metrics against their definitions written out
 python3 tests/differential/why.py               # the rows behind a number against the simulator
+python3 tests/differential/mongo.py mongodb://localhost 400 1   # odd documents, filters, misfits and drafts in MongoDB (needs pymongo)
 python3 tests/differential/json_values.py 2000 1   # random JSON documents against Python's own parser
 python3 tests/differential/vectors.py 300 1        # nearest rows against the same worked out in Python
 python3 tests/differential/every.py 1000 1         # steps in time and rows by range, the same way

@@ -4,6 +4,8 @@ pub use draft::draft;
 pub mod json_file;
 #[cfg_attr(target_family = "wasm", path = "no_link.rs")]
 mod link;
+#[cfg_attr(target_family = "wasm", path = "no_mongo.rs")]
+mod mongo;
 pub mod remote;
 pub mod scan;
 
@@ -20,7 +22,7 @@ use datafusion::functions_aggregate::expr_fn as af;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::*;
 use datafusion::prelude::CsvReadOptions;
-use remote::{Promises, Remote};
+use remote::{Product, Promises, Remote};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -384,6 +386,14 @@ impl Store {
         }
         // The database counts what it can. Whether text is JSON is for us to say.
         let counted = match &remote {
+            Some((r, p)) if r.product == Product::Mongo => {
+                if check {
+                    r.mongo_fit(t, p, &tests.iter().map(|(.., n, cases)| (n.as_str(), *cases)).collect::<Vec<_>>())
+                        .await?;
+                }
+                tests.clear();
+                vec![]
+            }
             Some((r, _)) if check && !tests.is_empty() => {
                 r.count(t, &tests.iter().map(|(.., n, cases)| (n.as_str(), *cases)).collect::<Vec<_>>()).await?
             }
