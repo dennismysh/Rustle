@@ -13,6 +13,7 @@ pub mod plan;
 pub mod problem;
 pub mod store;
 pub mod syntax;
+pub mod types;
 pub mod why;
 
 use check::{Checked, Schema, Ty};
