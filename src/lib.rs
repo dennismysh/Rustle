@@ -15,6 +15,8 @@ pub mod lsp;
 pub mod mcp;
 pub mod plan;
 pub mod problem;
+#[cfg(not(target_family = "wasm"))]
+pub mod sql;
 pub mod store;
 pub mod syntax;
 pub mod test;

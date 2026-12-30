@@ -1520,9 +1520,11 @@ impl Planner<'_> {
         if !c.risky {
             return merge(&c.e, a, b);
         }
-        // An unknown condition makes the result unknown, not false.
+        // An unknown condition makes the result unknown, not false. An option can't be: whoever asks if it's there has to
+        // get an answer, so the query stops here.
         let (Val::S(x), Val::S(y)) = (a, b) else {
-            return unsupported("an `if` on arithmetic that can overflow, choosing between options or records");
+            let known = self.need(&c, lit(true))?;
+            return merge(&known, a, b);
         };
         let (x, y) = align(x, y, false);
         let null = lit(ScalarValue::try_from(&x.dt)?);
@@ -1659,8 +1661,10 @@ impl Planner<'_> {
             }
             Core::Set(op, a, b) => {
                 let mut sides = vec![];
-                for x in [a, b] {
-                    let (rel, out) = self.coll(x)?;
+                let (mut a, mut b) = (self.coll(a)?, self.coll(b)?);
+                a.0.row.fill(&b.0.row);
+                b.0.row.fill(&a.0.row);
+                for (rel, out) in [a, b] {
                     self.push(rel, out);
                     if self.frames.len() > 2 {
                         // Both sides have to name the enclosing row the same way.
@@ -1683,20 +1687,22 @@ impl Planner<'_> {
                 let how = match op {
                     SetOp::Union => {
                         let (mut left, mut right) = (vec![], vec![]);
-                        let mut names = HashMap::new();
+                        let mut names = vec![];
                         for (x, y) in l.iter().zip(&r) {
                             let n = self.fresh();
                             let dt = common(&x.get_type(a.plan.schema())?, &y.get_type(b.plan.schema())?)?;
                             left.push(cast(x.clone(), dt.clone()).alias(&n));
                             right.push(cast(y.clone(), dt).alias(&n));
-                            names.insert(x.clone(), col(&n));
+                            names.push(col(&n));
                         }
                         let right = LogicalPlanBuilder::from(b.plan).project(right)?.build()?;
                         a.plan = LogicalPlanBuilder::from(a.plan).project(left)?.union_distinct(right)?.build()?;
-                        a.row = a.row.map(&mut |e| rename(e, &names));
+                        // By place: two fields can be one column on the left and still differ on the right.
+                        a.ident = names.split_off(a.link.len());
+                        a.link = names;
+                        let whole = l[a.link.len()..].iter().cloned().zip(a.ident.iter().cloned()).collect();
+                        a.row = a.row.renamed(&mut a.ident.iter().cloned(), &whole);
                         a.row.retype(&a.plan)?;
-                        a.link = a.link.iter().map(|e| rename(e, &names)).collect();
-                        a.ident = l[a.link.len()..].iter().map(|e| rename(e, &names)).collect();
                         return Ok((a, out));
                     }
                     SetOp::Minus => JoinType::LeftAnti,
@@ -1988,6 +1994,26 @@ impl Val {
             }
             Val::Rec(fs) => fs.iter().filter(|x| !x.virt).for_each(|x| x.val.visible_columns(out)),
             _ => {}
+        }
+    }
+    /// The same row with new columns, in the order of `visible_columns`. The others are found in `all`.
+    fn renamed(&self, names: &mut impl Iterator<Item = Expr>, all: &HashMap<Expr, Expr>) -> Val {
+        let mut next = || names.next().expect("a name for each column");
+        match self {
+            Val::S(s) => Val::S(s.with(next())),
+            Val::Array(_) => Val::Array(next()),
+            Val::Opt(is, v) => match &**v {
+                Val::S(s) if simple(is, s) => Val::nullable(s.with(next())),
+                v => Val::Opt(next(), v.renamed(names, all).into()),
+            },
+            Val::Rec(fs) => {
+                let field = |x: &Field| {
+                    let val = if x.virt { x.val.map(&mut |e| rename(e, all)) } else { x.val.renamed(names, all) };
+                    Field { val, ..x.clone() }
+                };
+                Val::Rec(fs.iter().map(field).collect())
+            }
+            v => v.map(&mut |e| rename(e, all)),
         }
     }
     fn has_arrays(&self) -> bool {

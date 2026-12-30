@@ -1,11 +1,18 @@
 //! Runs many queries in one process, for the comparison tests in `tests/differential`.
 //! With `EAGER` set, small tables are treated like large ones.
-//! Each line of input is a JSON object with `src`, `data`, `params` and perhaps `asking`, or `why` with `field` and `at`; each line of output has `rows` or `error`.
+//! Each line of input is a JSON object with `src`, `data`, `params` and perhaps `asking`, or `why` with `field` and `at`,
+//! or else a SQL query to translate as `sql`, with its `schema` and `flavour`; each line of output has `rows` or `error`.
+use rustle_lang::sql::{Flavour, translate};
 use rustle_lang::{Database, Options, compile};
 use std::collections::HashMap;
 use std::io::BufRead;
 
 async fn one(job: &serde_json::Value) -> rustle_lang::error::Result<String> {
+    if let Some(sql) = job["sql"].as_str() {
+        let flavour = Flavour::named(job["flavour"].as_str().unwrap()).unwrap_or(Flavour::Any);
+        let t = translate(job["schema"].as_str().unwrap(), sql, flavour)?;
+        return Ok(serde_json::json!({ "text": t.text, "notes": t.notes }).to_string());
+    }
     let q = compile(job["src"].as_str().unwrap())?;
     let params: HashMap<String, String> = serde_json::from_value(job["params"].clone()).unwrap();
     let memory = job["memory"].as_u64().map(|m| m as usize);

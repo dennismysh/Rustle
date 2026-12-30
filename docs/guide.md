@@ -45,7 +45,7 @@ orders
 | `sort a desc, b` then `take 5` or `first` | a list; `first` gives an option; both need a `sort` before them |
 | `distinct` | each value once |
 | `flatten items as i` | one row per item, with the item in `i` |
-| `a \| union b`, `minus`, `intersect` | sets of the same type |
+| `a \| union b`, `minus`, `intersect` | sets of the same type; a field can be `none` throughout one side of a `union` |
 | `count`, `empty`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)`, `any(c)`, `all(c)` | one value |
 | `scan r = 0 then r + x` | running total over a sorted list; `lag as prev` adds the row before, as an option |
 | `expand reports as depth to 5` | the rows, the rows they lead to, and so on; it ends even on a cycle |

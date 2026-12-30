@@ -203,6 +203,22 @@ impl Schema {
         }
     }
 
+    /// The type of both records together, where a field that is always `none` in one takes its type from the other.
+    pub fn filled(&self, a: &Ty, b: &Ty) -> Option<Ty> {
+        let (Ty::Record(x), Ty::Record(y)) = (a, b) else { return None };
+        let mut out = x.clone();
+        for (n, t) in &mut out.fields {
+            let u = &y.fields.iter().find(|f| f.0 == *n)?.1;
+            match (&*t, u) {
+                (Ty::Option(o), Ty::Option(_)) if **o == Ty::Never => *t = u.clone(),
+                (Ty::Option(_), Ty::Option(o)) if **o == Ty::Never => {}
+                _ if self.same(t, u) => {}
+                _ => return None,
+            }
+        }
+        (x.fields.len() == y.fields.len()).then_some(Ty::Record(out))
+    }
+
     pub fn same(&self, a: &Ty, b: &Ty) -> bool {
         match (a, b) {
             (Ty::Row(x), Ty::Row(y)) if x == y => true,

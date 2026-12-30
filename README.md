@@ -94,6 +94,39 @@ table orders {
 A guess has to hold for all the data before it goes in. A key never repeats, and a reference finds its row or is marked
 `loose`. A comment says where something was guessed, looks odd or was left out. Edit the draft as you like.
 
+## Bring your SQL along
+
+```
+$ cat busy.sql
+SELECT c.name, COUNT(o.id) AS orders, COALESCE(SUM(i.qty * i.price), 0) AS spent
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id
+LEFT JOIN order_items i ON i.order_id = o.id
+WHERE c.city <> 'Boone' GROUP BY c.id
+
+$ rustle from-sql busy.sql --schema examples/shop/schema.rustle
+can't translate `COUNT(o.id)`: the join with `i` makes SQL count its values more than once, which is often a mistake. \
+Write each total as a query of its own, in brackets after SELECT
+```
+
+Here SQL counts an order once for each of its items, which is hardly what was meant. Without that column, or with
+`(SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id)` in its place, it becomes:
+
+```
+customers
+| where city is some && city != some("Boone")
+| select { name, spent: this.orders | flatten items as i | sum(i.qty * i.price), id }
+```
+
+`rustle from-sql` writes one `SELECT` as Rustle. Joins become references where the schema has them, `HAVING` becomes a
+`where`, and what SQL does with NULL is spelled out. `--from postgres`, `mysql` or `sqlite` says whose SQL it is, since
+they sort NULLs and match `LIKE` differently. The result always checks against the schema.
+
+Where it can't mean quite the same, a comment at the top says so: a `sum` of nothing is 0 and not NULL, an id has to come
+in as a parameter, and a key is added where rows would otherwise look the same. What it can't translate it refuses, with
+the reason: window functions, `OFFSET`, recursion, most functions for dates and text, and joins with a query that gives a
+single row of totals.
+
 ## Query a database in place
 
 ```
@@ -466,6 +499,7 @@ values and layout. Where two repairs would mean different things, it offers neit
 | `src/problem.rs` | Errors as data, and finding a repair that works |
 | `src/why.rs` | The rows behind a number, by rewriting the checked query to carry them along |
 | `src/test.rs` | Tests beside a query |
+| `src/sql` | Writing SQL queries as Rustle |
 | `src/types.rs` | Types for other languages |
 | `src/mcp.rs` | The server for AI assistants |
 | `src/editor`, `src/lsp.rs` | Help while a query is being written, and the server that gives it to editors |
@@ -512,6 +546,7 @@ python3 tests/differential/ask.py 50 1             # a stand-in model that slips
 python3 tests/differential/beside.py 400 1         # `rustle test` on right answers, wrong ones and missing fields
 python3 tests/differential/languages.py 200 1      # `rustle types` and real rows, past tsc, mypy and cargo
 python3 tests/differential/editor.py 100 1         # `rustle lsp` at every kind of name in random queries
+python3 tests/differential/from_sql.py 1000 1      # `rustle from-sql`: random SQL against its translation; SERVER= asks Postgres or MySQL
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables

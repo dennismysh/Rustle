@@ -1,9 +1,10 @@
 use rustle_lang::check::Checked;
 use rustle_lang::error::{Error, Result};
+use rustle_lang::sql::{self, Flavour};
 use rustle_lang::types::Language;
 use rustle_lang::{Database, GUIDE, Limits, Model, Options, Problem, Program, lsp, mcp, syntax, write_json};
 use std::collections::HashMap;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,6 +26,9 @@ Rustle: a typed relational query language
   rustle types QUERY.rustle ... --to LANGUAGE
                                          write the types of what these queries give and of their parameters, in
                                          typescript, python or rust
+  rustle from-sql QUERY.sql --schema FILE [--from DATABASE]
+                                         write a SQL query as Rustle, with a note wherever it differs; DATABASE is
+                                         postgres, mysql or sqlite, and `-` reads the SQL from standard input
   rustle metrics --schema FILE           list the metrics a schema defines, one JSON object each
   rustle guide                           print a short guide to the language, for people and AI assistants
   rustle lsp [--schema FILE]             help a code editor over the Language Server Protocol; it finds the schema beside
@@ -230,6 +234,42 @@ async fn tests(queries: Queries) -> std::result::Result<(), Box<Problem>> {
     Ok(())
 }
 
+/// Prints a SQL query as Rustle.
+fn from_sql(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let (mut query, mut schema, mut flavour) = (None, None, Flavour::Any);
+    while let Some(a) = args.next() {
+        let (name, value) = match a.split_once('=') {
+            Some((n, v)) if a.starts_with("--") => (n.to_string(), Some(v.to_string())),
+            _ => (a, None),
+        };
+        let mut value =
+            || value.clone().or_else(|| args.next()).ok_or_else(|| usage(format!("`{name}` needs a value")));
+        match name.as_str() {
+            "--schema" => schema = Some(PathBuf::from(value()?)),
+            "--from" => {
+                let v = value()?;
+                flavour = Flavour::named(&v)
+                    .ok_or_else(|| usage(format!("`--from` is postgres, mysql or sqlite, and not `{v}`")))?;
+            }
+            n if n.starts_with("--") => return Err(usage("`from-sql` only takes `--schema` and `--from`")),
+            _ if query.is_some() => return Err(usage("give one SQL file at a time")),
+            _ => query = Some(name),
+        }
+    }
+    let sql = match query.as_deref() {
+        None => return Err(usage("which SQL? Give a file, or `-` to read it from standard input")),
+        Some("-") => {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s).map_err(|e| usage(format!("can't read standard input: {e}")))?;
+            s
+        }
+        Some(f) => read(Path::new(f))?,
+    };
+    let schema = schema.ok_or_else(|| usage("which schema? Give it with `--schema`; `rustle init` drafts one"))?;
+    print!("{}", sql::translate(&read(&schema)?, &sql, flavour)?);
+    Ok(())
+}
+
 async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     let mut args = args.into_iter();
     let command = args.next().unwrap_or("--help".into());
@@ -246,6 +286,9 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
         };
         let well = lsp::serve(std::io::BufReader::new(std::io::stdin()), std::io::stdout(), schema);
         std::process::exit(if well { 0 } else { 1 });
+    }
+    if command == "from-sql" {
+        return Ok(from_sql(args)?);
     }
     if command == "guide" {
         print!("{GUIDE}");
