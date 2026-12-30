@@ -1,5 +1,6 @@
+use rustle_lang::check::Checked;
 use rustle_lang::error::{Error, Result};
-use rustle_lang::{Database, GUIDE, Limits, Options, Problem, Program, mcp, write_json};
+use rustle_lang::{Database, GUIDE, Limits, Model, Options, Problem, Program, mcp, syntax, write_json};
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,9 @@ Rustle: a typed relational query language
                                          show the rows behind a number in the result: which field it is in, and
                                          values that pick its row, as in `why sales.rustle total month=2026-01-01`
   rustle init --data PLACE               draft a schema for the tables there, to save as a .rustle file
+  rustle ask SCHEMA.rustle [TABLE] [options]
+                                         have a model answer the questions a schema asks about rows, and save the
+                                         answers as a table; without `--model`, only count what there is to ask
   rustle metrics --schema FILE           list the metrics a schema defines, one JSON object each
   rustle guide                           print a short guide to the language, for people and AI assistants
   rustle mcp [options]                   serve the tables to an AI assistant over MCP, on standard input and output
@@ -32,6 +36,10 @@ Rustle: a typed relational query language
                       `mcp` starts with 30s, 10GB and 4GB of memory for each query; `none` lifts a limit
   --show N          for `why`: how many rows to show of each total (default: 20)
   --json            for `why`: print one JSON object
+  --model COMMAND   for `ask`: what asks the model; it gets a question, a row and the JSON Schema of the answer as JSON
+                    on standard input, and prints the answer as JSON
+  --at-most N       for `ask`: how many questions to ask at most (needed if there are more than 1000)
+  --at-once N       for `ask`: how many to ask at the same time (default: 4)
   --json-errors     print a mistake as JSON, with its place and a suggested fix
   --no-check        skip checking keys, references and missing values
   --embed COMMAND   turn text given for a `Vector` parameter into one: the command gets the text on standard input
@@ -111,6 +119,32 @@ fn fail(p: &Problem) -> ! {
     std::process::exit(1)
 }
 
+/// Has a model answer the questions of a schema, one table after another, since one can build on another.
+async fn answers(db: &Database, checked: &Checked, table: Option<&str>, model: Option<Model>) -> Result<()> {
+    let asks: Vec<_> = checked.asks.iter().filter(|a| table.is_none_or(|t| a.table == t)).collect();
+    if asks.is_empty() {
+        let m = table.map_or("this schema asks nothing".into(), |t| format!("this schema asks nothing for `{t}`"));
+        return Err(Error::Usage(format!("{m}; a question looks like `ask moods \"…\" = reviews | select {{ … }}`")));
+    }
+    let mut failures = vec![];
+    for a in asks {
+        let done = db.ask(checked, a, model.as_ref()).await?;
+        println!("{done}");
+        if model.is_none()
+            && let Some(q) = &done.example
+        {
+            println!("  the next question: {q}");
+        }
+        failures.extend(done.failure);
+    }
+    match failures.first() {
+        Some(m) => {
+            Err(Error::Usage(format!("some questions have no usable answer; run this again to retry them: {m}")))
+        }
+        None => Ok(()),
+    }
+}
+
 async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     let mut args = args.into_iter();
     let command = args.next().unwrap_or("--help".into());
@@ -122,14 +156,15 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
         print!("{GUIDE}");
         return Ok(());
     }
-    if !matches!(command.as_str(), "run" | "check" | "explain" | "init" | "mcp" | "metrics" | "why") {
+    if !matches!(command.as_str(), "run" | "check" | "explain" | "init" | "mcp" | "metrics" | "why" | "ask") {
         return Err(usage(format!("unknown command `{command}`")).into());
     }
     let (mut query, mut schema, mut data): (Option<PathBuf>, Option<PathBuf>, Vec<PathBuf>) = (None, None, vec![]);
     let (mut options, mut check) = (Options::default(), true);
     let mut embed = None;
     let (mut params, mut asking) = (HashMap::new(), HashMap::new());
-    let why = command == "why";
+    let (why, ask) = (command == "why", command == "ask");
+    let (mut table, mut model, mut at_most, mut at_once) = (None, None, None, 4);
     let (mut field, mut at, mut show, mut as_json) = (None, vec![], 20, false);
     if command == "mcp" {
         options.memory = Some(4 << 30);
@@ -143,6 +178,12 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
                     at.push((n.to_string(), v.to_string()));
                 } else if field.replace(a).is_some() {
                     return Err(usage("ask about one field at a time").into());
+                }
+                continue;
+            }
+            if ask && query.is_some() {
+                if table.replace(a).is_some() {
+                    return Err(usage("ask for one table at a time, or for all").into());
                 }
                 continue;
             }
@@ -180,6 +221,14 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
             "threads" => {
                 let n = v.parse().ok().filter(|n| *n > 0);
                 options.threads = Some(n.ok_or_else(|| usage("`--threads` needs a number above zero"))?);
+            }
+            "model" if ask => model = Some(v),
+            "at-most" if ask => {
+                at_most = Some(v.parse().map_err(|_| usage("`--at-most` needs a whole number"))?);
+            }
+            "at-once" if ask => {
+                let n = v.parse().ok().filter(|n| *n > 0);
+                at_once = n.ok_or_else(|| usage("`--at-once` needs a number above zero"))?;
             }
             "show" if why => show = v.parse().map_err(|_| usage("`--show` needs a whole number"))?,
             who if who.contains('.') => {
@@ -230,7 +279,12 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
         return Ok(mcp::serve(db, schema).await?);
     }
     let query = query.ok_or_else(|| usage("which query?"))?;
-    let checked = Program::new(&schema.unwrap_or_default(), &read(&query)?).compile()?;
+    let (schema, mut text) = (schema.unwrap_or_default(), read(&query)?);
+    // A schema has no query of its own.
+    if ask && syntax::parse(&text).is_ok_and(|p| p.main.is_none()) {
+        text += "\n1";
+    }
+    let checked = Program::new(&schema, &text).compile()?;
     if command == "check" {
         println!("{}", checked.ty);
         return Ok(());
@@ -241,6 +295,13 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     db.asking = asking;
     db.embed = embed;
     watch(&db);
+    if ask {
+        if !params.is_empty() || !db.asking.is_empty() {
+            return Err(usage("`ask` takes no parameters, and nobody to ask for: the answers are for everyone").into());
+        }
+        let model = model.map(|command| Model { command, at_most, at_once });
+        return Ok(answers(&db, &checked, table.as_deref(), model).await?);
+    }
     if why {
         let answer = db.why(&checked, &params, field.as_deref(), &at, show).await?;
         if as_json {

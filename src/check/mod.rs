@@ -1,9 +1,11 @@
 //! Name resolution, types and key tracking. Turns a parsed program into core.
+mod ask;
 mod repeat;
 mod rules;
 mod schema;
 mod types;
 
+pub use ask::Ask;
 pub use rules::{Rules, needs};
 pub use schema::{Schema, Table};
 pub use types::{Coll, Fields, Record, Ty};
@@ -26,6 +28,7 @@ pub struct Checked {
     /// What has to be known about whoever is asking, by names such as `user.region`.
     pub asking: Vec<(String, Ty)>,
     pub rules: Rules,
+    pub asks: Vec<Ask>,
 }
 
 /// A metric that was checked. It gives one plain value for any rows of its table.
@@ -85,6 +88,7 @@ pub fn check(d: &Program) -> Result<Checked> {
     let schema = Schema::new(d)?;
     let asking = rules::asking(d, &schema)?;
     let rules = rules::check(d, &schema, &asking)?;
+    let asks = ask::check(d, &schema, &rules)?;
     let mut c = Checker::new(d, schema, asking);
     let mut params = vec![];
     for p in &d.params {
@@ -106,7 +110,8 @@ pub fn check(d: &Program) -> Result<Checked> {
     c.read.clear();
     let Some(main) = &d.main else { return err(Pos::default(), "there is no query here, only definitions") };
     let (ty, main, _) = c.expr(main, &[])?;
-    Ok(Checked { schema: c.schema, params, ty, main, metrics: c.metrics, asking: rules::hidden(&c.asking), rules })
+    let asking = rules::hidden(&c.asking);
+    Ok(Checked { schema: c.schema, params, ty, main, metrics: c.metrics, asking, rules, asks })
 }
 
 impl<'a> Checker<'a> {

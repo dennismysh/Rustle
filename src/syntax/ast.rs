@@ -201,6 +201,17 @@ pub struct Asking {
     pub fields: Vec<(String, TypeExpr)>,
 }
 
+/// Something to ask a model about each row, such as `ask moods "How does the writer feel?" = reviews | select { … }`.
+#[derive(Clone, Debug)]
+pub struct Ask {
+    pub pos: Pos,
+    /// The table that holds the answers.
+    pub table: String,
+    pub question: String,
+    /// What the model is shown, with the key of the answer beside it.
+    pub rows: Expr,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub enums: Vec<(String, Vec<String>)>,
@@ -211,6 +222,7 @@ pub struct Program {
     pub metrics: Vec<Metric>,
     pub asking: Option<Asking>,
     pub rules: Vec<Rule>,
+    pub asks: Vec<Ask>,
     pub main: Option<Expr>,
 }
 

@@ -11,6 +11,8 @@ pub struct Table {
     pub from: Option<String>,
     /// Fields whose stored column has another name, and that name.
     pub columns: Vec<(String, String)>,
+    /// Its rows are a model's answers, which `rustle ask` saves.
+    pub asked: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -46,6 +48,7 @@ impl Schema {
                 many: t.many.clone(),
                 from: t.from.clone(),
                 columns: t.columns.clone(),
+                asked: d.asks.iter().any(|a| a.table == t.name),
             });
         }
         for (i, t) in d.tables.iter().enumerate() {

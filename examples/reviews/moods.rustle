@@ -1,0 +1,4 @@
+moods
+| where mood == angry
+| select { review.title, refund, product }
+| sort title
