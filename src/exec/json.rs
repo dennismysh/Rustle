@@ -210,7 +210,7 @@ fn number(s: &str) -> Option<(bool, String, i64)> {
 }
 
 /// A number in units of the last of `places` digits after the point. A tie goes to the even digit.
-fn scaled(s: &str, places: u8, round: bool) -> Option<i128> {
+pub(super) fn scaled(s: &str, places: u8, round: bool) -> Option<i128> {
     let (neg, digits, power) = number(s)?;
     let shift = power + places as i64;
     if digits.len() as i64 + shift > 38 {
@@ -238,7 +238,7 @@ fn number_text(s: &str) -> Option<Cow<'_, str>> {
 }
 
 /// An instant with `Z` or a distance from it, such as `+02:00`.
-fn instant(s: &str) -> Option<i64> {
+pub(super) fn instant(s: &str) -> Option<i64> {
     if let Some(t) = parse_instant(s) {
         return Some(t);
     }

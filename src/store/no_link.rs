@@ -23,6 +23,10 @@ impl Link {
         Err(Error::Unsupported("connecting to a database from a web page".into()))
     }
 
+    pub async fn postgres(&mut self, _: &'static str) -> std::result::Result<(), Fault> {
+        match *self {}
+    }
+
     pub async fn read(
         &mut self,
         _: String,

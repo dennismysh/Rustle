@@ -152,8 +152,8 @@ impl<'a> Finder<'a> {
             Core::Scan(x, s, acc, _, a, e) => self.over(x, &[*s, *acc], [&**a, &**e]),
             Core::Fold(_, x, s, e) => self.over(x, &[*s], e.iter().map(|e| &**e)),
             Core::Expand(x) => self.over(&x.start, &[x.row], [&x.step].into_iter().chain(&x.limit)),
-            Core::Distinct(x) | Core::First(x) | Core::Lag(x, _) => self.source(x),
-            Core::Set(_, a, b) | Core::Take(a, b) => self.source(a).times(self.source(b)),
+            Core::Distinct(x) | Core::First(x) | Core::Lag(x, _) | Core::Number(x, ..) => self.source(x),
+            Core::Set(_, a, b) | Core::Take(a, b) | Core::Skip(a, b) => self.source(a).times(self.source(b)),
         };
         (s, None)
     }
@@ -183,6 +183,8 @@ impl<'a> Finder<'a> {
             | Core::Scan(x, ..)
             | Core::Distinct(x)
             | Core::Take(x, _)
+            | Core::Skip(x, _)
+            | Core::Number(x, ..)
             | Core::Lag(x, _)
             | Core::Set(_, x, _) => self.owned(x),
             Core::Let(s, x, body) => {

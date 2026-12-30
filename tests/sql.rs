@@ -157,12 +157,14 @@ fn what_it_refuses() {
         ("SELECT id FROM orders o JOIN customers c ON c.id = o.customer", "several tables"),
         ("SELECT id FROM orders WHERE status = 'paid'", "Status has no such case; it has Placed, Paid"),
         ("SELECT id FROM orders WHERE placed > 5", "can't be compared"),
-        ("SELECT id, RANK() OVER (ORDER BY placed) FROM orders", "no window functions"),
-        ("SELECT id FROM orders ORDER BY id LIMIT 5 OFFSET 5", "no OFFSET"),
+        ("SELECT id, DENSE_RANK() OVER (ORDER BY placed) FROM orders", "Rustle has `number`, `rank`, `lag`"),
+        ("SELECT id FROM orders WHERE ROW_NUMBER() OVER (ORDER BY id) < 3", "can only stand in SELECT and ORDER BY"),
+        ("SELECT id FROM orders ORDER BY id LIMIT 5 OFFSET 2 + 3", "has to be written out"),
+        ("SELECT id FROM customers WHERE name LIKE 'a\\'", "nothing follows the character that escapes"),
+        ("SELECT id, SUBSTRING(name, 0, 3) FROM customers", "as a number from 1"),
         ("SELECT id FROM orders UNION ALL SELECT id FROM payments", "those don't mix"),
         ("SELECT id, COALESCE(customer, 0) FROM orders", "an id can't be written out"),
         ("SELECT status, placed FROM orders GROUP BY status", "neither in GROUP BY nor inside a total"),
-        ("SELECT id FROM customers WHERE name LIKE 'a_c'", "only patterns with `%` at the ends"),
         ("SELEC id FROM orders", "can't read this SQL"),
         ("SELECT id FROM orders; SELECT id FROM customers", "one SQL query at a time"),
     ] {
@@ -203,4 +205,79 @@ fn what_real_queries_brought_up() {
     assert!(text.contains("| distinct"), "{text}");
     let sql = "SELECT id FROM orders UNION SELECT qty FROM order_items";
     assert!(refused(sql).contains("those don't mix"));
+}
+
+#[test]
+fn pages_and_patterns() {
+    let sql = "SELECT id FROM orders ORDER BY id LIMIT 5 OFFSET 10";
+    assert_eq!(plain(sql), "orders | select { id } | sort id | skip 10 | take 5");
+    assert_eq!(plain("SELECT id FROM orders ORDER BY id OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY"), plain(sql));
+    assert!(to(Flavour::MySql, "SELECT id FROM orders ORDER BY id LIMIT 10, 5").0.contains("| skip 10\n| take 5"));
+    assert!(to(Flavour::Sqlite, "SELECT id FROM orders ORDER BY id LIMIT -1 OFFSET 10").0.ends_with("| skip 10"));
+    let of = |f, p: &str| to(f, &format!("SELECT id FROM customers WHERE name LIKE {p}")).0;
+    assert!(of(Flavour::Postgres, "'a_c%'").contains("where like(name, \"a_c%\")"));
+    assert!(of(Flavour::Postgres, "'%10\\%'").contains("where ends_with(name, \"10%\")"));
+    assert!(of(Flavour::Postgres, "'%10\\%_'").contains("where like(name, \"%10\\%_\")"));
+    assert!(of(Flavour::Postgres, "'a!_c%' ESCAPE '!'").contains("where starts_with(name, \"a_c\")"));
+    // SQLite has no escape of its own, and the backslash is one in Rustle.
+    assert!(of(Flavour::Sqlite, "'A\\_'").contains("where like(lower(name), \"a\\\\_\")"));
+}
+
+#[test]
+fn parts_of_dates_and_texts() {
+    let of = |x: &str| to(Flavour::Postgres, &format!("SELECT id, {x} AS x FROM orders")).0;
+    assert!(of("EXTRACT(MONTH FROM placed)").contains("x: int(substring(text(placed), 6, 2))"));
+    assert!(of("EXTRACT(YEAR FROM placed)").contains("x: year(placed)"));
+    assert!(of("to_char(placed, 'YYYY-MM-DD')").contains("x: substring(text(placed), 1, 10)"));
+    let sql = "SELECT id, SUBSTRING(name FROM 2 FOR 3) AS part, LENGTH(name) AS n, CAST(name AS INT) AS i, \
+               CAST(name AS DECIMAL(9, 2)) AS d FROM customers";
+    let text = noted(Flavour::Postgres, sql, "Postgres stops there");
+    for part in ["part: substring(name, 2, 3)", "n: length(name)", "i: int(name)", "d: decimal(name, 2)"] {
+        assert!(text.contains(part), "{text}");
+    }
+    let sql = "SELECT id FROM orders WHERE strftime('%Y', placed) = '2026'";
+    assert!(to(Flavour::Sqlite, sql).0.contains("where year(placed) == @2026-01-01"));
+    let sql = "SELECT id FROM customers WHERE name > 12";
+    assert!(noted(Flavour::Sqlite, sql, "as two texts").contains("where name > \"12\""));
+    assert!(refused(sql).contains("can't be compared"));
+    assert_eq!(plain("SELECT sku FROM products WHERE CHAR_LENGTH(sku) > '3'").matches("length(sku) > 3").count(), 1);
+}
+
+#[test]
+fn over() {
+    let sql = "SELECT id, ROW_NUMBER() OVER (PARTITION BY customer ORDER BY placed DESC) AS n FROM orders";
+    assert_eq!(
+        plain(sql),
+        "orders | group customer as part | flatten (rows | sort placed desc | number as n) as row | select { row.id, row.n }"
+    );
+    // Those with the same groups go together, and one that needs no groups comes last.
+    let sql = "SELECT id, RANK() OVER (ORDER BY placed) AS r, COUNT(*) OVER (PARTITION BY customer) AS n, \
+               LAG(placed) OVER (PARTITION BY customer ORDER BY placed) AS was FROM orders";
+    assert_eq!(
+        plain(sql),
+        "orders | group customer as part | with n = (rows | count) | flatten (rows | sort placed | lag as was) as row \
+         | sort row.placed | rank as r | select { row.id, r, n, was: row.was?.placed }"
+    );
+    let sql = "SELECT category, RANK() OVER (ORDER BY COUNT(*) DESC) AS r FROM products GROUP BY category";
+    assert_eq!(plain(sql), "products | group category | sort (rows | count) desc | rank as r | select { category, r }");
+    let sql = "SELECT id, SUM(amount) OVER (ORDER BY id) AS so_far FROM payments";
+    let text = noted(Flavour::Any, sql, "each have their own running total");
+    assert!(text.contains("| scan so_far = 0.0 then so_far + amount"), "{text}");
+    // A set again, where one is needed.
+    let sql = "SELECT DISTINCT ROW_NUMBER() OVER (ORDER BY id) AS n FROM orders";
+    assert_eq!(plain(sql), "orders | sort id | number as n | select { n } | distinct");
+    let sql = "SELECT id, city, ROW_NUMBER() OVER (PARTITION BY city ORDER BY id) AS n, \
+               (SELECT COUNT(*) FROM customers d WHERE d.city = c.city) AS m FROM customers c";
+    assert!(refused(sql).contains("regroups the rows"));
+}
+
+#[test]
+fn a_query_in_brackets_that_may_give_several_rows() {
+    let sql = "SELECT id FROM customers WHERE city = (SELECT city FROM customers WHERE name = 'Bo')";
+    let text = noted(Flavour::Any, sql, "any of them will do");
+    assert!(text.contains("(customers | where name == \"Bo\" | any("), "{text}");
+    let sql = "SELECT sku FROM products WHERE category = (SELECT category FROM products GROUP BY category ORDER BY COUNT(*) DESC LIMIT 1)";
+    assert!(plain(sql).contains("| sort (rows | count) desc | take 1 | select { category } | first)?.category"));
+    let sql = "SELECT status, COUNT(*) AS n FROM (SELECT * FROM orders ORDER BY placed DESC LIMIT 9) o GROUP BY status";
+    assert!(plain(sql).contains("| take 9 | distinct) | group status"));
 }

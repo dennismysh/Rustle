@@ -156,8 +156,8 @@ they sort NULLs and match `LIKE` differently. The result always checks against t
 
 Where it can't mean quite the same, a comment at the top says so: a `sum` of nothing is 0 and not NULL, an id has to come
 in as a parameter, and a key is added where rows would otherwise look the same. What it can't translate it refuses, with
-the reason: window functions, `OFFSET`, recursion, most functions for dates and text, and joins with a query that gives a
-single row of totals.
+the reason: recursion, `DENSE_RANK` and moving averages, less common functions for dates and text, and joins with a query
+that gives a single row of totals. `ROW_NUMBER`, `RANK`, `LAG`, `LEAD`, running sums and totals with `OVER` do work.
 
 ## Query a database in place
 

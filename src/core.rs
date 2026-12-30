@@ -51,6 +51,9 @@ pub enum Core {
     Set(SetOp, Box<Core>, Box<Core>),
     Sort(Box<Core>, Slot, Vec<(Core, bool)>),
     Take(Box<Core>, Box<Core>),
+    Skip(Box<Core>, Box<Core>),
+    /// Adds each row's place in the list. The flag is set if rows that sort alike share one.
+    Number(Box<Core>, String, bool),
     First(Box<Core>),
     /// List, row, accumulator, field name, start, step.
     Scan(Box<Core>, Slot, Slot, String, Box<Core>, Box<Core>),
@@ -100,6 +103,17 @@ pub enum Func {
     Lower,
     Upper,
     Trim,
+    /// The day of a moment, in UTC.
+    Date,
+    /// Characters in a text.
+    Length,
+    /// Part of a text, from a character on, counting from 1.
+    Substring,
+    /// Whether a text has a form such as `a%b_`.
+    Like,
+    /// What a text says, `none` if it says something else.
+    Read(Read),
+    Text,
     Contains,
     StartsWith,
     EndsWith,

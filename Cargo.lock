@@ -2764,6 +2764,7 @@ dependencies = [
  "datafusion",
  "futures",
  "hashbrown 0.17.2",
+ "memchr",
  "mimalloc",
  "rmcp",
  "serde_json",

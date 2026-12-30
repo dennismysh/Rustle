@@ -287,7 +287,15 @@ fn repair(
 }
 
 const AGGREGATES: [&str; 9] = ["count", "empty", "sum", "min", "max", "avg", "any", "all", "first"];
-const FUNCTIONS: [&str; 12] = [
+const FUNCTIONS: [&str; 20] = [
+    "date",
+    "instant",
+    "int",
+    "decimal",
+    "text",
+    "length",
+    "substring",
+    "like",
     "near",
     "mentions",
     "divide",
@@ -724,14 +732,16 @@ fn help(text: &str, at: usize, start: usize, m: &str) -> Option<String> {
                 "there is no join; follow a reference, as in `customer.name`, or a `many` field, as in `this.items`"
             }
             "case" | "when" => "write `if a then b else c`, or `match status { Paid => …, Placed => … }`",
-            "like" | "ilike" => "use `contains(text, part)`, `starts_with(text, part)` or `ends_with(text, part)`",
+            "like" | "ilike" => "use `like(text, \"a%b\")`, or `contains`, `starts_with` or `ends_with`",
             "exists" => "ask if a set has rows with `!(items | empty)`, or `items | any(qty > 1)`",
             "over" | "partition" | "row_number" | "rank" => {
                 "nest the rows instead: `group k | select { k, top: rows | sort x desc | take 3 }`; \
-                 `scan` keeps a running total and `lag as prev` reaches the row before"
+                 `rank as r` and `number as n` add places to a sorted list, `scan` keeps a running total and `lag as prev` reaches the row before"
             }
-            "cast" => "types never need a cast; an Int works wherever a Decimal is expected",
-            "offset" => "there is no offset; keep the last key and use `where id > last`",
+            "cast" => {
+                "an Int works wherever a Decimal is expected; `int(text)` and `decimal(text, 2)` read a number, `text(number)` writes one"
+            }
+            "offset" => "write `sort id | skip 20 | take 10`; `where id > last` is faster for far pages",
             _ => continue,
         };
         return Some(h.into());

@@ -3,7 +3,7 @@ use super::from::{From, Keys};
 use super::*;
 use sqlparser::ast::{
     Distinct, GroupByExpr, JoinOperator, LimitClause, OrderBy, OrderByKind, OrderBySort, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableFactor, Value as Lit,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableFactor, UnaryOperator, Value as Lit,
 };
 
 /// A field of the result.
@@ -12,11 +12,25 @@ struct Item {
     value: Value,
 }
 
-struct Sort {
-    text: String,
-    ty: Ty,
-    desc: bool,
-    nulls_first: Option<bool>,
+/// `LIMIT` and `OFFSET`.
+#[derive(Clone, Copy)]
+pub struct Page {
+    skip: u64,
+    take: Option<u64>,
+}
+
+impl Page {
+    fn stages(&self) -> impl Iterator<Item = String> {
+        let skip = (self.skip > 0).then(|| format!("skip {}", self.skip));
+        skip.into_iter().chain(self.take.map(|n| format!("take {n}")))
+    }
+}
+
+pub struct Sort {
+    pub text: String,
+    pub ty: Ty,
+    pub desc: bool,
+    pub nulls_first: Option<bool>,
 }
 
 fn number(e: &Expr) -> Option<u64> {
@@ -94,38 +108,48 @@ impl Writer<'_> {
         }
     }
 
-    fn limit(&mut self, q: &Query) -> Result<Option<u64>> {
+    fn limit(&mut self, q: &Query) -> Result<Option<Page>> {
         let written = |e: &Expr| match number(e) {
             Some(n) => Ok(n),
-            None => cant(e, "how many rows to take has to be written out"),
+            None => cant(e, "how many rows to take or to leave out has to be written out"),
         };
-        let skip = "Rustle has no OFFSET. To go on from a page, ask for the rows after its last one: `where id > last`";
+        let (mut skip, mut take) = match &q.limit_clause {
+            None => (0, None),
+            Some(LimitClause::LimitOffset { limit, offset, limit_by }) if limit_by.is_empty() => (
+                offset.as_ref().map_or(Ok(0), |o| written(&o.value))?,
+                match limit {
+                    // SQLite needs a LIMIT before an OFFSET, and takes any negative number as none.
+                    Some(Expr::UnaryOp { op: UnaryOperator::Minus, expr })
+                        if self.flavour == Flavour::Sqlite && number(expr).is_some() =>
+                    {
+                        None
+                    }
+                    l => l.as_ref().map(written).transpose()?,
+                },
+            ),
+            Some(LimitClause::OffsetCommaLimit { offset, limit }) => (written(offset)?, Some(written(limit)?)),
+            Some(l) => return cant(l, "Rustle has no LIMIT BY"),
+        };
         if let Some(f) = &q.fetch {
-            return match &f.quantity {
-                Some(e) if !f.percent && !f.with_ties => written(e).map(Some),
-                _ => cant(f, "how many rows to take has to be written out"),
+            take = match &f.quantity {
+                None => Some(1),
+                Some(e) if !f.percent && !f.with_ties => Some(written(e)?),
+                _ => return cant(f, "how many rows to take has to be written out"),
             };
         }
-        match &q.limit_clause {
-            None => Ok(None),
-            Some(LimitClause::LimitOffset { limit, offset, limit_by }) if limit_by.is_empty() => {
-                if offset.as_ref().is_some_and(|o| number(&o.value) != Some(0)) {
-                    return cant(offset.as_ref().unwrap(), skip);
-                }
-                limit.as_ref().map(written).transpose()
-            }
-            Some(LimitClause::OffsetCommaLimit { offset, limit }) if number(offset) == Some(0) => {
-                written(limit).map(Some)
-            }
-            Some(l) => cant(l, skip),
+        // MySQL has no way to leave out the limit, so people write the largest number there is.
+        if take.is_some_and(|n| n > i64::MAX as u64) {
+            take = None;
         }
+        skip = skip.min(i64::MAX as u64);
+        Ok((skip > 0 || take.is_some()).then_some(Page { skip, take }))
     }
 
     /// Adds the order and the limit.
-    fn end(&mut self, out: &mut Output, mut sorts: Vec<Sort>, limit: Option<u64>) -> Result<()> {
+    fn end(&mut self, out: &mut Output, mut sorts: Vec<Sort>, limit: Option<Page>) -> Result<()> {
         if out.single {
             return match limit {
-                Some(0) => cant("LIMIT 0", "it gives nothing"),
+                Some(p) if p.skip > 0 || p.take == Some(0) => cant("LIMIT", "it leaves out the only row there is"),
                 _ => Ok(()),
             };
         }
@@ -139,13 +163,12 @@ impl Writer<'_> {
         if let Some(s) = self.sort(&sorts)? {
             out.stages.push(s);
         }
-        if let Some(n) = limit {
-            out.stages.push(format!("take {n}"));
-        }
+        out.stages.extend(limit.iter().flat_map(Page::stages));
+        out.list |= limit.is_some();
         Ok(())
     }
 
-    fn sort(&mut self, sorts: &[Sort]) -> Result<Option<String>> {
+    pub fn sort(&mut self, sorts: &[Sort]) -> Result<Option<String>> {
         let mut all: Vec<String> = vec![];
         for s in sorts {
             let optional = matches!(s.ty, Ty::Option(_));
@@ -190,11 +213,13 @@ impl Writer<'_> {
     /// `UNION` and the like.
     fn sets(&mut self, e: &SetExpr, alone: bool, like: Option<&Like>) -> Result<Output> {
         let SetExpr::SetOperation { left, op, set_quantifier, right } = e else {
-            return match e {
-                SetExpr::Select(s) => self.select(s, None, None, alone, like),
-                SetExpr::Query(q) => self.query(q, alone, like),
-                _ => cant(e, "only SELECT can stand here"),
+            let mut out = match e {
+                SetExpr::Select(s) => self.select(s, None, None, alone, like)?,
+                SetExpr::Query(q) => self.query(q, alone, like)?,
+                _ => return cant(e, "only SELECT can stand here"),
             };
+            out.unlist();
+            return Ok(out);
         };
         let word = match op {
             SetOperator::Union => "union",
@@ -215,7 +240,7 @@ impl Writer<'_> {
         let mut stages = a.stages;
         stages.push(joined(word, &b.stages));
         let key = (0..columns.len()).collect();
-        Ok(Output { stages, columns, known_as: a.known_as, key, single: false })
+        Ok(Output { stages, columns, known_as: a.known_as, key, single: false, list: false })
     }
 
     /// Writes two queries, again if a column can be missing in one of them only.
@@ -402,7 +427,17 @@ impl Writer<'_> {
             || s.having.is_some()
             || !matches!(&s.group_by, GroupByExpr::Expressions(g, _) if g.is_empty())
         {
-            return cant(q, "only one total, or the first row of a sorted query, can stand for one value");
+            let first = matches!(self.limit(q)?, Some(Page { take: Some(1), .. })) && q.order_by.is_some();
+            if !first {
+                return cant(q, "only one total, or the first row of a sorted query, can stand for one value");
+            }
+            self.inner += 1;
+            let out = self.query(q, false, None);
+            self.inner -= 1;
+            let out = out?;
+            let (name, ty) = out.columns[0].clone();
+            let ty = if matches!(ty, Ty::Option(_)) { ty } else { ty.opt() };
+            return Ok(Value::atom(format!("({} | first)?.{name}", out.line()), ty));
         }
         if s.from.is_empty() {
             return self.value(e);
@@ -442,9 +477,12 @@ impl Writer<'_> {
         let (text, mut stages) = self.close(f);
         let (v, sort) = v?;
         match (sort, limit?) {
-            (Some(sort), Some(1)) => stages.push(sort),
+            (Some(sort), Some(Page { skip, take: Some(1) })) => {
+                stages.push(sort);
+                stages.extend(Page { skip, take: None }.stages());
+            }
             _ if keyed => stages.push("sort 1".into()),
-            _ => return cant(q, "it can give several rows. Ask for a total, or sort it and add LIMIT 1"),
+            _ => return cant(q, value::SEVERAL),
         }
         let set = std::iter::once(text).chain(stages).collect::<Vec<_>>().join(" | ");
         let field = short(&word(&called), &v);
@@ -532,7 +570,7 @@ impl Writer<'_> {
         &mut self,
         s: &Select,
         by: Option<&OrderBy>,
-        limit: Option<u64>,
+        limit: Option<Page>,
         alone: bool,
         like: Option<&Like>,
     ) -> Result<Output> {
@@ -555,16 +593,21 @@ impl Writer<'_> {
                 );
             }
         };
-        if !grouped(self, s)
+        if over::selected(s).is_empty()
+            && !grouped(self, s)
             && let Some((inner, without)) = self.halves(s)?
         {
             return self.either(s, inner, without, by, limit, alone && !distinct, like);
         }
         let f = self.from(s)?;
         let made = self.fields(s, &f, by, limit, alone && !distinct, distinct, like);
+        let regrouped = self.scope().regrouped;
         let (text, _) = self.close(From { text: f.text.clone(), stages: vec![], keys: vec![] });
         let name = text[f.text.len() - 1..].to_string();
         let mut out = made?;
+        if regrouped && !name.is_empty() {
+            return cant(s, "a query inside this one looks at its row, and OVER (PARTITION BY …) regroups the rows");
+        }
         for x in &mut out.stages {
             *x = x.replace(NAME, &name);
         }
@@ -639,7 +682,7 @@ impl Writer<'_> {
         mut inner: Select,
         mut without: Select,
         by: Option<&OrderBy>,
-        limit: Option<u64>,
+        limit: Option<Page>,
         alone: bool,
         like: Option<&Like>,
     ) -> Result<Output> {
@@ -681,7 +724,7 @@ impl Writer<'_> {
         );
         let mut stages = a.stages;
         stages.push(joined("union", &b.stages));
-        let mut out = Output { stages, columns, known_as: a.known_as, key, single: false };
+        let mut out = Output { stages, columns, known_as: a.known_as, key, single: false, list: false };
         let mut sorts = vec![];
         for (e, desc, nulls_first) in order(by)? {
             let same = |p: &SelectItem| match p {
@@ -713,7 +756,7 @@ impl Writer<'_> {
         s: &Select,
         f: &From,
         by: Option<&OrderBy>,
-        limit: Option<u64>,
+        limit: Option<Page>,
         alone: bool,
         distinct: bool,
         like: Option<&Like>,
@@ -824,6 +867,7 @@ impl Writer<'_> {
                 }
             }
         }
+        self.windows(&items, &orders, &mut stages)?;
         if !totals || (!single && keys.is_empty()) {
             if let Some(h) = s.having.as_ref().filter(|_| !totals) {
                 return cant(h, "HAVING without GROUP BY");
@@ -934,7 +978,7 @@ impl Writer<'_> {
         let all: Vec<_> = fields.iter().map(|f| short(&f.name, &f.value)).collect();
         let line = format!("{{ {} }}", all.join(", "));
         if single {
-            let mut out = Output { stages: vec![line], columns, known_as, key: vec![], single };
+            let mut out = Output { stages: vec![line], columns, known_as, key: vec![], single, list: false };
             self.end(&mut out, vec![], limit)?;
             return Ok(out);
         }
@@ -943,12 +987,17 @@ impl Writer<'_> {
                 return cant(by.unwrap(), "after DISTINCT, only its own columns can sort");
             }
             stages.extend(self.sort(&before)?);
-            stages.extend(limit.map(|n| format!("take {n}")));
+            stages.extend(limit.iter().flat_map(Page::stages));
             stages.push(format!("select {line}"));
-            return Ok(Output { stages, columns, known_as, key, single });
+            return Ok(Output { stages, columns, known_as, key, single, list: true });
         }
         stages.push(format!("select {line}"));
-        let mut out = Output { stages, columns, known_as, key, single };
+        let mut list = self.scope().list;
+        if list && distinct {
+            stages.push("distinct".into());
+            list = false;
+        }
+        let mut out = Output { stages, columns, known_as, key, single, list };
         if out.key.contains(&usize::MAX) && limit.is_some() {
             return cant(s, "Rustle keeps each row once, so add the key before taking the first few");
         }
@@ -1082,7 +1131,7 @@ impl Writer<'_> {
     }
 
     /// A name for the field of a group. It can be that of a field, but not that of a table.
-    fn field(&self, like: &str, taken: &[String]) -> String {
+    pub fn field(&self, like: &str, taken: &[String]) -> String {
         let mut taken = taken.to_vec();
         taken.extend(self.schema.tables.iter().map(|t| t.name.clone()));
         taken.extend(self.lets.iter().map(|l| l.0.clone()));

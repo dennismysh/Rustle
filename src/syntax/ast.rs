@@ -139,6 +139,9 @@ pub enum StageKind {
     Set(SetOp, Expr),
     Sort(Vec<(Expr, bool)>),
     Take(Expr),
+    Skip(Expr),
+    /// The name of the place, and whether rows that sort alike share one.
+    Number(String, bool),
     First,
     Scan(String, Expr, Expr),
     Lag(String),
@@ -300,13 +303,15 @@ impl StageKind {
     fn depth(&self) -> usize {
         use StageKind::*;
         match self {
-            Where(a) | With(_, a) | Group(a, _) | Flatten(a, _) | Set(_, a) | Take(a) | Agg(_, Some(a)) => a.depth(),
+            Where(a) | With(_, a) | Group(a, _) | Flatten(a, _) | Set(_, a) | Take(a) | Skip(a) | Agg(_, Some(a)) => {
+                a.depth()
+            }
             Select(v) => v.iter().map(|f| f.1.depth()).max().unwrap_or(0),
             Sort(v) => v.iter().map(|k| k.0.depth()).max().unwrap_or(0),
             Scan(_, a, b) | Expand(a, _, Some(b)) => a.depth().max(b.depth()),
             Expand(a, _, None) => a.depth(),
             Call(_, v) => v.iter().map(Expr::depth).max().unwrap_or(0),
-            Distinct | First | Lag(_) | Agg(_, None) => 0,
+            Distinct | First | Lag(_) | Number(..) | Agg(_, None) => 0,
         }
     }
 }

@@ -6,6 +6,7 @@
 //! `from` finds how each table is reached, `value` writes expressions with the three-valued logic of SQL spelled out
 //! where a value can be missing, and `select` puts the stages in order.
 mod from;
+mod over;
 mod select;
 mod value;
 
@@ -308,6 +309,12 @@ struct Scope {
     totals: Option<Totals>,
     /// Names here stand for something further out.
     hidden: bool,
+    /// What each function with OVER gives, by its SQL.
+    windows: Vec<(String, Value)>,
+    /// Whether they left its rows as a list.
+    list: bool,
+    /// Whether its rows were put in groups for that, so that a name for the first rows is gone.
+    regrouped: bool,
     /// The first `LEFT JOIN` to many rows: the name of the table and its key.
     late: Option<(String, String)>,
 }
@@ -354,9 +361,21 @@ struct Output {
     key: Vec<usize>,
     /// It is one record, and not a set.
     single: bool,
+    /// It is a list even without the order of the query.
+    list: bool,
 }
 
 impl Output {
+    /// Makes it a set, as what comes next needs one.
+    fn unlist(&mut self) {
+        if !self.list && self.stages.last().is_some_and(|s| s.starts_with("sort ")) {
+            self.stages.pop();
+        }
+        if std::mem::take(&mut self.list) {
+            self.stages.push("distinct".into());
+        }
+    }
+
     fn line(&self) -> String {
         self.stages.join(" | ")
     }

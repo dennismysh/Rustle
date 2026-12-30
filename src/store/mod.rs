@@ -188,6 +188,11 @@ impl Store {
         let path = p.to_str().ok_or_else(|| Error::Data("file names must be valid text".into()))?;
         let (plan, text) = match p.extension().and_then(|x| x.to_str()) {
             Some("csv") => {
+                if p.exists() && unclosed(p)? {
+                    return Err(Error::Data(format!(
+                        "{path}: a value starts with a quote that nothing closes, so everything after it would be part of it"
+                    )));
+                }
                 let found = e.context().read_csv(path, CsvReadOptions::new().schema_infer_max_records(0)).await?;
                 let text: Vec<Field> =
                     found.schema().fields().iter().map(|f| Field::new(f.name(), DataType::Utf8, true)).collect();
@@ -492,6 +497,43 @@ impl Store {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether a CSV ends inside a value in quotes. Readers take that as the end of the value.
+fn unclosed(p: &Path) -> Result<bool> {
+    use std::io::BufRead;
+    let odd = |e: std::io::Error| Error::Data(format!("can't read {}: {e}", p.display()));
+    if p.is_dir() {
+        return Ok(false);
+    }
+    let mut file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(p).map_err(odd)?);
+    // Whether it stands inside of quotes, and whether a value starts here.
+    let (mut inside, mut fresh) = (false, true);
+    loop {
+        let b = file.fill_buf().map_err(odd)?;
+        if b.is_empty() {
+            return Ok(inside);
+        }
+        let mut i = 0;
+        while i < b.len() {
+            if inside {
+                // A quote written twice closes the value and opens it again.
+                match memchr::memchr(b'"', &b[i..]) {
+                    Some(n) => (i, inside, fresh) = (i + n + 1, false, true),
+                    None => i = b.len(),
+                }
+            } else if fresh && b[i] == b'"' {
+                (i, inside) = (i + 1, true);
+            } else {
+                match memchr::memchr3(b',', b'\n', b'\r', &b[i..]) {
+                    Some(n) => (i, fresh) = (i + n + 1, true),
+                    None => (i, fresh) = (b.len(), false),
+                }
+            }
+        }
+        let n = b.len();
+        file.consume(n);
     }
 }
 

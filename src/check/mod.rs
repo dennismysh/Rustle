@@ -729,8 +729,24 @@ impl Checker<'_> {
                 self.number(a, args[0].pos, "`repeated`")?;
                 (a.clone(), Func::Repeated)
             }
-            ("month", [Ty::Date]) => (Ty::Date, Func::Month),
-            ("year", [Ty::Date]) => (Ty::Date, Func::Year),
+            ("month", [Ty::Date | Ty::Instant]) => (Ty::Date, Func::Month),
+            ("year", [Ty::Date | Ty::Instant]) => (Ty::Date, Func::Year),
+            ("date", [Ty::Instant]) => (Ty::Date, Func::Date),
+            ("date", [Ty::Text]) => (Ty::Date.opt(), Func::Read(Read::Date)),
+            ("instant", [Ty::Text]) => (Ty::Instant.opt(), Func::Read(Read::Instant)),
+            ("int", [Ty::Text]) => (Ty::Int.opt(), Func::Read(Read::Int)),
+            ("decimal", [Ty::Text, _]) => {
+                let ExprKind::Lit(Lit::Int(n @ 0..=20)) = args[1].kind else {
+                    let what = format!("a whole number from 0 to {MAX_PLACES}, written out");
+                    return err(args[1].pos, format!("the digits in `decimal` must be {what}"));
+                };
+                cs.pop();
+                (Ty::Decimal.opt(), Func::Read(Read::Decimal(n as u8)))
+            }
+            ("text", [Ty::Int | Ty::Date]) => (Ty::Text, Func::Text),
+            ("length", [Ty::Text]) => (Ty::Int, Func::Length),
+            ("substring", [Ty::Text, Ty::Int] | [Ty::Text, Ty::Int, Ty::Int]) => (Ty::Text, Func::Substring),
+            ("like", [Ty::Text, Ty::Text]) => (Ty::Bool, Func::Like),
             ("lower", [Ty::Text]) => (Ty::Text, Func::Lower),
             ("upper", [Ty::Text]) => (Ty::Text, Func::Upper),
             ("trim", [Ty::Text]) => (Ty::Text, Func::Trim),
@@ -1107,8 +1123,9 @@ impl Checker<'_> {
                 Ok((Ty::set(elem, [key]), Core::Expand(x.into())))
             }
             StageKind::Distinct => {
-                must_be_set()?;
+                // Of a list it gives the set of its rows.
                 let mut c = k.clone();
+                c.list = false;
                 match &rec {
                     Some(r) => {
                         let real: Vec<_> = r.fields.iter().map(|f| &f.0).filter(|f| !r.virt.contains(*f)).collect();
@@ -1162,6 +1179,16 @@ impl Checker<'_> {
                 let (u, x, _) = self.expr(e, sc)?;
                 self.want(&u, &Ty::Int, e.pos, "the number after `take`")?;
                 Ok((like(k.elem.clone()), Core::Take(src, x.into())))
+            }
+            StageKind::Skip(e) => {
+                must_be_list()?;
+                let (u, x, _) = self.expr(e, sc)?;
+                self.want(&u, &Ty::Int, e.pos, "the number after `skip`")?;
+                Ok((like(k.elem.clone()), Core::Skip(src, x.into())))
+            }
+            StageKind::Number(n, shared) => {
+                must_be_list()?;
+                Ok((like(ext(n, Ty::Int)?), Core::Number(src, n.clone(), *shared)))
             }
             StageKind::First => {
                 must_be_list()?;
@@ -1270,6 +1297,14 @@ fn stage_name(s: &StageKind) -> &str {
         StageKind::Set(SetOp::Intersect, _) => "intersect",
         StageKind::Sort(_) => "sort",
         StageKind::Take(_) => "take",
+        StageKind::Skip(_) => "skip",
+        StageKind::Number(_, shared) => {
+            if *shared {
+                "rank"
+            } else {
+                "number"
+            }
+        }
         StageKind::First => "first",
         StageKind::Scan(..) => "scan",
         StageKind::Lag(_) => "lag",
