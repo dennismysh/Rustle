@@ -1544,7 +1544,7 @@ impl Planner<'_> {
             // DataFusion 56 panics on a sort that keeps no rows.
             b.filter(lit(false))?.build()?
         } else if rel.link.is_empty() {
-            b.sort_with_limit(order, Some(n as usize))?.build()?
+            b.sort_with_limit(order, Some(n.try_into().unwrap_or(usize::MAX)))?.build()?
         } else {
             let w = wf::row_number().partition_by(rel.link.clone()).order_by(order).build()?;
             let name = self.fresh();

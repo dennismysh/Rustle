@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en" data-engine="rustle.wasm.gz">
+<head>
+<meta charset="utf-8">
+<title>Rustle playground</title>
+<meta name="claude:search" content="A playground for Rustle, a typed query language that is an alternative to SQL. Write a query, see its type, its rows and any mistake with a fix, on sample tables or your own CSV files. A query editor with an answer beside it, on a sky blue band, like SQL Fiddle.">
+<meta name="viewport" content="width=device-width">
+<style>
+:root{color-scheme:light dark;
+  --sky:light-dark(#4fb3e8,#12405c);--bg:light-dark(#fff,#0b1726);--ink:light-dark(#10223a,#e4eef7);--soft:light-dark(#50627a,#9db2c6);
+  --line:light-dark(#d5dfe8,#24374b);--field:light-dark(#f3f7fa,#101f31);--go:#ff7a1a;
+  --word:light-dark(#0f5e9c,#7cc4f4);--type:light-dark(#8a3b00,#ffb27a);--text:light-dark(#1b6b45,#8fd6ad);--bad:light-dark(#b3261e,#ff9d94);--wash:light-dark(#fdeeec,#3a1d22)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;display:flex;flex-direction:column}
+header{background:var(--sky);padding:14px max(20px,2vw);display:flex;flex-wrap:wrap;gap:10px 20px;align-items:center}
+h1{font:600 28px/1.1 Outfit,Inter,system-ui,sans-serif;margin:0 auto 0 0}
+h1 small{display:block;font:400 14px/1.4 Inter,system-ui,sans-serif;margin-top:2px}
+button,select,input{font:inherit;color:inherit;border:1px solid var(--line);background:var(--bg);border-radius:6px;padding:0 14px;min-height:44px;max-width:100%}
+button{cursor:pointer}button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:3px solid var(--go);outline-offset:1px}
+.go{background:var(--go);border-color:var(--go);color:#10223a;font-weight:600}
+main{flex:1;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);min-height:0}
+section{display:flex;flex-direction:column;min-height:0}
+#write{border-right:1px solid var(--line)}
+nav{display:flex;gap:4px;padding:8px 20px 0;border-bottom:1px solid var(--line)}
+nav button{border:0;border-bottom:3px solid transparent;border-radius:0;background:none;padding:0 12px;color:var(--soft)}
+nav button[aria-selected=true]{color:var(--ink);border-color:var(--go);font-weight:600}
+.edit{position:relative;flex:1;overflow:auto;background:var(--field);min-height:220px}
+.edit>div{position:relative;min-height:100%;min-width:max-content}
+.edit pre,.edit textarea{margin:0;padding:16px 20px;font:15px/1.6 ui-monospace,Menlo,Consolas,monospace;white-space:pre;tab-size:2;border:0;letter-spacing:0}
+.edit pre{pointer-events:none;min-height:100%}
+.edit textarea{position:absolute;inset:0;width:100%;height:100%;resize:none;overflow:hidden;background:none;color:transparent;caret-color:var(--ink);outline-offset:-3px}
+.w{color:var(--word)}.t{color:var(--type)}.s{color:var(--text)}.c{color:var(--soft);font-style:italic}
+mark{background:none;color:inherit;text-decoration:underline wavy var(--bad);text-underline-offset:4px}
+.bar{padding:10px 20px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
+.bar:empty{display:none}
+.bar label{display:flex;gap:8px;align-items:center;font-size:15px}.bar input{width:11em}
+.file{background:var(--field);border:1px solid var(--line);border-radius:6px;padding:0 0 0 12px;display:inline-flex;align-items:center;font-size:15px;min-height:44px}
+.file button{border:0;background:none;padding:0 12px}.file.plain{padding-right:12px}
+#read{display:block;overflow:auto;padding:16px 20px 40px}
+#type{font:14px/1.6 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 12px;color:var(--soft)}
+#problem:empty,#tests:empty{display:none}
+#problem{background:var(--wash);border-radius:8px;padding:14px 16px;margin-bottom:16px}
+#problem p{margin:0 0 6px;overflow-wrap:anywhere;white-space:pre-wrap}#problem p:last-child{margin:0}#problem button{margin-top:6px}
+#tests{list-style:none;margin:0 0 16px;padding:0}#tests li{padding:6px 0;border-bottom:1px solid var(--line)}#tests pre{margin:4px 0;font-size:14px;overflow:auto}
+.ok{color:var(--text);font-weight:600}.no{color:var(--bad);font-weight:600}
+#rows{overflow-x:auto}#rows.old{opacity:.45}
+table{border-collapse:collapse;font-size:15px;font-variant-numeric:tabular-nums}
+th,td{padding:6px 14px 6px 0;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+th{font-weight:600;white-space:nowrap}#rows>table>thead th{position:sticky;top:0;background:var(--bg)}
+td table{font-size:14px}td table tr:last-child>td{border:0}td table th,td table td{padding-block:3px}
+.n{text-align:right}.n,.d{white-space:nowrap}.none{color:var(--soft)}td.j{font:14px/1.5 ui-monospace,Menlo,monospace}
+#say{color:var(--soft);font-size:15px;margin:12px 0 0}
+body.drop main{outline:4px dashed var(--go);outline-offset:-8px}
+[hidden]{display:none!important}
+@media(max-width:760px){html,body{height:auto}main{display:block}#write{border:0}.edit{max-height:60vh}#read{border-top:1px solid var(--line)}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Rustle playground<small>Queries run in this page. Your files stay on your computer.</small></h1>
+  <select id="example" aria-label="Example"></select>
+  <button class="go" id="run" disabled title="Ctrl+Enter">Run</button>
+  <button id="stop" hidden>Stop</button>
+</header>
+<main>
+  <section id="write">
+    <nav role="tablist">
+      <button role="tab" id="tab-query" aria-selected="true" aria-controls="editor">Query</button>
+      <button role="tab" id="tab-schema" aria-selected="false" aria-controls="editor">Schema</button>
+    </nav>
+    <div class="edit" id="editor"><div>
+      <pre aria-hidden="true" id="paint"></pre>
+      <textarea id="text" aria-label="Query" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off"></textarea>
+    </div></div>
+    <div class="bar" id="given"></div>
+    <div class="bar" id="files"></div>
+  </section>
+  <section id="read" aria-live="polite">
+    <pre id="type"></pre>
+    <div id="problem"></div>
+    <ul id="tests"></ul>
+    <div id="rows"></div>
+    <p id="say">Loading Rustle…</p>
+  </section>
+</main>
+<input type="file" id="pick" accept=".csv" multiple hidden>
+<script type="module" src="play.js"></script>
+</body>
+</html>

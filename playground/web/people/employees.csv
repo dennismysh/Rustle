@@ -1,0 +1,9 @@
+id,name,role,manager
+1,Noor,Roaster,
+2,Priya,Shop lead,1
+3,Tomas,Buyer,1
+4,Wen,Barista,2
+5,Olu,Barista,2
+6,Sofia,Trainee,4
+7,Mateo,Importer,3
+8,Yuki,Taster,7

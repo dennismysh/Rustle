@@ -1,0 +1,151 @@
+//! The connection to a database.
+use super::remote::{Cell, Product, Trouble};
+use crate::error::{Error, Result};
+use crate::exec::Budget;
+use Product::*;
+use futures::TryStreamExt;
+use sqlx::{AssertSqlSafe, Column as _, ConnectOptions, Row, TypeInfo, ValueRef};
+use std::sync::Arc;
+
+pub type Fault = sqlx::Error;
+
+pub enum Link {
+    Postgres(sqlx::PgConnection),
+    MySql(sqlx::MySqlConnection),
+    Sqlite(sqlx::SqliteConnection),
+}
+
+/// What went wrong, in the database's words.
+pub fn said(e: &sqlx::Error) -> String {
+    match e {
+        sqlx::Error::Database(e) => e.message().into(),
+        e => e.to_string(),
+    }
+}
+
+macro_rules! rows {
+    ($link:expr, $sql:expr, $binds:expr, $size:expr, $cell:expr, $each:expr) => {{
+        let mut q = sqlx::query(AssertSqlSafe($sql)).persistent(false);
+        for b in $binds {
+            q = q.bind(b.as_str());
+        }
+        let mut rows = q.fetch($link);
+        while let Some(row) = rows.try_next().await? {
+            let mut cells = Vec::with_capacity($size);
+            for i in 0..row.columns().len() {
+                cells.push($cell(&row, i)?);
+            }
+            $each(cells)?;
+        }
+    }};
+}
+
+/// Postgres and MySQL send what the query casts to: a 64-bit number, or text.
+macro_rules! typed_cell {
+    ($row:ty, $int:expr) => {
+        |row: &$row, i: usize| -> std::result::Result<Cell, sqlx::Error> {
+            Ok(if $int(row.column(i).type_info().name()) {
+                row.try_get::<Option<i64>, _>(i)?.map_or(Cell::Null, Cell::Int)
+            } else {
+                row.try_get::<Option<String>, _>(i)?.map_or(Cell::Null, Cell::Text)
+            })
+        }
+    };
+}
+
+impl Link {
+    /// Connects, and starts a transaction that can only read. `fail` and `odd` say what went wrong with the connection
+    /// or the address.
+    pub async fn open(
+        product: Product,
+        place: &str,
+        budget: &Arc<Budget>,
+        fail: impl Fn(Fault) -> Error,
+        odd: impl Fn(Fault) -> Error,
+    ) -> Result<Link> {
+        let (fail, odd) = (&fail, &odd);
+        let left = budget.left().map(|t| t.as_millis().max(1));
+        Ok(match product {
+            Postgres => {
+                let o: sqlx::postgres::PgConnectOptions = place.parse().map_err(odd)?;
+                let mut c = o.connect().await.map_err(fail)?;
+                let begin = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+                sqlx::raw_sql(begin).execute(&mut c).await.map_err(fail)?;
+                // The database would work on after nobody waits for the answer.
+                if let Some(ms) = left {
+                    let stop = format!("SET LOCAL statement_timeout = {ms}");
+                    sqlx::raw_sql(AssertSqlSafe(stop)).execute(&mut c).await.map_err(fail)?;
+                }
+                Link::Postgres(c)
+            }
+            MySql => {
+                let place = place.replacen("mariadb:", "mysql:", 1);
+                let o: sqlx::mysql::MySqlConnectOptions = place.parse().map_err(odd)?;
+                let mut c = o.connect().await.map_err(fail)?;
+                for s in [
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                    "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+                ] {
+                    sqlx::raw_sql(s).execute(&mut c).await.map_err(fail)?;
+                }
+                if let Some(ms) = left {
+                    let stop = format!("SET SESSION max_execution_time = {ms}");
+                    if sqlx::raw_sql(AssertSqlSafe(stop)).execute(&mut c).await.is_err() {
+                        let stop = format!("SET SESSION max_statement_time = {}", ms as f64 / 1000.0);
+                        sqlx::raw_sql(AssertSqlSafe(stop)).execute(&mut c).await.map_err(fail)?;
+                    }
+                }
+                Link::MySql(c)
+            }
+            Sqlite => {
+                let file = place.strip_prefix("sqlite:").unwrap_or(place);
+                let file = file.strip_prefix("//").unwrap_or(file);
+                let o = sqlx::sqlite::SqliteConnectOptions::new().filename(file).read_only(true);
+                let mut c = o.connect().await.map_err(fail)?;
+                sqlx::raw_sql("BEGIN").execute(&mut c).await.map_err(fail)?;
+                if left.is_some() {
+                    let budget = budget.clone();
+                    let mut handle = c.lock_handle().await.map_err(fail)?;
+                    handle.set_progress_handler(10_000, move || budget.left().is_none_or(|t| !t.is_zero()));
+                }
+                Link::Sqlite(c)
+            }
+        })
+    }
+
+    pub async fn read(
+        &mut self,
+        sql: String,
+        binds: &[String],
+        mut each: impl FnMut(Vec<Cell>) -> std::result::Result<(), datafusion::error::DataFusionError> + Send,
+    ) -> std::result::Result<(), Trouble> {
+        match self {
+            Link::Postgres(c) => {
+                let cell = typed_cell!(sqlx::postgres::PgRow, |t: &str| t == "INT8");
+                rows!(c, sql, binds, 8, cell, each)
+            }
+            Link::MySql(c) => {
+                let cell = typed_cell!(sqlx::mysql::MySqlRow, |t: &str| t.starts_with("BIGINT"));
+                rows!(c, sql, binds, 8, cell, each)
+            }
+            Link::Sqlite(c) => {
+                // Here each value has its own type, whatever the column says.
+                let cell = |row: &sqlx::sqlite::SqliteRow, i: usize| -> std::result::Result<Cell, sqlx::Error> {
+                    let v = row.try_get_raw(i)?;
+                    if v.is_null() {
+                        return Ok(Cell::Null);
+                    }
+                    let ty = v.type_info().name().to_string();
+                    Ok(match ty.as_str() {
+                        "INTEGER" => Cell::Int(row.try_get_unchecked(i)?),
+                        "REAL" => Cell::Real(row.try_get_unchecked(i)?),
+                        "TEXT" => Cell::Text(row.try_get_unchecked(i)?),
+                        _ => return Err(sqlx::Error::Protocol("a value stored as raw bytes".into())),
+                    })
+                };
+                rows!(c, sql, binds, 8, cell, each)
+            }
+        }
+        Ok(())
+    }
+}

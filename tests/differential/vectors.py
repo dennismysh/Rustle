@@ -7,7 +7,7 @@ from common import *
 if __name__ == '__main__':
     n, seed, t0 = int(sys.argv[1]), int(sys.argv[2]), time.time()
     r, to = random.Random(seed), os.environ.get('DATABASE', '')
-    kinds = ['vector', 'float4[]', 'float8[]', 'text'] if to else ['csv', 'list32', 'list64', 'fixed', 'sqlite']
+    kinds = ['vector', 'float4[]', 'float8[]', 'text'] if to else ['csv'] if 'WEB' in os.environ else ['csv', 'list32', 'list64', 'fixed', 'sqlite']
     import numpy as np
     wrong, jobs, want, native = 0, [], [], 0
     with tempfile.TemporaryDirectory() as tmp:

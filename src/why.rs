@@ -105,7 +105,7 @@ type Extra = Vec<(String, Core)>;
 impl Trace {
     fn new(want: Want) -> Trace {
         // Far above any that the checker gave out.
-        Trace { want, found: vec![], lets: vec![], slots: 1 << 40 }
+        Trace { want, found: vec![], lets: vec![], slots: 1 << 30 }
     }
 
     fn slot(&mut self) -> Slot {

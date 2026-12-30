@@ -1,10 +1,14 @@
 //! Running plans on DataFusion, including what to do when memory runs out.
 mod budget;
 mod checked;
+#[cfg(not(target_family = "wasm"))]
 mod codes;
+#[cfg(not(target_family = "wasm"))]
+mod counted;
 pub mod every;
 mod expand;
 pub mod functions;
+pub mod given;
 mod group;
 pub mod json;
 pub mod keys;
@@ -20,7 +24,6 @@ pub use checked::Checked;
 pub use expand::Expand;
 
 use crate::error::{Error, Result};
-use budget::Counted;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::error::DataFusionError;
@@ -48,6 +51,8 @@ pub struct Options {
     pub limits: Limits,
     /// Take shortcuts meant for large tables on small ones too, so that tests can reach them.
     pub eager: bool,
+    /// Files that are only in memory. If there are any, tables are looked for there first.
+    pub files: Option<given::Files>,
 }
 
 /// How a query is run. Each one needs less memory than the one before, and is slower.
@@ -91,6 +96,7 @@ impl datafusion::execution::context::QueryPlanner for Planner {
     }
 }
 
+#[cfg_attr(target_family = "wasm", allow(unused_variables))]
 fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: &Arc<Budget>) -> Result<SessionState> {
     let mut config = SessionConfig::new().with_batch_size(BATCH);
     if let Some(n) = o.threads {
@@ -119,13 +125,19 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
         env = env.with_memory_pool(pool.clone());
     }
     let env = env.build_arc()?;
+    if let Some(files) = &o.files {
+        env.register_object_store(ObjectStoreUrl::parse(given::PLACE)?.as_ref(), files.0.clone());
+    }
+    #[cfg(not(target_family = "wasm"))]
     if budget.limits.read.is_some() {
-        env.register_object_store(ObjectStoreUrl::local_filesystem().as_ref(), Arc::new(Counted::new(budget.clone())));
+        let files = counted::Counted::new(budget.clone());
+        env.register_object_store(ObjectStoreUrl::local_filesystem().as_ref(), Arc::new(files));
     }
     let mut rules = PhysicalOptimizer::new().rules;
     if mode == Mode::Hash {
         rules.insert(1, Arc::new(group::UseGroupExec { eager: o.eager }));
         rules.insert(2, Arc::new(within::UseWithinExec));
+        #[cfg(not(target_family = "wasm"))]
         rules.push(Arc::new(codes::UseCodes { files: env.cache_manager.get_file_metadata_cache(), eager: o.eager }));
     }
     Ok(SessionStateBuilder::new()
@@ -191,6 +203,11 @@ impl Engine {
             SessionContext::new_with_state(state(&options, Mode::Hash, &memory, &free)?)
         };
         Ok(Engine { ctx, files, options, memory, budget })
+    }
+
+    /// Files that are only in memory.
+    pub fn given(&self) -> Option<&given::Files> {
+        self.options.files.as_ref()
     }
 
     /// For opening files.

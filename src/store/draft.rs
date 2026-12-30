@@ -2,7 +2,7 @@
 //!
 //! What a database declares is taken as it is. The rest is guessed from names and then tested on the data, so a draft
 //! never claims a key that repeats or a reference that finds nothing.
-use super::remote::{self, Cell, Found, Product, Promises, Remote, decimal, instant};
+use super::remote::{Cell, Found, Product, Promises, Remote, decimal, instant};
 use super::{Place, Store, col, count_if, number};
 use crate::check::{Schema, Table, Ty};
 use crate::error::{Error, Result};
@@ -726,7 +726,7 @@ impl Drafter<'_> {
 /// A schema for everything in these places, as text.
 pub async fn draft(e: &Engine, places: Vec<PathBuf>) -> Result<String> {
     let mut store = Store::new(places, e.budget.clone());
-    store.connect().await?;
+    store.connect(e).await?;
     let (mut tables, mut notes) = (Vec::<Draft>::new(), Vec::<String>::new());
     let mut enums: Vec<(String, Vec<String>)> = vec![];
     let mut names = vec![];
@@ -735,6 +735,14 @@ pub async fn draft(e: &Engine, places: Vec<PathBuf>) -> Result<String> {
         // What the place calls each table, and what to call it.
         let mut all: Vec<(String, String, Option<Arc<Remote>>)> = vec![];
         match p {
+            Place::Given => {
+                for f in e.given().unwrap().names() {
+                    let (name, ending) = f.rsplit_once('.').unwrap_or((f, ""));
+                    if super::ENDINGS.contains(&ending) {
+                        all.push((f.clone(), name.into(), None));
+                    }
+                }
+            }
             Place::Folder(dir) => {
                 for f in files(dir)? {
                     let part = |x: Option<&std::ffi::OsStr>| x.map_or(String::new(), |x| x.to_string_lossy().into());
@@ -774,6 +782,7 @@ pub async fn draft(e: &Engine, places: Vec<PathBuf>) -> Result<String> {
                     Err(e) => Err(e),
                 },
                 (None, Place::Folder(dir)) => file(e, &dir.join(&stored_as)).await,
+                (None, Place::Given) => file(e, &e.given().unwrap().find(&stored_as).unwrap()).await,
                 _ => unreachable!(),
             };
             let cols = match read {
@@ -803,7 +812,7 @@ pub async fn draft(e: &Engine, places: Vec<PathBuf>) -> Result<String> {
             });
         }
     }
-    let shown: Vec<String> = store.places.iter().map(|p| remote::place(p)).collect();
+    let shown: Vec<String> = store.shown(e);
     if tables.is_empty() {
         return Err(Error::Data(format!("found no tables in {}", shown.join(" or "))));
     }

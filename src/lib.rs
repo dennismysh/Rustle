@@ -8,6 +8,7 @@ pub mod check;
 pub mod core;
 pub mod error;
 pub mod exec;
+#[cfg(not(target_family = "wasm"))]
 pub mod mcp;
 pub mod plan;
 pub mod problem;
@@ -28,7 +29,7 @@ use std::sync::Arc;
 use syntax::ast::Lit;
 
 pub use ask::{Asked, Model};
-pub use exec::{Limits, Options};
+pub use exec::{Limits, Options, given::Files};
 pub use problem::{Problem, Program};
 pub use why::Why;
 
@@ -67,6 +68,13 @@ impl Database {
             embed: None,
             samples: None,
         })
+    }
+
+    /// Files that are only in memory, by their names. Each one is a table, as it would be in a folder.
+    pub fn of(files: Files, options: Options) -> Result<Database> {
+        let mut db = Database::open("", Options { files: Some(files), ..options })?;
+        db.places.clear();
+        Ok(db)
     }
 
     /// Looks for tables here as well. Each table has to be in one place only.

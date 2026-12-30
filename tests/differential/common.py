@@ -1,6 +1,7 @@
 """Shared by the comparison tests: random shops as files, and answers in a form that can be compared.
 PARQUET=1 writes Parquet instead of CSV. DATABASE=sqlite, or the address of a Postgres or MySQL server to write to,
 puts each shop in a database there; the server's own client has to be installed. All of them start with `test_`.
+WEB=1 asks the build of Rustle for web pages, which `playground/build.sh` makes.
 EAGER=1 makes Rustle use the shortcuts it keeps for large tables."""
 import collections, csv, decimal, datetime as dt, json, os, random, sqlite3, subprocess, sys, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +10,7 @@ import simulator as sim
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BATCH = os.path.join(ROOT, 'target', os.environ.get('PROFILE', 'debug'), 'examples', 'batch')
+if 'WEB' in os.environ: BATCH = os.path.join(ROOT, 'tests/differential/web_batch.mjs')
 SHOP = open(os.path.join(ROOT, 'examples/shop/schema.rustle')).read()
 STATUS = ['Placed', 'Paid', 'Shipped', 'Cancelled']
 
