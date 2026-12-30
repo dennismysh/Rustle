@@ -454,7 +454,7 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     }
     let checked = Program::new(&schema, &text).compile()?;
     if command == "check" {
-        println!("{}", checked.ty);
+        println!("{}", checked.shown);
         return Ok(());
     }
     let here = query.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));

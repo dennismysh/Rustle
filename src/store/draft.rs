@@ -1144,6 +1144,7 @@ pub async fn draft(e: &Engine, places: Vec<PathBuf>) -> Result<String> {
     store.ready = ready;
     let schema = Schema {
         enums: enums.clone(),
+        types: vec![],
         tables: tables.iter().map(|d| stored(&d.name, d.from.clone(), &d.fields)).collect(),
     };
     let mut d = Drafter { e, store, schema, tables, notes };

@@ -242,6 +242,22 @@ It only measures whole rows of its table, each once. After a `flatten` that repe
 and so is a bare `revenue` beside other fields, which would be the same total in every row. The text in quotes is
 optional. `rustle metrics --schema FILE` lists them, and an AI assistant is told to use them.
 
+## Keep different numbers apart
+
+An amount of money and a weight are both a `Decimal`, and adding them up is a mistake that looks fine. Give each a type
+of its own in the schema:
+
+```
+type Money  = Decimal
+type Weight = Decimal
+table parcels { key id: Id  weight: Weight  postage: Money }
+```
+
+Then `postage + weight` doesn't check, and the message says why. `postage * 2`, `sum(postage)` and `postage + 1.50` are
+still `Money`, `postage / postage` is a plain number, and `Decimal(postage)` takes the type off where that is what you
+mean. It works for `Int`, `Decimal`, `Text`, `Date` and `Instant`. The data stays as it is, and so does the speed, because
+the names are gone once a query has been checked.
+
 ## Show the days without sales
 
 Grouping orders by day leaves out the days that had none. `every` starts from the days instead:
@@ -644,6 +660,7 @@ python3 tests/differential/editor.py 100 1         # `rustle lsp` at every kind 
 python3 tests/differential/from_sql.py 1000 1      # `rustle from-sql`: random SQL against its translation; SERVER= asks Postgres or MySQL
 python3 tests/differential/formats.py 1000 1       # CSV, Parquet and tables against the JSON of the same query (needs pyarrow)
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
+python3 tests/differential/named.py 1000 1      # named types: the same answers as plain ones, or a message with the name
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 JSON=1 python3 tests/differential/random_queries.py               # the same from JSON files, written in many ways
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables

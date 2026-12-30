@@ -183,6 +183,7 @@ impl Parser {
             };
             let taken = |n: &str, d: &Program| {
                 let used = d.enums.iter().any(|x| x.0 == n)
+                    || d.types.iter().any(|x| x.0 == n)
                     || d.tables.iter().any(|x| x.name == n)
                     || d.params.iter().any(|x| x.name == n)
                     || d.functions.iter().any(|x| x.name == n)
@@ -202,6 +203,14 @@ impl Parser {
                 }
                 self.need("}")?;
                 d.enums.push((n, cases));
+            } else if self.at("type") && word && self.peek(2).is("=") {
+                self.next();
+                let n = self.ident()?;
+                taken(&n, d)?;
+                self.need("=")?;
+                self.want(|| Names::Types);
+                let pos = self.pos();
+                d.types.push((n, self.ident()?, pos));
             } else if self.at("table") && word {
                 let t = self.table()?;
                 taken(&t.name, d)?;
