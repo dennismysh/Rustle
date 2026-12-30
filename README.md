@@ -212,7 +212,7 @@ table orders {
 - **Documents that don't match stop the query.** MongoDB counts them first, and the message says how many there are and
   names one: `` `orders.qty`: 3 rows have a value that isn't a whole number …, such as "7" in the document with _id 81 ``.
   That reads the whole collection for each query. `--no-check` skips it, and then a document that doesn't match can also
-  go unnoticed when a filter runs in the database.
+  go unnoticed when a filter runs in the database. A `Decimal` still has its digits counted first.
 - **Filters run in the database,** and so do lookups by key, as [above](#query-a-database-in-place). `rustle explain`
   prints them. Joins, totals and sorting are Rustle's.
 - **Types:** an `ObjectId` or UUID is an `Id` or a `Text`. A whole number can be stored as any type of number. A `Decimal`

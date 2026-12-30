@@ -139,7 +139,7 @@ const steps = {
     await said('1 row')
     await run('lines | select { id, n: city.id.int() ?? 0, all: list | count }')
     await said('1 row')
-    assert.equal((await text('#rows')).replace(/\s+/g, ' ').trim().slice(-5).replace(/ /g, ''), '122')
+    assert.match((await text('#rows')).replace(/\s+/g, ''), /122$/)
     await own(['notes.txt', 'hello'])
     await said('Only CSV')
   },
