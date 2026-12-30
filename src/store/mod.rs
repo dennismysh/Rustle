@@ -1,6 +1,7 @@
 //! Opening files as tables: finding them, giving columns their Rustle types, and checking the data.
 mod draft;
 pub use draft::draft;
+pub mod json_file;
 #[cfg_attr(target_family = "wasm", path = "no_link.rs")]
 mod link;
 pub mod remote;
@@ -38,6 +39,8 @@ struct Raw {
     plan: LogicalPlan,
     /// Whether everything is text, as in a CSV.
     text: bool,
+    /// Whether it's a file of JSON, which has read its values as their types already.
+    json: bool,
     remote: Option<(Arc<Remote>, Arc<Promises>)>,
 }
 
@@ -62,9 +65,9 @@ pub struct Store {
 
 /// What a table's file can end in.
 #[cfg(not(target_family = "wasm"))]
-const ENDINGS: &[&str] = &["parquet", "csv"];
+pub const ENDINGS: &[&str] = &["parquet", "csv", "json", "jsonl", "ndjson"];
 #[cfg(target_family = "wasm")]
-const ENDINGS: &[&str] = &["csv"];
+pub const ENDINGS: &[&str] = &["csv", "json", "jsonl", "ndjson"];
 
 fn col(n: &str) -> Expr {
     Expr::Column(datafusion::common::Column::from_name(n))
@@ -141,7 +144,7 @@ impl Store {
         if let Some(s) = self.samples.as_ref().and_then(|s| s.get(&t.name)) {
             let rows = MemTable::try_new(s.rows.schema(), vec![vec![s.rows.clone()]])?;
             let plan = LogicalPlanBuilder::scan(&t.name, provider_as_source(Arc::new(rows)), None)?.build()?;
-            let raw = Raw { plan, text: false, remote: None };
+            let raw = Raw { plan, text: false, json: false, remote: None };
             self.raw.insert(t.name.clone(), raw.clone());
             return Ok(Some(raw));
         }
@@ -169,7 +172,7 @@ impl Store {
                 },
                 Place::Database(r) => match r.table(t).await? {
                     Some((plan, p)) => {
-                        (Raw { plan, text: false, remote: Some((r.clone(), p.into())) }, r.place.clone())
+                        (Raw { plan, text: false, json: false, remote: Some((r.clone(), p.into())) }, r.place.clone())
                     }
                     None => continue,
                 },
@@ -186,6 +189,9 @@ impl Store {
 
     async fn file(e: &Engine, t: &Table, p: &Path) -> Result<Raw> {
         let path = p.to_str().ok_or_else(|| Error::Data("file names must be valid text".into()))?;
+        if json_file::is(p) {
+            return Ok(Raw { plan: json_file::table(e, t, p).await?, text: false, json: true, remote: None });
+        }
         let (plan, text) = match p.extension().and_then(|x| x.to_str()) {
             Some("csv") => {
                 if p.exists() && unclosed(p)? {
@@ -207,14 +213,14 @@ impl Store {
             }
             #[cfg(target_family = "wasm")]
             Some("parquet") => return Err(Error::Unsupported("reading Parquet files in a web page".into())),
-            _ => return Err(Error::Unsupported(format!("reading {path}; use a .csv or .parquet file"))),
+            _ => return Err(Error::Unsupported(format!("reading {path}; use a .csv, .json or .parquet file"))),
         };
         let has = |n: &str| plan.schema().has_column_with_unqualified_name(n);
         let stored = || t.fields.iter().filter(|f| f.1 != Ty::Auto).map(|f| &f.0);
         if let Some(n) = stored().find(|n| !has(t.column(n))) {
             return Err(Error::Data(format!("table `{}` has no column `{}` in its file", t.name, t.column(n))));
         }
-        let mut raw = Raw { plan, text, remote: None };
+        let mut raw = Raw { plan, text, json: false, remote: None };
         if !t.columns.is_empty() {
             let cols = stored().map(|n| col(t.column(n)).alias(n));
             raw.plan = LogicalPlanBuilder::from(raw.plan).project(cols.collect::<Vec<_>>())?.build()?;
@@ -259,7 +265,7 @@ impl Store {
     /// Opens a table. Its plan has one column per stored field, named after it.
     pub async fn open(&mut self, e: &Engine, schema: &Schema, table: &str, check: bool) -> Result<Source> {
         let t = schema.table(table).unwrap();
-        let Some(Raw { plan: raw, text, remote }) = self.raw(e, t).await? else {
+        let Some(Raw { plan: raw, text, json, remote }) = self.raw(e, t).await? else {
             let places = self.shown(e).join(" or ");
             let files = self.ready.iter().any(|p| !matches!(p, Place::Database(_)));
             let name = match &t.from {
@@ -340,7 +346,7 @@ impl Store {
                     if !from.is_string() {
                         return Err(Error::Data(format!("`{table}.{n}` is stored as {from}, not as JSON text")));
                     }
-                    if !remote.as_ref().is_some_and(|(_, p)| p.sure.contains(n)) {
+                    if !json && !remote.as_ref().is_some_and(|(_, p)| p.sure.contains(n)) {
                         broken.push((not(json::valid(c.clone())), "a value that isn't JSON".to_string(), n, None));
                     }
                     cast(c.clone(), DataType::Utf8)
@@ -408,7 +414,7 @@ impl Store {
                 if k > 0 {
                     let rows = if k == 1 { "1 row has".into() } else { format!("{k} rows have") };
                     let c = col(n.as_str());
-                    let one = if text && what.starts_with("a value") {
+                    let one = if (text || json) && what.starts_with("a value") {
                         let first = LogicalPlanBuilder::from(raw.clone())
                             .filter(odd.clone())?
                             .project(vec![sf::left(cast(c, DataType::Utf8), lit(60i64))])?

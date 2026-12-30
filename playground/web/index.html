@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Rustle playground</title>
-<meta name="claude:search" content="A playground for Rustle, a typed query language that is an alternative to SQL. Write a query, see its type, its rows and any mistake with a fix, on sample tables or your own CSV files. A query editor with an answer beside it, on a sky blue band, like SQL Fiddle.">
+<meta name="claude:search" content="A playground for Rustle, a typed query language that is an alternative to SQL. Write a query, see its type, its rows and any mistake with a fix, on sample tables or your own CSV and JSON files. A query editor with an answer beside it, on a sky blue band, like SQL Fiddle.">
 <meta name="viewport" content="width=device-width">
 <style>
 :root{color-scheme:light dark;
@@ -86,7 +86,7 @@ body.drop main{outline:4px dashed var(--go);outline-offset:-8px}
     <p id="say">Loading Rustle…</p>
   </section>
 </main>
-<input type="file" id="pick" accept=".csv" multiple hidden>
+<input type="file" id="pick" accept=".csv,.json,.jsonl,.ndjson" multiple hidden>
 <script type="module" src="play.js"></script>
 </body>
 </html>

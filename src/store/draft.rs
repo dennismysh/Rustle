@@ -2,32 +2,44 @@
 //!
 //! What a database declares is taken as it is. The rest is guessed from names and then tested on the data, so a draft
 //! never claims a key that repeats or a reference that finds nothing.
+use super::json_file::{self, moment};
 use super::remote::{Cell, Found, Product, Promises, Remote, decimal, instant};
 use super::{Place, Store, col, count_if, number};
 use crate::check::{Schema, Table, Ty};
 use crate::error::{Error, Result};
 use crate::exec::Engine;
-use crate::exec::json::is_nested;
+use crate::exec::json::{is_nested, items, tidy, unquote};
 use crate::exec::vector;
 use crate::syntax::literal::*;
 use datafusion::arrow::array::AsArray;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::functions_aggregate::expr_fn as af;
 use datafusion::logical_expr::*;
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A column with at most this many different texts could be an enum.
 const FEW: usize = 8;
+/// With more names than this, a file of JSON is hardly a table.
+const NAMES: usize = 1000;
 
 struct Field {
     stored: String,
+    /// Where it is, if its name isn't all of that: `_id.$oid` for `_id`.
+    path: Option<String>,
     name: String,
     ty: Ty,
     optional: bool,
     note: String,
     link: Option<Link>,
+}
+
+impl Field {
+    fn at(&self) -> &String {
+        self.path.as_ref().unwrap_or(&self.stored)
+    }
 }
 
 #[derive(Clone)]
@@ -332,7 +344,12 @@ fn files(dir: &Path) -> Result<Vec<PathBuf>> {
         let hidden = p.file_name().is_none_or(|n| n.to_string_lossy().starts_with('.'));
         let parts = || std::fs::read_dir(&p).is_ok_and(|d| d.flatten().any(|f| is(&f.path(), &["parquet"])));
         // A folder of Parquet files is one table.
-        if !hidden && (p.is_file() && is(&p, &["csv", "parquet"]) || p.is_dir() && p.extension().is_none() && parts()) {
+        // What `rustle ask` remembers.
+        let log = p.to_string_lossy().ends_with(".asked.jsonl");
+        if !hidden
+            && !log
+            && (p.is_file() && is(&p, super::ENDINGS) || p.is_dir() && p.extension().is_none() && parts())
+        {
             out.push(p);
         }
     }
@@ -350,7 +367,7 @@ fn stored(name: &str, from: Option<String>, d: &[Field]) -> Table {
         key: d.first().map(|f| f.name.clone()).into_iter().collect(),
         many: vec![],
         from,
-        columns: d.iter().map(|f| (f.name.clone(), f.stored.clone())).collect(),
+        columns: d.iter().map(|f| (f.name.clone(), f.at().clone())).collect(),
         asked: false,
     }
 }
@@ -360,23 +377,172 @@ fn stored(name: &str, from: Option<String>, d: &[Field]) -> Table {
 struct Columns {
     fields: Vec<Field>,
     dropped: Vec<String>,
+    /// What to say at the top.
+    notes: Vec<&'static str>,
 }
 
 impl Columns {
     fn add(&mut self, stored: &str, ty: std::result::Result<Ty, String>, optional: bool, note: String) {
+        self.add_at(stored, None, ty, optional, note);
+    }
+
+    fn add_at(
+        &mut self,
+        stored: &str,
+        path: Option<String>,
+        ty: std::result::Result<Ty, String>,
+        optional: bool,
+        note: String,
+    ) {
         match ty {
             _ if stored.contains(['"', '\n']) => self.dropped.push(format!("{stored:?}: Rustle can't write this name")),
             Err(why) => self.dropped.push(format!("{stored}: {why}")),
             Ok(ty) => {
                 let used: Vec<String> = self.fields.iter().map(|f| f.name.clone()).collect();
                 let name = name(stored, &used);
-                self.fields.push(Field { stored: stored.into(), name, ty, optional, note, link: None });
+                self.fields.push(Field { stored: stored.into(), path, name, ty, optional, note, link: None });
             }
         }
     }
 }
 
+/// What the values of one name have in common, over many JSON objects.
+struct Shape {
+    /// The rest of the path, if each value stands in an object of its own, such as `{"$oid": "…"}`.
+    inside: Option<String>,
+    /// Whether that differs from one value to the next.
+    mixed: bool,
+    values: usize,
+    texts: Seen,
+    numbers: Seen,
+    bools: usize,
+    lists: usize,
+    objects: usize,
+    /// The names in those objects, up to a few.
+    names: Vec<String>,
+    days: bool,
+    moments: bool,
+}
+
+impl Shape {
+    fn new() -> Shape {
+        Shape {
+            inside: None,
+            mixed: false,
+            values: 0,
+            texts: Seen::new(),
+            numbers: Seen::new(),
+            bools: 0,
+            lists: 0,
+            objects: 0,
+            names: vec![],
+            days: true,
+            moments: true,
+        }
+    }
+
+    fn add(&mut self, raw: &str) {
+        let (mut inside, mut now) = (String::new(), Cow::Borrowed(raw));
+        // MongoDB's own tools write some types this way.
+        while now.starts_with('{')
+            && let [(n, v)] = &items(&now)[..]
+            && n.starts_with('$')
+        {
+            inside += &format!(".{n}");
+            now = v.clone().into();
+        }
+        self.mixed |= *self.inside.get_or_insert(inside.clone()) != inside;
+        self.values += 1;
+        match now.as_bytes().first() {
+            Some(b'"') => {
+                let s = unquote(&now).unwrap_or_default();
+                self.days = self.days && parse_date(&s).is_some();
+                self.moments = self.moments && moment(&s).is_some();
+                self.texts.text(&s);
+            }
+            Some(b'{') => {
+                self.objects += 1;
+                for (n, _) in items(&now) {
+                    if self.names.len() < FEW && !self.names.contains(&n) {
+                        self.names.push(n);
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.lists += 1;
+                let v = self.texts.vector;
+                self.texts.vector = v.and_then(|n| Some(vector::parse(&now)?.len()).filter(|m| n == 0 || n == *m));
+            }
+            Some(b't' | b'f') => self.bools += 1,
+            _ => self.numbers.text(&tidy(&now)),
+        }
+    }
+
+    /// The type, and what to say about it.
+    fn ty(&self) -> (Ty, String) {
+        let all = |n: usize| n == self.values;
+        // A number that MongoDB's tools wrote as a text.
+        let number = self.inside.as_ref().is_some_and(|i| i.contains(".$number"));
+        let numbers = if number { &self.texts } else { &self.numbers };
+        match self {
+            _ if self.values == 0 => (Ty::Text, "no values yet".into()),
+            _ if self.mixed => (Ty::Json, "not always stored the same way".into()),
+            _ if all(self.bools) => (Ty::Bool, String::new()),
+            _ if all(numbers.values) && numbers.int => (Ty::Int, String::new()),
+            _ if all(numbers.values) && numbers.decimal() => (Ty::Decimal, String::new()),
+            _ if all(self.texts.values) && self.days => (Ty::Date, String::new()),
+            _ if all(self.texts.values) && self.moments => (Ty::Instant, String::new()),
+            _ if all(self.texts.values) => (Ty::Text, self.texts.note(&Ty::Text)),
+            _ if all(self.lists) && self.texts.is_vector() => (Ty::Vector, String::new()),
+            _ if all(self.lists) => (Ty::Json, "lists; `.items()` makes rows of them".into()),
+            _ if all(self.objects) => {
+                let more = if self.names.len() == FEW { ", …" } else { "" };
+                (Ty::Json, format!("with {}{more}", self.names.join(", ").replace('\n', " ")))
+            }
+            _ if all(self.texts.values + self.numbers.values) => {
+                (Ty::Text, "some are numbers, and some are text".into())
+            }
+            _ => (Ty::Json, "values of several types".into()),
+        }
+    }
+}
+
+/// The fields of a file of JSON objects.
+async fn objects(e: &Engine, p: &Path) -> Result<Columns> {
+    let (mut rows, mut all, mut places) = (0, Vec::<(String, Shape)>::new(), HashMap::<String, usize>::new());
+    json_file::each(e, p, |row| {
+        rows += 1;
+        for (n, v) in row {
+            let i = *places.entry(n.to_string()).or_insert_with(|| {
+                all.push((n.to_string(), Shape::new()));
+                all.len() - 1
+            });
+            if *v != "null" {
+                all[i].1.add(v);
+            }
+        }
+        if all.len() > NAMES {
+            return Err(Error::Data(format!("its objects have more than {NAMES} different names")));
+        }
+        Ok(())
+    })
+    .await?;
+    let mut out = Columns::default();
+    for (n, s) in all {
+        let (ty, note) = s.ty();
+        let path = s.inside.as_ref().filter(|i| !i.is_empty() && !s.mixed).map(|i| format!("{n}{i}"));
+        out.add_at(&n, path, Ok(ty), s.values < rows, note);
+    }
+    if out.fields.iter().any(|f| f.note.starts_with("with ")) {
+        out.notes.push("A path makes a column of what is inside an object, as in `city: Text? from \"address.city\"`.");
+    }
+    Ok(out)
+}
+
 async fn file(e: &Engine, p: &Path) -> Result<Columns> {
+    if json_file::is(p) {
+        return objects(e, p).await;
+    }
     let raw = Store::file(e, &stored("", None, &[]), p).await?;
     let schema = raw.plan.schema().clone();
     let mut out = Columns::default();
@@ -744,8 +910,8 @@ impl Drafter<'_> {
                 if f.optional {
                     line.push('?');
                 }
-                if f.name != f.stored {
-                    line += &format!(" from \"{}\"", f.stored);
+                if f.name != *f.at() {
+                    line += &format!(" from \"{}\"", f.at());
                 }
                 lines.push((line, if key && f.note.is_empty() { &d.key_note } else { &f.note }));
             }
@@ -853,6 +1019,11 @@ pub async fn draft(e: &Engine, places: Vec<PathBuf>) -> Result<String> {
                     continue;
                 }
             };
+            for n in cols.notes.iter().map(|n| n.to_string()) {
+                if !notes.contains(&n) {
+                    notes.push(n);
+                }
+            }
             let used: Vec<String> =
                 tables.iter().map(|t: &Draft| t.name.clone()).chain(enums.iter().map(|e| e.0.clone())).collect();
             let name = name(&short, &used);

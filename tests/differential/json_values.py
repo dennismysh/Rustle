@@ -1,6 +1,6 @@
 """Random JSON documents read by random queries, against the same reads done here on Python's own JSON parser.
 Also breaks documents at random and checks that both sides agree on which are still JSON.
-Usage: json_values.py QUERIES SEED. PARQUET and DATABASE work as in common.py."""
+Usage: json_values.py QUERIES SEED. PARQUET, JSON and DATABASE work as in common.py."""
 import re, tempfile, time
 from common import *
 
@@ -172,6 +172,8 @@ def put(folder, docs, kind):
         if 'PARQUET' in os.environ:
             import pyarrow as pa, pyarrow.parquet as pq
             pq.write_table(pa.table({'id': list(range(len(docs))), 'data': pa.array(docs, pa.string())}), f'{folder}/docs.parquet', row_group_size=7)
+        elif 'JSON' in os.environ:
+            with open(f'{folder}/docs.json', 'w') as f: f.write('[' + ',\n'.join(f'{{"id": {i}, "data": {d}}}' for i, d in enumerate(docs)) + ']')
         else:
             with open(f'{folder}/docs.csv', 'w', newline='') as f: csv.writer(f).writerows([['id', 'data'], *enumerate(docs)])
         return docs
@@ -243,7 +245,7 @@ if __name__ == '__main__':
                 put(f'{tmp}/b{i}', [s], '')
                 valid.append((s, is_json(s)))
                 jobs.append(dict(src='table docs { key id: Int  data: Json }\ndocs | count', data=f'{tmp}/b{i}', params={}))
-            bad = [(s, ok, x) for (s, ok), x in zip(valid, rust(jobs)) if ok != ('rows' in x) or not ok and "isn't JSON" not in x['error']]
+            bad = [(s, ok, x) for (s, ok), x in zip(valid, rust(jobs)) if ok != ('rows' in x) or not ok and not re.search("isn't JSON|bad data: docs.json, line", x['error'])]
             for s, ok, x in bad[:4]: print(f'{s!r}\n  JSON for Python: {ok}\n  Rust: {str(x)[:300]}')
             print(f'{len(valid) - len(bad)} of {len(valid)} damaged documents judged alike, {sum(not v[1] for v in valid)} of them broken ({time.time() - t0:.0f}s)')
             wrong += len(bad)

@@ -112,8 +112,10 @@ impl Writer<'_> {
                     s
                 } else {
                     let stored = |t: &&crate::check::Table| {
-                        let from =
-                            t.from.as_deref().map(|f| f.rsplit(['/', '.']).find(|p| !["csv", "parquet"].contains(p)));
+                        let from = t
+                            .from
+                            .as_deref()
+                            .map(|f| f.rsplit(['/', '.']).find(|p| !crate::store::ENDINGS.contains(p)));
                         same_name(&t.name, id) || from.flatten().is_some_and(|f| same_name(f, id))
                     };
                     let Some(t) = self.schema.tables.iter().find(stored) else {

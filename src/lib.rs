@@ -256,7 +256,7 @@ impl Database {
     pub fn stored(&self, schema: &Schema, file: &std::path::Path) -> Option<String> {
         let place = |p: &PathBuf| p.canonicalize().ok();
         let folder = place(&file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(".".as_ref()).into())?;
-        if !["csv", "parquet"].contains(&file.extension()?.to_str()?)
+        if !store::ENDINGS.contains(&file.extension()?.to_str()?)
             || !self.places.iter().any(|p| place(p).as_ref() == Some(&folder))
         {
             return None;

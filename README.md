@@ -23,7 +23,7 @@ This is an early prototype.
 cargo run -- run tests/queries/16.rustle --schema examples/shop/schema.rustle --data examples/shop
 ```
 
-`--data` is a folder with a `TABLE.csv` or `TABLE.parquet` for each table, or a database (below). The result is a
+`--data` is a folder with a `TABLE.csv`, `TABLE.json` or `TABLE.parquet` for each table, or a database (below). The result is a
 table in a terminal, and otherwise one JSON object per row; [Get results out](#get-results-out) has the other forms.
 A value that its column's type can't hold as it is, such as `1.5` for an `Int`, stops the query with its column's name.
 `rustle check` prints the type of a query without reading data, and `rustle explain` prints the plan.
@@ -68,7 +68,7 @@ python3 -m http.server -d target/playground
 ```
 
 This makes a page with a query, its schema and its answer side by side, and nothing to install for whoever opens it. The
-type and any mistake show while you type, with a button for the repair. Drop your own CSV files on it, and it drafts
+type and any mistake show while you type, with a button for the repair. Drop your own CSV or JSON files on it, and it drafts
 their schema. The queries run in the page itself, with the same engine: files never leave the computer, and no server is
 involved. `target/playground` is a folder of plain files, 7.4 MB to load, that any web server can hand out.
 
@@ -226,6 +226,34 @@ Months that start on the 31st end with shorter months and go back to the 31st af
 
 Any join to ranges like these is fast: on 2 million orders and 2,192 days it takes under 0.1 seconds, where comparing
 every order with every day took 10 (`src/exec/within.rs`).
+
+## Use JSON files as tables
+
+```
+$ cat visits.jsonl
+{"id": 1, "page": "/menu", "user": {"name": "Ann", "address": {"city": "Durham"}}, "tags": ["new"]}
+{"id": 2, "page": "/", "user": {"name": "Bo"}}
+```
+
+```
+table visits {
+  key id: Id
+  page: Text
+  name: Text from "user.name"
+  city: Text? from "user.address.city"
+  tags: Json?
+}
+```
+
+A file is a list of objects, or one object after another, as in `.jsonl` and `.ndjson`. `rustle init` drafts the schema.
+
+- **A path makes a column** of a value inside objects, and then it's like any other: it can be a key, a reference or
+  required. What is under a list has many values; keep the list as `Json` and [flatten it](#read-json-whose-shape-varies).
+- **Each object is checked.** A value that doesn't fit its column stops the query with the line it's on, and so does text
+  that isn't JSON. Numbers keep their digits, and a number written as a text, such as `"12.50"`, can be a `Decimal`.
+- **`null` and a name that isn't there** are both `none`. A name that the schema doesn't mention is passed over.
+- Files are read in pieces, so they can be larger than memory. With one object on each line, several threads share the work.
+- What `mongoexport` writes works too: `key id: Id from "_id.$oid"`. `rustle init` finds those.
 
 ## Read JSON whose shape varies
 
@@ -583,6 +611,7 @@ python3 tests/differential/from_sql.py 1000 1      # `rustle from-sql`: random S
 python3 tests/differential/formats.py 1000 1       # CSV, Parquet and tables against the JSON of the same query (needs pyarrow)
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
+JSON=1 python3 tests/differential/random_queries.py               # the same from JSON files, written in many ways
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables
 DATABASE=sqlite python3 tests/differential/random_queries.py      # the same from a database; common.py has the others
 WEB=1 python3 tests/differential/random_queries.py                # the same as a browser runs it, after playground/build.sh

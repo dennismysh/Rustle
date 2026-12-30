@@ -2767,6 +2767,7 @@ dependencies = [
  "memchr",
  "mimalloc",
  "rmcp",
+ "serde",
  "serde_json",
  "sha2",
  "sqlparser",

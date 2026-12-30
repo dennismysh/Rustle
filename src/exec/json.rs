@@ -68,7 +68,7 @@ fn value(b: &[u8], mut i: usize) -> Option<usize> {
 }
 
 /// The text of a JSON string.
-fn unquote(s: &str) -> Option<Cow<'_, str>> {
+pub(crate) fn unquote(s: &str) -> Option<Cow<'_, str>> {
     let inner = s.strip_prefix('"')?.strip_suffix('"')?;
     if inner.contains('\\') { serde_json::from_str(s).ok().map(Cow::Owned) } else { Some(Cow::Borrowed(inner)) }
 }
@@ -154,7 +154,7 @@ pub fn tidy(s: &str) -> String {
 }
 
 /// The value at the end of these steps. Of two fields with one name the last counts, as in most readers of JSON.
-fn find<'a>(s: &'a str, steps: &[Step]) -> Option<&'a str> {
+pub(crate) fn find<'a>(s: &'a str, steps: &[Step]) -> Option<&'a str> {
     let mut now = s.trim_matches([' ', '\t', '\n', '\r']);
     for step in steps {
         let mut found = None;
@@ -196,7 +196,7 @@ fn split(s: &str) -> Option<(bool, &str, &str, &str)> {
 }
 
 /// The digits of a number and the power of ten to multiply them by.
-fn number(s: &str) -> Option<(bool, String, i64)> {
+pub(crate) fn number(s: &str) -> Option<(bool, String, i64)> {
     let (neg, a, b, e) = split(s)?;
     let whole = format!("{a}{b}");
     let short = whole.trim_start_matches('0').trim_end_matches('0');
@@ -210,7 +210,7 @@ fn number(s: &str) -> Option<(bool, String, i64)> {
 }
 
 /// A number in units of the last of `places` digits after the point. A tie goes to the even digit.
-pub(super) fn scaled(s: &str, places: u8, round: bool) -> Option<i128> {
+pub(crate) fn scaled(s: &str, places: u8, round: bool) -> Option<i128> {
     let (neg, digits, power) = number(s)?;
     let shift = power + places as i64;
     if digits.len() as i64 + shift > 38 {
@@ -238,7 +238,7 @@ fn number_text(s: &str) -> Option<Cow<'_, str>> {
 }
 
 /// An instant with `Z` or a distance from it, such as `+02:00`.
-pub(super) fn instant(s: &str) -> Option<i64> {
+pub(crate) fn instant(s: &str) -> Option<i64> {
     if let Some(t) = parse_instant(s) {
         return Some(t);
     }

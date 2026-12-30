@@ -135,6 +135,11 @@ const steps = {
     await run('more | count')
     await said('1 row')
     assert.equal(await text('#rows'), '3')
+    await own(['lines.JSONL', '{"id": 1, "city": {"id": 2}}\n'], ['list.json', '[{"id": 1}, {"id": 2}]'])
+    await said('1 row')
+    await run('lines | select { id, n: city.id.int() ?? 0, all: list | count }')
+    await said('1 row')
+    assert.equal((await text('#rows')).replace(/\s+/g, ' ').trim().slice(-5).replace(/ /g, ''), '122')
     await own(['notes.txt', 'hello'])
     await said('Only CSV')
   },

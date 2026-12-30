@@ -1,5 +1,5 @@
 """Drafts a schema with `rustle init` for random shops and for tables with odd names and values, then reads every table
-through its draft and compares each value with what was stored. Takes PARQUET and DATABASE like the others."""
+through its draft and compares each value with what was stored. Takes PARQUET, JSON and DATABASE like the others."""
 import csv, datetime as dt, os, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal as D
@@ -72,8 +72,11 @@ if __name__ == '__main__':
             found = parse(draft)
             for t, (names, rows) in tables.items():
                 got = found.get(t) or found.get(t + '.csv')
+                if not rows and 'JSON' in os.environ: continue  # an empty file has no names
                 left = [x for x in names if not got or x not in [f[1] for f in got[1]]]
+                if 'JSON' in os.environ: left = [x for x in left if any(r[names.index(x)] is not None for r in rows)]
                 if left: bad.append((place, f'{t}: no {left}\n{draft}')); continue
+                got = got[0], [f for f in got[1] if f[1] in names]
                 for f in got[1]: kinds[f[2]] = kinds.get(f[2], 0) + 1
                 jobs.append(dict(src=f'{draft}\n{got[0]} | select {{ {", ".join(f"f{i}: this.{f[0]}" for i, f in enumerate(got[1]))} }}', data=place, params={}))
                 order = [names.index(f[1]) for f in got[1]]
