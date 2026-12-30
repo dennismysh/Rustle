@@ -1,5 +1,6 @@
 use rustle_lang::check::Checked;
 use rustle_lang::error::{Error, Result};
+use rustle_lang::types::Language;
 use rustle_lang::{Database, GUIDE, Limits, Model, Options, Problem, Program, mcp, syntax, write_json};
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
@@ -19,6 +20,9 @@ Rustle: a typed relational query language
   rustle ask SCHEMA.rustle [TABLE] [options]
                                          have a model answer the questions a schema asks about rows, and save the
                                          answers as a table; without `--model`, only count what there is to ask
+  rustle types QUERY.rustle ... --to LANGUAGE
+                                         write the types of what these queries give and of their parameters, in
+                                         typescript, python or rust
   rustle metrics --schema FILE           list the metrics a schema defines, one JSON object each
   rustle guide                           print a short guide to the language, for people and AI assistants
   rustle mcp [options]                   serve the tables to an AI assistant over MCP, on standard input and output
@@ -145,6 +149,49 @@ async fn answers(db: &Database, checked: &Checked, table: Option<&str>, model: O
     }
 }
 
+/// Types for the results of some queries. It reads no data.
+fn types(mut args: impl Iterator<Item = String>) -> std::result::Result<(), Box<Problem>> {
+    let (mut files, mut schema, mut to) = (vec![], String::new(), None);
+    while let Some(a) = args.next() {
+        let Some(name) = a.strip_prefix("--") else {
+            files.push(PathBuf::from(a));
+            continue;
+        };
+        if name == "json-errors" {
+            continue;
+        }
+        let v = args.next().ok_or_else(|| usage(format!("`--{name}` needs a value")))?;
+        match name {
+            "schema" => schema = read(Path::new(&v))?,
+            "to" => {
+                let l = Language::named(&v);
+                to = Some(l.ok_or_else(|| usage(format!("`--to` takes typescript, python or rust, not `{v}`")))?);
+            }
+            _ => return Err(usage("`types` only takes `--to` and `--schema`").into()),
+        }
+    }
+    let to = to.ok_or_else(|| usage("types in which language? Give it with `--to`"))?;
+    let mut queries = vec![];
+    for f in &files {
+        let text = read(f)?;
+        // Among several files, one can be the schema.
+        if files.len() > 1 && syntax::parse(&text).is_ok_and(|p| p.main.is_none()) {
+            continue;
+        }
+        let checked = Program::new(&schema, &text).compile().inspect_err(|p| {
+            if files.len() > 1 && !p.in_schema && !std::env::args().any(|a| a == "--json-errors") {
+                eprintln!("in {}:", f.display());
+            }
+        })?;
+        queries.push((f.file_name().unwrap_or_default().to_string_lossy().into_owned(), checked));
+    }
+    if queries.is_empty() {
+        return Err(usage("which query? Give one or more files that each have one").into());
+    }
+    print!("{}", rustle_lang::types::write(to, &queries));
+    Ok(())
+}
+
 async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     let mut args = args.into_iter();
     let command = args.next().unwrap_or("--help".into());
@@ -156,7 +203,7 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
         print!("{GUIDE}");
         return Ok(());
     }
-    if !matches!(command.as_str(), "run" | "check" | "explain" | "init" | "mcp" | "metrics" | "why" | "ask") {
+    if !matches!(command.as_str(), "run" | "check" | "explain" | "init" | "mcp" | "metrics" | "why" | "ask" | "types") {
         return Err(usage(format!("unknown command `{command}`")).into());
     }
     let (mut query, mut schema, mut data): (Option<PathBuf>, Option<PathBuf>, Vec<PathBuf>) = (None, None, vec![]);
@@ -166,6 +213,9 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     let (why, ask) = (command == "why", command == "ask");
     let (mut table, mut model, mut at_most, mut at_once) = (None, None, None, 4);
     let (mut field, mut at, mut show, mut as_json) = (None, vec![], 20, false);
+    if command == "types" {
+        return types(args);
+    }
     if command == "mcp" {
         options.memory = Some(4 << 30);
         options.limits.time = Some(Duration::from_secs(30));

@@ -207,6 +207,50 @@ moods | where mood == angry | select { review.title, refund, product } | sort ti
   schema where it wouldn't be is refused.
 - `moods.csv` is written anew each time, so keep corrections by hand in a table of their own.
 
+## Use the results in your code
+
+```
+$ rustle types sales.rustle customers.rustle --schema shop.rustle --to typescript > queries.ts
+```
+
+`rustle types` writes the type of what each query gives, so an editor completes its fields and a compiler finds the ones
+that a changed query no longer has. It works from the queries alone and reads no data. For this query
+
+```
+param since: Date
+customers | select { name, best: this.orders | where placed >= since | select { id, status, sales: total(this) } }
+```
+
+it writes, beside the enum `Status`:
+
+```ts
+export interface CustomersBest {
+  id: number | string;
+  status: Status;
+  sales: number; // a decimal
+}
+
+/** A row of `customers.rustle`. */
+export interface Customers {
+  name: string;
+  best: CustomersBest[];
+}
+
+/** The parameters of `customers.rustle`. */
+export interface CustomersParams {
+  since: string; // a date, such as 2026-01-31
+}
+```
+
+- `--to python` writes dataclasses and a function for each query that reads a line of `rustle run`, as in
+  `read_customers(line)`. Dates, times and decimals become `date`, `datetime` and `Decimal`. Don't name the file
+  `types.py`, which Python has already.
+- `--to rust` writes structs for serde, with the crates they need listed at the top. Reading a line is
+  `serde_json::from_str::<Customers>(line)`. A decimal of more than 28 digits doesn't fit there, and reading it fails.
+- An `Id` can be a number or a text, and only the data says which. Write `key id: Int` or `key id: Text` in the schema to
+  settle it for the key and every reference to it.
+- In TypeScript a decimal is a `number`, because that is what `JSON.parse` makes of it. It keeps about 15 digits.
+
 ## See where a number comes from
 
 ```
@@ -330,6 +374,7 @@ values and layout. Where two repairs would mean different things, it offers neit
 | `src/exec` | Checked arithmetic, grouping and joining in one step, joining to ranges, `expand`, and running within a memory limit |
 | `src/problem.rs` | Errors as data, and finding a repair that works |
 | `src/why.rs` | The rows behind a number, by rewriting the checked query to carry them along |
+| `src/types.rs` | Types for other languages |
 | `src/mcp.rs` | The server for AI assistants |
 | `src/store` | Opening files and database tables, checking the data, and drafting schemas |
 
@@ -369,6 +414,7 @@ python3 tests/differential/json_values.py 2000 1   # random JSON documents again
 python3 tests/differential/vectors.py 300 1        # nearest rows against the same worked out in Python
 python3 tests/differential/every.py 1000 1         # steps in time and rows by range, the same way
 python3 tests/differential/ask.py 50 1             # a stand-in model that slips up, with runs killed halfway
+python3 tests/differential/languages.py 200 1      # `rustle types` and real rows, past tsc, mypy and cargo
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables
