@@ -97,6 +97,25 @@ It only measures whole rows of its table, each once. After a `flatten` that repe
 and so is a bare `revenue` beside other fields, which would be the same total in every row. The text in quotes is
 optional. `rustle metrics --schema FILE` lists them, and an AI assistant is told to use them.
 
+## Limit what a run may use
+
+```
+rustle run QUERY.rustle --schema shop.rustle --max-time 30s --max-read 10GB --max-rows 1000 --memory 2GB
+```
+
+| Option | Stops a run |
+| --- | --- |
+| `--max-time` | after this long, connecting and checking the data included |
+| `--max-read` | before reading more than this from files, or after a database has sent more |
+| `--max-rows` | after this many rows of the result, which are printed |
+
+A run that is stopped fails with an error that names the limit. Postgres, MySQL and SQLite are given the same time limit,
+so they stop working on the query too. `--max-read` counts the data that Rustle reads to check keys and references. It
+can't count what a database reads on its own side to answer.
+
+`rustle mcp` sets 30 seconds, 10 GB and 4 GB of memory unless you say otherwise. Time and data count for each query; the
+memory is shared. `none` lifts a limit, as in `--max-time none`.
+
 ## Use it from an AI assistant
 
 `rustle mcp` is a server for assistants that speak the [Model Context Protocol](https://modelcontextprotocol.io). Most
@@ -116,7 +135,7 @@ clients take a configuration like this:
 
 The assistant gets five tools: `guide` (how to write Rustle), `schema`, `check`, `explain` and `run`. Without `--schema`,
 the server drafts one when it starts. It only reads, only from the tables in the schema, and gives at most 1,000 rows at
-a time. There is no time limit on a query yet. Rows that the assistant reads go to whoever runs its model, so leave out
+a time. Each query has [limits](#limit-what-a-run-may-use). Rows that the assistant reads go to whoever runs its model, so leave out
 of the schema what it shouldn't see.
 
 **The guide** is [docs/guide.md](docs/guide.md), about 1,400 words. `rustle guide` prints it, for an assistant without MCP.

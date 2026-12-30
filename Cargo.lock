@@ -2756,6 +2756,7 @@ name = "rustle-lang"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "bytes",
  "datafusion",
  "futures",
  "hashbrown 0.17.2",

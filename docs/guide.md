@@ -191,3 +191,6 @@ Braces are the safer choice when the text is generated.
 
 The error has a line, a column and often a `fix` or a `corrected` query. A correction checks against the schema, but
 read it before you use it: a misspelled name was matched to the closest one that fits.
+
+An error of the kind `limit` means that the query was fine but used too much time or data. Put `where` before `group` and
+nested queries, and select only the fields you need.

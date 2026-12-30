@@ -697,7 +697,7 @@ impl Drafter<'_> {
 
 /// A schema for everything in these places, as text.
 pub async fn draft(e: &Engine, places: Vec<PathBuf>) -> Result<String> {
-    let mut store = Store::new(places);
+    let mut store = Store::new(places, e.budget.clone());
     store.connect().await?;
     let (mut tables, mut notes) = (Vec::<Draft>::new(), Vec::<String>::new());
     let mut enums: Vec<(String, Vec<String>)> = vec![];

@@ -15,8 +15,9 @@ path = "src/main.rs"
 
 [dependencies]
 datafusion = { version = "=56.1.0", default-features = false, features = ["nested_expressions", "parquet", "recursive_protection", "datetime_expressions", "string_expressions", "unicode_expressions"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 futures = "0.3"
+bytes = "1"
 hashbrown = "0.17"
 async-trait = "0.1"
 mimalloc = "0.1"

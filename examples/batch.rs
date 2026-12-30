@@ -11,7 +11,7 @@ async fn one(job: &serde_json::Value) -> rustle_lang::error::Result<String> {
     let memory = job["memory"].as_u64().map(|m| m as usize);
     let db = Database::open(
         job["data"].as_str().unwrap(),
-        Options { memory, threads: Some(2), eager: std::env::var_os("EAGER").is_some() },
+        Options { memory, threads: Some(2), eager: std::env::var_os("EAGER").is_some(), ..Options::default() },
     )?;
     let plan = db.plan(&q, &params).await?;
     db.json(plan).await
