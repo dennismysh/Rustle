@@ -98,6 +98,24 @@ order_items
   table that has it once, here `orders`. Write `repeated(x)` only if counting it many times is what you mean.
 - `sum` of nothing is 0. `avg`, `min` and `max` of nothing are `none`.
 
+## Metrics
+
+A metric is a number with one agreed definition, usually kept in the schema. If the schema has one for what you need, use
+it instead of writing the formula again. It is a stage that measures rows of its own table.
+
+```rustle
+metric revenue "Money from orders that were paid" = orders | where status == Paid || status == Shipped
+  | flatten items as i | sum(i.qty * i.price)
+metric order_count = orders | count
+metric average_order "Revenue per order" = divide(revenue, order_count, 2)
+
+orders | group month(placed) as m | select { m, sales: rows | revenue, each: rows | average_order } | sort m
+```
+
+`rows | revenue` measures a group, `this.orders | revenue` one customer's orders, and `orders | revenue` all of them. A
+metric reads one table and gives one value. Its rows have to be whole rows of that table, so filter them first, but
+don't `flatten` or `select`.
+
 ## Missing values
 
 There is no NULL. A value that may be missing has a type ending in `?`, and is `none` or `some(x)`.

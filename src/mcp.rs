@@ -27,6 +27,7 @@ the answer says where and why, often with a `corrected` query; see that it still
 struct Shared {
     db: Database,
     schema: String,
+    instructions: String,
 }
 
 #[derive(Clone)]
@@ -34,12 +35,19 @@ struct Server(Arc<Shared>);
 
 /// Answers requests until the client hangs up.
 pub async fn serve(db: Database, schema: String) -> Result<()> {
-    if let Err(p) = Program::new(&schema, "1").compile() {
-        // The query is fine, so what is wrong is the schema.
-        return Err(p.error);
+    // The query is fine, so what can be wrong is the schema.
+    let checked = Program::new(&schema, "1").compile().map_err(|p| p.error)?;
+    let mut instructions = INSTRUCTIONS.to_string();
+    if !checked.metrics.is_empty() {
+        let names: Vec<_> = checked.metrics.iter().map(|m| format!("`{}`", m.name)).collect();
+        instructions += &format!(
+            " The schema defines metrics: {}. When a question asks for one of these, use it instead of working out a \
+             formula, and say which one you used.",
+            names.join(", ")
+        );
     }
     let broken = |e: String| Error::Engine(format!("the MCP connection failed: {e}"));
-    let server = Server(Arc::new(Shared { db, schema }));
+    let server = Server(Arc::new(Shared { db, schema, instructions }));
     let running = server.serve(rmcp::transport::stdio()).await.map_err(|e| broken(e.to_string()))?;
     running.waiting().await.map(|_| ()).map_err(|e| broken(e.to_string()))
 }
@@ -65,8 +73,12 @@ fn tools() -> Vec<Tool> {
         Tool::new(name, about, schema).with_annotations(hints)
     };
     vec![
-        tool("guide", "How to write Rustle, in about 1,200 words. Read it once before writing a query.", json!({})),
-        tool("schema", "The tables, with their fields, keys and references, as Rustle declares them.", json!({})),
+        tool("guide", "How to write Rustle, in about 1,400 words. Read it once before writing a query.", json!({})),
+        tool(
+            "schema",
+            "The tables, with their fields, keys and references, and the metrics with what they mean.",
+            json!({}),
+        ),
         tool(
             "check",
             "Checks a query without reading data. Gives the type of its result, or what is wrong and how to fix it.",
@@ -142,7 +154,7 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("rustle", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(self.0.instructions.clone())
     }
 
     async fn list_tools(

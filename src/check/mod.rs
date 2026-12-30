@@ -19,6 +19,24 @@ pub struct Checked {
     pub params: Vec<(String, Ty, Option<Core>)>,
     pub ty: Ty,
     pub main: Core,
+    pub metrics: Vec<Metric>,
+}
+
+/// A metric that was checked. It gives one plain value for any rows of its table.
+#[derive(Clone, Debug)]
+pub struct Metric {
+    pub name: String,
+    pub about: Option<String>,
+    pub table: String,
+    pub ty: Ty,
+}
+
+impl Metric {
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name, "about": self.about, "measures": self.table, "type": self.ty.to_string()
+        })
+    }
 }
 
 /// Where a value came from: a field path in the current row, with `Some("")` for the row itself.
@@ -38,6 +56,11 @@ struct Checker<'a> {
     slots: Slot,
     /// Functions and lets being expanded, to catch definitions that use themselves.
     stack: Vec<String>,
+    metrics: Vec<Metric>,
+    /// While a metric measures some rows: its table, and the rows that stand for it.
+    given: Option<(String, Ty, Slot)>,
+    /// The tables read by name so far, which is how a metric's own table is found.
+    read: Vec<String>,
 }
 
 fn err<T>(pos: Pos, m: impl Into<String>) -> Result<T> {
@@ -50,7 +73,8 @@ fn join_path(p: &str, f: &str) -> String {
 
 pub fn check(d: &Program) -> Result<Checked> {
     let schema = Schema::new(d)?;
-    let mut c = Checker { d, schema, params: vec![], slots: 0, stack: vec![] };
+    let mut c =
+        Checker { d, schema, params: vec![], slots: 0, stack: vec![], metrics: vec![], given: None, read: vec![] };
     let mut params = vec![];
     for p in &d.params {
         let ty = c.schema.ty(&p.ty)?;
@@ -65,9 +89,13 @@ pub fn check(d: &Program) -> Result<Checked> {
         params.push((p.name.clone(), ty.clone(), default));
         c.params.push((p.name.clone(), ty));
     }
+    for m in &d.metrics {
+        c.metric(&m.name, m.pos)?;
+    }
+    c.read.clear();
     let Some(main) = &d.main else { return err(Pos::default(), "there is no query here, only definitions") };
     let (ty, main, _) = c.expr(main, &[])?;
-    Ok(Checked { schema: c.schema, params, ty, main })
+    Ok(Checked { schema: c.schema, params, ty, main, metrics: c.metrics })
 }
 
 impl Checker<'_> {
@@ -138,8 +166,20 @@ impl Checker<'_> {
             self.stack.pop();
             return r.map(|(t, c, _)| (t, c, None));
         }
-        if let Some(t) = self.schema.table(n) {
-            return Ok((Ty::set(Ty::Row(n.into()), [t.key_set()]), Core::Table(n.into()), None));
+        if let Some(m) = d.metrics.iter().find(|m| m.name == n) {
+            let table = self.metric(n, pos)?.table;
+            // Beside other fields it would be the same total in every row, which is rarely what was meant.
+            if !sc.is_empty() {
+                let m = format!(
+                    "`{n}` needs the rows to measure, as in `rows | {n}`; for the whole table, write `db.{table} | {n}`"
+                );
+                return err(pos, m);
+            }
+            let (t, c, _) = self.expr(&m.body, &[])?;
+            return Ok((t, c, None));
+        }
+        if let Some((t, c)) = self.table(n) {
+            return Ok((t, c, None));
         }
         if outer {
             return err(pos, format!("`{n}` belongs to an outer row; name that row with `as`"));
@@ -158,6 +198,93 @@ impl Checker<'_> {
                 err(pos, format!("unknown name `{n}`{hint}"))
             }
         }
+    }
+
+    /// All rows of a table, or the rows being measured if this is inside a metric.
+    fn table(&mut self, n: &str) -> Option<(Ty, Core)> {
+        let t = self.schema.table(n)?;
+        if let Some((table, ty, s)) = &self.given
+            && table == n
+        {
+            return Some((ty.clone(), Core::Var(*s)));
+        }
+        let ty = Ty::set(Ty::Row(n.into()), [t.key_set()]);
+        self.read.push(n.into());
+        Some((ty, Core::Table(n.into())))
+    }
+
+    /// Checks a metric's definition, once.
+    fn metric(&mut self, n: &str, pos: Pos) -> Result<Metric> {
+        if let Some(m) = self.metrics.iter().find(|m| m.name == n) {
+            return Ok(m.clone());
+        }
+        let d = self.d;
+        let m = d.metrics.iter().find(|m| m.name == n).unwrap();
+        if self.stack.iter().any(|x| x == n) {
+            return err(pos, format!("`{n}` is defined in terms of itself"));
+        }
+        let at = m.pos;
+        self.stack.push(n.into());
+        let (given, read) = (self.given.take(), std::mem::take(&mut self.read));
+        let r = self.expr(&m.body, &[]);
+        self.given = given;
+        let mut tables = std::mem::replace(&mut self.read, read);
+        self.stack.pop();
+        let (ty, ..) = r?;
+        let plain = if let Ty::Option(t) = &ty { t } else { &ty };
+        use Ty::*;
+        if !matches!(plain, Bool | Int | Decimal | Text | Date | Instant | Duration | Enum(_)) {
+            return err(m.pos, format!("the metric `{n}` must be one plain value, found `{ty}`"));
+        }
+        tables.sort();
+        tables.dedup();
+        let table = match &tables[..] {
+            [t] => t.clone(),
+            [] => return err(m.pos, format!("the metric `{n}` reads no table, so there are no rows to measure")),
+            [a, b, ..] => {
+                let m = format!(
+                    "the metric `{n}` reads both `{a}` and `{b}`; start from one, and follow its references to the other"
+                );
+                return err(at, m);
+            }
+        };
+        self.metrics.push(Metric { name: n.into(), about: m.about.clone(), table, ty });
+        Ok(self.metrics.last().unwrap().clone())
+    }
+
+    /// `rows | revenue`: the metric's definition, with these rows in place of its table.
+    fn measure(&mut self, n: &str, t: Ty, c: Core, pos: Pos) -> Result<(Ty, Core)> {
+        let table = self.metric(n, pos)?.table;
+        let whole = self.schema.table(&table).unwrap().key_set();
+        let fits = |k: &Coll| {
+            if k.elem == Ty::Row(table.clone()) {
+                return true;
+            }
+            // Rows with fields added by `with` will do, as long as each still stands once.
+            let (Some(r), Some(all)) = (self.schema.record(&k.elem), self.schema.record(&Ty::Row(table.clone())))
+            else {
+                return false;
+            };
+            k.keys.iter().any(|key| key.is_subset(&whole))
+                && all.fields.iter().all(|(f, t)| r.fields.iter().any(|x| x.0 == *f && self.schema.same(&x.1, t)))
+        };
+        let t = match t {
+            Ty::Coll(k) if fits(&k) => Coll { det: None, via: None, ..*k }.into(),
+            t => {
+                let m = format!("`{n}` measures rows of `{table}`, each standing once, and these are `{t}`");
+                return err(pos, m);
+            }
+        };
+        let s = self.slot();
+        let given = self.given.replace((table, t, s));
+        let d = self.d;
+        let r = self.expr(&d.metrics.iter().find(|m| m.name == n).unwrap().body, &[]);
+        self.given = given;
+        let (t, body, _) = r.map_err(|e| match e {
+            Error::Type(_, m) => Error::Type(pos, format!("in `{n}`: {m}")),
+            e => e,
+        })?;
+        Ok((t, Core::Let(s, c.into(), body.into())))
     }
 
     /// Field access on a value that is present.
@@ -221,8 +348,8 @@ impl Checker<'_> {
                 if let ExprKind::Name(db) = &x.kind
                     && db == "db"
                 {
-                    let Some(t) = self.schema.table(f) else { return err(pos, format!("no table `{f}`")) };
-                    return plain(Ty::set(Ty::Row(f.clone()), [t.key_set()]), Core::Table(f.clone()));
+                    let Some((t, c)) = self.table(f) else { return err(pos, format!("no table `{f}`")) };
+                    return plain(t, c);
                 }
                 let (mut t, mut c, mut p) = self.expr(x, sc)?;
                 if let Ty::Loose(tab) = &t {
@@ -588,6 +715,12 @@ impl Checker<'_> {
     fn stage(&mut self, st: &Stage, t: Ty, c: Core, sc: &[Scope], alias: Option<&str>) -> Result<(Ty, Core)> {
         let pos = st.pos;
         if let StageKind::Call(n, args) = &st.kind {
+            if self.d.metrics.iter().any(|m| m.name == *n) {
+                if !args.is_empty() {
+                    return err(pos, format!("the metric `{n}` takes no arguments"));
+                }
+                return self.measure(n, t, c, pos);
+            }
             if !self.d.functions.iter().any(|f| f.name == *n) {
                 return err(pos, format!("unknown stage `{n}`"));
             }

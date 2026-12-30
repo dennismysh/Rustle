@@ -7,6 +7,7 @@ struct Client {
     server: Child,
     lines: BufReader<ChildStdout>,
     id: u64,
+    hello: Value,
 }
 
 impl Client {
@@ -19,12 +20,13 @@ impl Client {
             .spawn()
             .unwrap();
         let lines = BufReader::new(server.stdout.take().unwrap());
-        let mut c = Client { server, lines, id: 0 };
+        let mut c = Client { server, lines, id: 0, hello: Value::Null };
         let hello = json!({
             "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" }
         });
         let r = c.ask("initialize", hello);
         assert_eq!(r["serverInfo"]["name"], "rustle");
+        c.hello = r;
         c.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
         c
     }
@@ -82,6 +84,21 @@ fn an_assistant_can_explore_and_query() {
     let q = "param wanted: orders\nparam note: Text?\norders | where id == wanted | select { id }";
     assert_eq!(c.run(json!({ "query": q, "params": { "wanted": 3, "note": null } }))["rows"], json!([{ "id": 3 }]));
     assert_eq!(c.run(json!({ "query": q }))["error"]["message"], "the parameter `wanted` needs a value");
+}
+
+#[test]
+fn an_assistant_is_told_about_metrics() {
+    let path = std::env::temp_dir().join(format!("rustle-{}-metrics.rustle", std::process::id()));
+    let schema = std::fs::read_to_string("examples/shop/schema.rustle").unwrap();
+    std::fs::write(&path, schema + "\nmetric order_count \"All orders\" = orders | count").unwrap();
+    let mut c = Client::new(&["--schema", path.to_str().unwrap(), "--data", "examples/shop"]);
+    assert!(c.hello["instructions"].as_str().unwrap().contains("defines metrics: `order_count`"));
+    assert!(c.call("schema", json!({})).1.contains("All orders"));
+    let q = "customers | where id == id | select { id, n: this.orders | order_count } | sort id | take 1";
+    assert_eq!(c.run(json!({ "query": q }))["rows"][0]["n"], 2);
+    let out = Command::new(env!("CARGO_BIN_EXE_rustle")).args(["metrics", "--schema"]).arg(&path).output().unwrap();
+    let m: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(m, json!({ "name": "order_count", "about": "All orders", "measures": "orders", "type": "Int" }));
 }
 
 #[test]

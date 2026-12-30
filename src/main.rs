@@ -11,6 +11,7 @@ Rustle: a typed relational query language
   rustle check QUERY.rustle [options]    print the type of the result without reading data
   rustle explain QUERY.rustle [options]  print the plan DataFusion would run
   rustle init --data PLACE               draft a schema for the tables there, to save as a .rustle file
+  rustle metrics --schema FILE           list the metrics a schema defines, one JSON object each
   rustle guide                           print a short guide to the language, for people and AI assistants
   rustle mcp [options]                   serve the tables to an AI assistant over MCP, on standard input and output
 
@@ -63,7 +64,7 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
         print!("{GUIDE}");
         return Ok(());
     }
-    if !matches!(command.as_str(), "run" | "check" | "explain" | "init" | "mcp") {
+    if !matches!(command.as_str(), "run" | "check" | "explain" | "init" | "mcp" | "metrics") {
         return Err(usage(format!("unknown command `{command}`")).into());
     }
     let (mut query, mut schema, mut data): (Option<PathBuf>, Option<PathBuf>, Vec<PathBuf>) = (None, None, vec![]);
@@ -110,6 +111,16 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
         return Ok(());
     }
     let schema = schema.map(|s| read(&s)).transpose()?;
+    if command == "metrics" {
+        if query.is_some() || !params.is_empty() || !data.is_empty() {
+            return Err(usage("`metrics` only takes `--schema`").into());
+        }
+        let schema = schema.ok_or_else(|| usage("which schema? Give it with `--schema`"))?;
+        for m in Program::new(&schema, "1").compile()?.metrics {
+            println!("{}", m.json());
+        }
+        return Ok(());
+    }
     if command == "mcp" {
         if query.is_some() || !params.is_empty() {
             return Err(usage("`mcp` takes no query and no parameters; the assistant gives those").into());

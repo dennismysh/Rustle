@@ -4,6 +4,7 @@
 //! further than it did, so a guess that doesn't fit the schema is never shown. It can still differ from what was meant.
 use crate::check::Checked;
 use crate::error::{Error, Pos};
+use crate::syntax::STAGES;
 use crate::syntax::ast::Expr;
 use crate::{compile, syntax};
 use serde_json::{Map, Value, json};
@@ -72,8 +73,12 @@ impl Program {
                 let m = "a query can't declare tables here; use the ones in the schema";
                 return Err(Error::Type(t.pos, m.into()).into());
             }
-            let parts =
-                own.main.iter().chain(own.lets.iter().map(|l| &l.1)).chain(own.functions.iter().map(|f| &f.body));
+            let parts = own
+                .main
+                .iter()
+                .chain(own.lets.iter().map(|l| &l.1))
+                .chain(own.functions.iter().map(|f| &f.body))
+                .chain(own.metrics.iter().map(|m| &m.body));
             if parts.map(Expr::depth).max() > Some(DEEPEST) {
                 return Err(Error::Unsupported(format!("more than {DEEPEST} expressions inside each other")).into());
             }
@@ -255,33 +260,6 @@ fn repair(
 }
 
 const AGGREGATES: [&str; 9] = ["count", "empty", "sum", "min", "max", "avg", "any", "all", "first"];
-const STAGES: [&str; 25] = [
-    "where",
-    "with",
-    "select",
-    "group",
-    "flatten",
-    "union",
-    "minus",
-    "intersect",
-    "sort",
-    "take",
-    "first",
-    "distinct",
-    "expand",
-    "scan",
-    "lag",
-    "count",
-    "empty",
-    "sum",
-    "min",
-    "max",
-    "avg",
-    "any",
-    "all",
-    "as",
-    "end",
-];
 const FUNCTIONS: [&str; 10] =
     ["divide", "repeated", "month", "year", "lower", "upper", "trim", "contains", "starts_with", "ends_with"];
 const TYPES: [&str; 7] = ["Id", "Int", "Decimal", "Text", "Bool", "Date", "Instant"];
@@ -412,6 +390,7 @@ fn near<'a>(text: &'a str, w: &str) -> Vec<&'a str> {
     let own = text.split(|c| !is_word(c)).filter(|x| x.starts_with(|c: char| !c.is_ascii_digit()));
     let mut found: Vec<_> = own
         .chain(STAGES)
+        .chain(["as", "end"])
         .chain(FUNCTIONS)
         .chain(TYPES)
         .filter(|x| *x != w)
@@ -558,6 +537,10 @@ fn candidates(text: &str, at: usize, m: &str) -> Vec<Edit> {
     }
 
     // Something left out.
+    if m.contains("needs the rows to measure") {
+        edit(at, 0, &format!("{word}: rows | "));
+        edit(at, 0, "rows | ");
+    }
     if STAGES.contains(&word) && m.contains(&format!("`{word}`")) {
         edit(at, 0, "| ");
     }

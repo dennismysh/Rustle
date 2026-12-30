@@ -6,6 +6,7 @@ pub mod literal;
 mod parser;
 
 use crate::error::Result;
+pub(crate) use parser::STAGES;
 
 /// Parses a program written with braces, with indentation, or with both.
 pub fn parse(src: &str) -> Result<ast::Program> {
