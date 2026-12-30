@@ -1108,8 +1108,15 @@ impl Checker<'_> {
             StageKind::Set(op, e) => {
                 must_be_set()?;
                 let (u, x, _) = self.expr(e, sc)?;
+                let mut k = k.clone();
+                let filled = match (op, &u) {
+                    (SetOp::Union, Ty::Coll(u)) if !u.list => self.schema.filled(&k.elem, &u.elem),
+                    _ => None,
+                };
+                let fits = filled.is_some() || self.schema.same(&k.clone().into(), &u);
+                k.elem = filled.unwrap_or(k.elem);
                 let me: Ty = k.clone().into();
-                if !self.schema.same(&me, &u) {
+                if !fits {
                     return err(pos, format!("`{word}` needs two sets of the same type, found `{me}` and `{u}`"));
                 }
                 let t = match (op, u) {

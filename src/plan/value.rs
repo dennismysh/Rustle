@@ -3,6 +3,7 @@
 //! Records, options and nested sets never reach the engine until something needs them as data, so
 //! adding a field or following a reference costs nothing by itself.
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::logical_expr::{Expr, LogicalPlan, lit};
 use std::collections::HashMap;
@@ -126,6 +127,32 @@ impl Val {
             Val::Nested(n) => Val::Nested(Nested { rel: n.rel.clone(), out: n.out.iter().map(f).collect() }),
             Val::Many { table, via, key } => Val::Many { table: table.clone(), via: via.clone(), key: f(key) },
             Val::Array(e) => Val::Array(f(e)),
+        }
+    }
+
+    /// Gives a field that is always `none` the columns that it has in another record.
+    pub fn fill(&mut self, other: &Val) {
+        let (Val::Rec(fs), Val::Rec(others)) = (self, other) else { return };
+        for f in fs {
+            if let (Val::Opt(_, v), Some(Val::Opt(_, o))) =
+                (&mut f.val, others.iter().find(|x| x.name == f.name).map(|x| &x.val))
+                && matches!(**v, Val::Never)
+            {
+                **v = o.empty();
+            }
+        }
+    }
+
+    /// The same columns with nothing in them.
+    fn empty(&self) -> Val {
+        match self {
+            Val::S(s) => match ScalarValue::try_from(&s.dt) {
+                Ok(null) => Val::S(s.with(lit(null))),
+                Err(_) => Val::Never,
+            },
+            Val::Opt(_, v) => Val::Opt(lit(false), v.empty().into()),
+            Val::Rec(fs) => Val::Rec(fs.iter().map(|x| Field { val: x.val.empty(), ..x.clone() }).collect()),
+            _ => Val::Never,
         }
     }
 

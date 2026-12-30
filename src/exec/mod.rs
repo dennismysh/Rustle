@@ -107,6 +107,8 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
         config = config.with_target_partitions(2);
     }
     let opts = config.options_mut();
+    // DataFusion's two planners disagree on whether `if x > y then x else 1` can be missing, and stop at that. It can't.
+    opts.execution.skip_physical_aggregate_schema_check = true;
     opts.optimizer.prefer_hash_join = mode == Mode::Hash;
     // Drops rows as they are read. The filter can come from a join, once it knows which keys it needs.
     opts.execution.parquet.pushdown_filters = true;

@@ -373,3 +373,44 @@ async fn division_and_averages() {
         assert!(r.as_ref().is_err_and(|e| e.starts_with("overflow")), "{q}: {r:?}");
     }
 }
+
+#[tokio::test]
+async fn a_union_keeps_each_field_apart() {
+    let d = numbers("union");
+    // Both fields are one column on the left, and differ on the right.
+    let q = "n | where id.g == 2 | select { x: b, y: b } | union (n | where g == 2 | select { x: a, y: b })";
+    assert_eq!(run(&d, &format!("{NUMBERS}{q}")).await.unwrap(), [r#"{"x":0,"y":0}"#, r#"{"x":7,"y":0}"#]);
+    // A field that is always missing takes its type from the other side, whichever that is.
+    let (all, none) = ("n | where g == 2 | select { b, d: some(d) }", "n | where g == 2 | select { b, d: none }");
+    for q in [format!("{all} | union ({none})"), format!("{none} | union ({all})")] {
+        let rows = run(&d, &format!("{NUMBERS}{q}")).await.unwrap();
+        assert_eq!(rows, [r#"{"b":0,"d":0.125}"#, r#"{"b":0,"d":null}"#], "{q}");
+    }
+    assert!(compile(&format!("{NUMBERS}{all} | union (n | select {{ b, d: some(b) }})")).is_err());
+    assert!(compile(&format!("{NUMBERS}{all} | minus ({none})")).is_err());
+}
+
+#[tokio::test]
+async fn an_if_on_arithmetic_can_choose_options() {
+    let d = numbers("branch");
+    let q = "n | where g == 2 | select { id, x: if a * 2 > 9 then some(b) else none, y: if a + 1 > 9 then some(\"y\") else none }";
+    assert_eq!(run(&d, &format!("{NUMBERS}{q}")).await.unwrap(), [r#"{"id":3,"x":0,"y":null}"#]);
+    // Nothing says which way it goes when the arithmetic overflows, so the query stops.
+    for q in [
+        "n | select { id, x: if a * 2 > 9 then some(b) else none }",
+        "n | where (if a * 2 > 9 then some(b) else none) is none",
+    ] {
+        let r = run(&d, &format!("{NUMBERS}{q}")).await;
+        assert!(r.as_ref().is_err_and(|e| e.starts_with("overflow")), "{q}: {r:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_value_picked_by_comparing_it_can_be_told_apart() {
+    let d = numbers("picked");
+    let pick = "n | where a < 9 | select { g, x: if a > g then a else 1 }";
+    let all = run(&d, &format!("{NUMBERS}{pick} | distinct")).await.unwrap();
+    assert!(!all.is_empty());
+    let with = format!("{NUMBERS}{pick} | union ({pick})");
+    assert_eq!(run(&d, &with).await.unwrap(), all);
+}
