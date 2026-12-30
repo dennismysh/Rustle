@@ -458,6 +458,26 @@ impl Checker<'_> {
                 }
                 self.builtin(f, a, sc, pos)
             }
+            ExprKind::Every(n, unit, a, b) => {
+                let (ta, ca, _) = self.expr(a, sc)?;
+                let (tb, cb, _) = self.expr(b, sc)?;
+                let inner = |t: Ty| if let Ty::Option(t) = t { *t } else { t };
+                let (ta, tb) = (inner(ta), inner(tb));
+                let t = if ta == Ty::Never { tb.clone() } else { ta.clone() };
+                if !matches!(t, Ty::Date | Ty::Instant) {
+                    return err(a.pos, format!("`every` goes from one Date or Instant to another, not from `{t}`"));
+                }
+                if tb != t && tb != Ty::Never {
+                    return err(b.pos, format!("`every` has to start and end alike, not go from `{t}` to `{tb}`"));
+                }
+                if t == Ty::Date && matches!(unit, Unit::Minute | Unit::Hour) {
+                    return err(pos, "a `Date` moves only by whole days; use an `Instant` for hours and minutes");
+                }
+                let fields = ["start", "next"].map(|f| (f.to_string(), t.clone())).to_vec();
+                let elem = Ty::Record(Record { fields, virt: Fields::new() });
+                let keys = ["start", "next"].map(|f| [f.to_string()].into());
+                plain(Ty::set(elem, keys), Core::Every(*n, *unit, ca.into(), cb.into()))
+            }
             ExprKind::Record(fs) => {
                 let (mut ts, mut cs) = (vec![], vec![]);
                 for (n, x) in fs {

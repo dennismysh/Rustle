@@ -16,7 +16,7 @@ use crate::exec::functions::{self as f, Math};
 use crate::exec::only::UNIQUE;
 use crate::exec::total;
 use crate::exec::{Checked, Expand as ExpandNode};
-use crate::exec::{json, vector};
+use crate::exec::{every, json, vector};
 use crate::syntax::ast::{Agg, Lit, Op, SetOp};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::metadata::FieldMetadata;
@@ -86,6 +86,14 @@ fn one_row(p: &LogicalPlan) -> bool {
         LogicalPlan::EmptyRelation(e) => e.produce_one_row,
         _ => false,
     }
+}
+
+/// What the elements of a list are.
+enum Listed {
+    Items,
+    Entries,
+    /// Of this type.
+    Steps(DataType),
 }
 
 /// A total over some rows, for computing several together.
@@ -1452,25 +1460,60 @@ impl Planner<'_> {
         })
     }
 
-    /// Repeats each row of a plan for every part of the JSON in it, and adds the part to it.
-    fn parts_of(&mut self, plan: LogicalPlan, e: Expr, names: bool) -> R<(LogicalPlan, Val, Expr)> {
+    /// An end of `every`: NULL for `none`, and an error if it couldn't be worked out.
+    fn end(&mut self, c: &Core) -> R<(Expr, DataType)> {
+        Ok(match self.ev(c)? {
+            Val::S(s) => (self.need(&s, lit(true))?, s.dt),
+            Val::Opt(is, v) => match *v {
+                Val::S(s) => {
+                    let e = self.need(&s, is.clone())?;
+                    (if simple(&is, &s) || yes(&is) { e } else { when(is, e).end()? }, s.dt)
+                }
+                _ => (lit(ScalarValue::Null), DataType::Null),
+            },
+            Val::Never => (lit(ScalarValue::Null), DataType::Null),
+            _ => return not_scalar(),
+        })
+    }
+
+    /// The rows inside a value that isn't stored as rows, as a list in one column: parts of JSON, or steps in time.
+    fn list(&mut self, c: &Core) -> R<Option<(Expr, Listed)>> {
+        Ok(Some(match c {
+            Core::Parts(x, names) => {
+                (json::parts(self.json(x)?, *names), if *names { Listed::Entries } else { Listed::Items })
+            }
+            Core::Every(n, unit, a, b) => {
+                let ((a, x), (b, y)) = (self.end(a)?, self.end(b)?);
+                let dt = if x == DataType::Null { y } else { x };
+                (every::steps(cast(a, dt.clone()), cast(b, dt.clone()), *n, *unit), Listed::Steps(dt))
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// Repeats each row of a plan for every element of a list, and adds the element to it.
+    fn unfold(&mut self, plan: LogicalPlan, e: Expr, of: &Listed) -> R<(LogicalPlan, Val, Expr)> {
         let (list, place, value) = (self.fresh(), self.fresh(), self.fresh());
         let mut cols: Vec<Expr> = plan.schema().columns().into_iter().map(Expr::Column).collect();
-        let all = cols.iter().cloned().chain([json::parts(e, names).alias(&list)]);
+        let all = cols.iter().cloned().chain([e.alias(&list)]);
         let keep = UnnestOptions { null_handling: NullHandling::Drop, ..Default::default() };
         let plan = LogicalPlanBuilder::from(plan)
             .project(all.collect::<Vec<_>>())?
             .unnest_column_with_options(Column::from_name(&list), keep)?;
-        cols.push(sf::get_field(col(&list), json::PLACE).alias(&place));
-        cols.push(sf::get_field(col(&list), json::VALUE).alias(&value));
+        let (a, b) = if let Listed::Steps(_) = of { (every::START, every::NEXT) } else { (json::PLACE, json::VALUE) };
+        cols.push(sf::get_field(col(&list), a).alias(&place));
+        cols.push(sf::get_field(col(&list), b).alias(&value));
         let field = |n: &str, val: Scalar| Field { name: n.into(), val: val.into(), virt: false };
-        let row = if names {
-            field("name", Scalar::new(col(&place), DataType::Utf8))
-        } else {
-            field("at", Scalar::new(col(&place), DataType::Int64))
+        let part = || field("value", Scalar { tag: Tag::Json, ..Scalar::new(col(&value), DataType::Utf8) });
+        let row = match of {
+            Listed::Entries => vec![field("name", Scalar::new(col(&place), DataType::Utf8)), part()],
+            Listed::Items => vec![field("at", Scalar::new(col(&place), DataType::Int64)), part()],
+            Listed::Steps(dt) => {
+                let end = |n, c: &str| field(n, Scalar::new(col(c), dt.clone()));
+                vec![end("start", &place), end("next", &value)]
+            }
         };
-        let value = Scalar { tag: Tag::Json, ..Scalar::new(col(&value), DataType::Utf8) };
-        Ok((plan.project(cols)?.build()?, Val::Rec(vec![row, field("value", value)]), col(&place)))
+        Ok((plan.project(cols)?.build()?, Val::Rec(row), col(&place)))
     }
 
     fn branch(&mut self, c: Scalar, a: &Val, b: &Val) -> R<Val> {
@@ -1590,11 +1633,10 @@ impl Planner<'_> {
                     fs.push(Field { name: n.clone(), val: *val, virt: false });
                     return Ok(self.pop());
                 }
-                if let Core::Parts(x, names) = &**e {
+                if let Some((e, of)) = self.list(e)? {
                     // No need to look up the row again, as `coll` would.
-                    let e = self.json(x)?;
                     let (mut rel, out) = self.pop();
-                    let (plan, val, place) = self.parts_of(rel.plan, e, *names)?;
+                    let (plan, val, place) = self.unfold(rel.plan, e, &of)?;
                     rel.plan = plan;
                     rel.ident.push(place);
                     let Val::Rec(fs) = &mut rel.row else { return not_scalar() };
@@ -1784,8 +1826,8 @@ impl Planner<'_> {
                 Ok(self.pop())
             }
             Core::Expand(x) => self.expand(x),
-            Core::Parts(x, names) => {
-                let e = self.json(x)?;
+            Core::Parts(..) | Core::Every(..) => {
+                let (e, of) = self.list(c)?.unwrap();
                 let rel = &self.top().rel;
                 let out: Vec<Expr> = rel.link.iter().chain(&rel.ident).cloned().collect();
                 let own = Rel {
@@ -1798,7 +1840,7 @@ impl Planner<'_> {
                 };
                 let own = self.copy(&own)?;
                 let Val::S(s) = own.row else { return not_scalar() };
-                let (plan, row, place) = self.parts_of(own.plan, s.e, *names)?;
+                let (plan, row, place) = self.unfold(own.plan, s.e, &of)?;
                 Ok((Rel { plan, row, ident: vec![place], ..own }, out))
             }
             _ => {

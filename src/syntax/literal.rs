@@ -1,6 +1,6 @@
 //! Reading dates, instants and decimals from text.
 
-/// Days since 1970-01-01, by Howard Hinnant's `days_from_civil`.
+/// Days since 1970-01-01.
 pub fn parse_date(s: &str) -> Option<i32> {
     let mut p = s.split('-');
     let (y, m, d) = (p.next()?, p.next()?, p.next()?);
@@ -18,11 +18,28 @@ pub fn parse_date(s: &str) -> Option<i32> {
     if d < 1 || d > len {
         return None;
     }
+    Some(days(y as i64, m as i64, d as i64) as i32)
+}
+
+/// Days since 1970-01-01, by Howard Hinnant's `days_from_civil`.
+pub fn days(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    Some(era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468)
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// The year, month and day of such a number, by his `civil_from_days`.
+pub fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + (m <= 2) as i64, m, doy - (153 * mp + 2) / 5 + 1)
 }
 
 pub fn parse_instant(s: &str) -> Option<i64> {

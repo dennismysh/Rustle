@@ -40,7 +40,20 @@ pub enum ExprKind {
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     Match(Box<Expr>, Vec<Arm>),
     Call(String, Vec<Expr>),
+    /// `every 1.day from a to b`: how many of which unit, then the two ends.
+    Every(u32, Unit, Box<Expr>, Box<Expr>),
     Pipe(Box<Expr>, Option<String>, Vec<Stage>),
+}
+
+/// The length of one step in time. The last two go by the calendar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Unit {
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Year,
 }
 
 #[derive(Clone, Debug)]
@@ -236,7 +249,7 @@ impl Expr {
             Some(a) | Get(a, ..) | Not(a) | Neg(a) | Is(a, _) => a.depth(),
             Method(a, _, v) => a.depth().max(most(v)),
             Record(v) => v.iter().map(|f| f.1.depth()).max().unwrap_or(0),
-            In(a, b) | Bin(_, a, b) => a.depth().max(b.depth()),
+            In(a, b) | Bin(_, a, b) | Every(_, _, a, b) => a.depth().max(b.depth()),
             If(a, b, c) => a.depth().max(b.depth()).max(c.depth()),
             Match(a, arms) => arms.iter().map(|x| x.body.depth()).fold(a.depth(), usize::max),
             Call(_, v) => most(v),

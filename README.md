@@ -97,6 +97,24 @@ It only measures whole rows of its table, each once. After a `flatten` that repe
 and so is a bare `revenue` beside other fields, which would be the same total in every row. The text in quotes is
 optional. `rustle metrics --schema FILE` lists them, and an AI assistant is told to use them.
 
+## Show the days without sales
+
+Grouping orders by day leaves out the days that had none. `every` starts from the days instead:
+
+```
+every 1.day from @2026-01-01 to @2026-01-31 as d
+| select { day: d.start, sales: orders | where placed == d.start | revenue }
+| sort day
+```
+
+It gives a row for each step, with its `start` and the start of the `next` one, so hours, weeks, months and years are
+ranges: `where at >= h.start && at < h.next`. The ends are two Dates or two Instants, and can come from the data, as in
+`every 1.hour from (visits | min(at)) to (visits | max(at))`. A step that starts on the last day given is included.
+Months that start on the 31st end with shorter months and go back to the 31st after. Instants are split by UTC.
+
+Any join to ranges like these is fast: on 2 million orders and 2,192 days it takes under 0.1 seconds, where comparing
+every order with every day took 10 (`src/exec/within.rs`).
+
 ## Read JSON whose shape varies
 
 ```
@@ -286,7 +304,7 @@ a time. Each query has [limits](#limit-what-a-run-may-use). Rows that the assist
 of the schema what it shouldn't see, or hide some rows with [rules](#decide-who-sees-which-rows). The assistant can't change
 who is asking: that is set where the server starts, as in `"args": ["mcp", "--user.region", "EU", …]`.
 
-**The guide** is [docs/guide.md](docs/guide.md), about 1,900 words. `rustle guide` prints it, for an assistant without MCP.
+**The guide** is [docs/guide.md](docs/guide.md), about 2,100 words. `rustle guide` prints it, for an assistant without MCP.
 
 **Mistakes come with a repair,** for people and for programs:
 
@@ -309,7 +327,7 @@ values and layout. Where two repairs would mean different things, it offers neit
 | `src/check` | Names, types, key tracking, and refusing totals that count a value twice |
 | `src/core.rs` | What a checked query means, with no trace of syntax or engine |
 | `src/plan` | Core to a DataFusion plan. Nested queries become grouped joins |
-| `src/exec` | Checked arithmetic, grouping and joining in one step, `expand`, and running within a memory limit |
+| `src/exec` | Checked arithmetic, grouping and joining in one step, joining to ranges, `expand`, and running within a memory limit |
 | `src/problem.rs` | Errors as data, and finding a repair that works |
 | `src/why.rs` | The rows behind a number, by rewriting the checked query to carry them along |
 | `src/mcp.rs` | The server for AI assistants |
@@ -349,6 +367,7 @@ python3 tests/differential/metrics.py           # metrics against their definiti
 python3 tests/differential/why.py               # the rows behind a number against the simulator
 python3 tests/differential/json_values.py 2000 1   # random JSON documents against Python's own parser
 python3 tests/differential/vectors.py 300 1        # nearest rows against the same worked out in Python
+python3 tests/differential/every.py 1000 1         # steps in time and rows by range, the same way
 python3 tests/differential/ask.py 50 1             # a stand-in model that slips up, with runs killed halfway
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows

@@ -1,7 +1,7 @@
 //! What a checked query means, with every name resolved to a slot.
 //!
 //! Nothing here knows about the surface syntax or about DataFusion.
-use crate::syntax::ast::{Agg, Lit, Op, SetOp};
+use crate::syntax::ast::{Agg, Lit, Op, SetOp, Unit};
 
 /// A variable. Each stage and each binding gets its own.
 pub type Slot = usize;
@@ -38,6 +38,8 @@ pub enum Core {
     Json(Box<Core>, Vec<Step>, Read),
     /// The parts of a JSON list, or of an object if the flag is set. The value may be an option.
     Parts(Box<Core>, bool),
+    /// The steps in time between two ends, each with its `start` and the `next` one. No steps if an end is `none`.
+    Every(u32, Unit, Box<Core>, Box<Core>),
 
     Where(Box<Core>, Slot, Box<Core>),
     With(Box<Core>, Slot, String, Box<Core>),

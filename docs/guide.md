@@ -98,6 +98,19 @@ order_items
   table that has it once, here `orders`. Write `repeated(x)` only if counting it many times is what you mean.
 - `sum` of nothing is 0. `avg`, `min` and `max` of nothing are `none`.
 
+A group exists only where there are rows. To show days or months without any as zero, start from the steps in time:
+
+```rustle
+every 1.month from @2026-01-01 to @2026-12-31 as m
+| select { month: m.start, sold: orders | where placed >= m.start && placed < m.next | count }
+| sort month
+```
+
+Each row holds the `start` of a step and of the `next` one, up to a step that starts on the last day given. Steps are
+`minutes`, `hours`, `days`, `weeks`, `months` or `years`, and the ends two Dates or two Instants. For the data's own
+ends, write `(orders | min(placed))`. For every day of every customer, name the pairs:
+`(customers as c | flatten every 1.day from … to … as d) as r | select { r.name, r.d.start, … }`.
+
 ## Metrics
 
 A metric is a number with one agreed definition, usually kept in the schema. If the schema has one for what you need, use
