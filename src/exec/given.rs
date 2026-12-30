@@ -36,4 +36,11 @@ impl Files {
     pub fn find(&self, name: &str) -> Option<PathBuf> {
         self.1.iter().any(|n| n == name).then(|| format!("{PLACE}{name}").into())
     }
+
+    /// The bytes of the file at such an address. Nothing if it's the address of something else.
+    pub async fn read(&self, at: &std::path::Path) -> Result<Option<bytes::Bytes>> {
+        let Some(name) = at.to_str().and_then(|p| p.strip_prefix(PLACE)) else { return Ok(None) };
+        let fail = |e: datafusion::object_store::Error| Error::Engine(e.to_string());
+        Ok(Some(self.0.get(&Path::from(name)).await.map_err(fail)?.bytes().await.map_err(fail)?))
+    }
 }

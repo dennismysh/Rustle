@@ -261,7 +261,7 @@ function listed() {
   const own = $('example').value === OWN
   const one = (name) =>
     el('span', { className: own ? 'file' : 'file plain' }, name, ...(own ? [el('button', { ariaLabel: `Remove ${name}`, onclick: () => drop(name) }, '×')] : []))
-  const more = el('button', { onclick: () => $('pick').click() }, own ? 'Add CSV files' : 'Use your own CSV files')
+  const more = el('button', { onclick: () => $('pick').click() }, own ? 'Add files' : 'Use your own CSV or JSON files')
   const again = el('button', { onclick: () => draft(true) }, 'Draft the schema again')
   $('files').replaceChildren(...names().map(one), more, ...(own && names().length ? [again] : []))
 }
@@ -272,10 +272,13 @@ function drop(name) {
   if (names().length) draft()
 }
 
+/** What the names of files that can be tables end in. */
+const ENDING = /\.(csv|json|jsonl|ndjson)$/i
+
 async function opened(list) {
-  const all = [...list].filter((f) => /\.csv$/i.test(f.name))
+  const all = [...list].filter((f) => ENDING.test(f.name))
   if (!all.length) {
-    $('say').textContent = list.length ? 'Only CSV files can be opened here. The command line also reads Parquet and databases.' : ''
+    $('say').textContent = list.length ? 'Only CSV and JSON files can be opened here. The command line also reads Parquet and databases.' : ''
     return
   }
   if (running) stop()
@@ -287,7 +290,7 @@ async function opened(list) {
     $('example').querySelector(`[value=${OWN}]`).hidden = false
     $('example').value = OWN
   }
-  for (const f of all) add(f.name.replace(/\.csv$/i, '.csv'), new Uint8Array(await f.arrayBuffer()))
+  for (const f of all) add(f.name.replace(ENDING, (e) => e.toLowerCase()), new Uint8Array(await f.arrayBuffer()))
   listed()
   await draft()
 }

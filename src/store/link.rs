@@ -1,5 +1,6 @@
 //! The connection to a database.
-use super::remote::{Cell, Product, Trouble};
+use super::mongo;
+use super::remote::{Cell, Find, Product, Trouble};
 use crate::error::{Error, Result};
 use crate::exec::Budget;
 use Product::*;
@@ -13,12 +14,15 @@ pub enum Link {
     Postgres(sqlx::PgConnection),
     MySql(sqlx::MySqlConnection),
     Sqlite(sqlx::SqliteConnection),
+    Mongo(Box<mongo::Link>),
 }
 
 /// What went wrong, in the database's words.
 pub fn said(e: &sqlx::Error) -> String {
     match e {
         sqlx::Error::Database(e) => e.message().into(),
+        // Those of MongoDB, which has a connection of its own.
+        sqlx::Error::AnyDriverError(e) => e.to_string(),
         e => e.to_string(),
     }
 }
@@ -97,6 +101,7 @@ impl Link {
                 }
                 Link::MySql(c)
             }
+            Mongo => Link::Mongo(mongo::Link::open(place, budget, fail, odd).await?.into()),
             Sqlite => {
                 let file = place.strip_prefix("sqlite:").unwrap_or(place);
                 let file = file.strip_prefix("//").unwrap_or(file);
@@ -111,6 +116,18 @@ impl Link {
                 Link::Sqlite(c)
             }
         })
+    }
+
+    /// Asks MongoDB for the rows of a scan.
+    pub async fn find(
+        &mut self,
+        f: &Find,
+        each: impl FnMut(Vec<Cell>) -> std::result::Result<(), datafusion::error::DataFusionError> + Send,
+    ) -> std::result::Result<(), Trouble> {
+        match self {
+            Link::Mongo(m) => m.rows(f, each).await,
+            _ => unreachable!("only MongoDB is asked this way"),
+        }
     }
 
     /// Runs a statement that only Postgres needs: after a failure it answers nothing until the transaction goes back.
@@ -156,6 +173,7 @@ impl Link {
                 };
                 rows!(c, sql, binds, 8, cell, each)
             }
+            Link::Mongo(_) => unreachable!("MongoDB doesn't take SQL"),
         }
         Ok(())
     }

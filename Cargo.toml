@@ -23,7 +23,8 @@ futures = "0.3"
 bytes = "1"
 hashbrown = "0.17"
 async-trait = "0.1"
-serde_json = "1"
+serde = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 memchr = "2"
 sha2 = { version = "0.11", default-features = false }
 
@@ -33,6 +34,8 @@ datafusion = { version = "=56.1.0", default-features = false, features = ["parqu
 tokio = { version = "1", features = ["rt-multi-thread"] }
 mimalloc = "0.1"
 sqlparser = { version = "0.63", features = ["visitor"] }
+bson = { version = "3", features = ["serde_json-1"] }
+mongodb = { version = "3.11", default-features = false, features = ["compat-3-3-0", "bson-3", "rustls-tls", "dns-resolver"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "mysql-rsa", "sqlite"] }
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
 terminal_size = "0.4.4"

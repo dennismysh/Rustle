@@ -1,4 +1,4 @@
-//! Reading tables that live in a Postgres, MySQL or SQLite database.
+//! Reading tables that live in a Postgres, MySQL, SQLite or MongoDB database.
 //!
 //! A query sees the database as it was at one moment, and can only read. Rows arrive as whole numbers or as text, so
 //! that nothing is rounded on the way.
@@ -19,6 +19,8 @@ pub enum Product {
     Postgres,
     MySql,
     Sqlite,
+    /// Speaks no SQL, so most of what it needs is in `mongo.rs`.
+    Mongo,
 }
 use Product::*;
 
@@ -27,7 +29,7 @@ pub struct Remote {
     /// Where it is, without the password.
     pub place: String,
     /// One connection in one transaction, so that everything a query reads is from the same moment.
-    link: tokio::sync::Mutex<Link>,
+    pub(super) link: tokio::sync::Mutex<Link>,
     budget: Arc<Budget>,
 }
 
@@ -52,16 +54,44 @@ pub enum Kind {
     Instant,
 }
 
+/// What MongoDB keeps a field as. It never finds a value by looking for one of another kind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stored {
+    /// What a column of a SQL database is declared as.
+    Column,
+    Number,
+    Text,
+    ObjectId,
+    Uuid,
+    Bool,
+    Moment,
+    /// Anything, or not known.
+    Any,
+}
+
+/// What to ask MongoDB for.
+#[derive(Debug)]
+pub struct Find {
+    /// The table's name in the query, and in the database.
+    pub table: String,
+    pub from: String,
+    pub columns: Vec<Column>,
+    /// A filter in MongoDB's own JSON.
+    pub filter: serde_json::Value,
+    pub limit: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Column {
     pub field: String,
-    /// The column's name, quoted for the database.
+    /// The column's name, quoted for the database. For MongoDB it's the path to the field.
     pub sql: String,
     pub kind: Kind,
     /// Whether the database compares this column the way its values read. SQLite may not.
     pub comparable: bool,
     /// A whole number that may not fit, so it's read as text.
     pub wide: bool,
+    pub stored: Stored,
 }
 
 /// What a database promises about a table, so it needn't be checked again.
@@ -79,6 +109,8 @@ pub struct Promises {
     pub sure: HashSet<String>,
     /// Whether it makes sure of that. SQLite doesn't unless each program that writes asks it to.
     pub enforced: bool,
+    /// For MongoDB, what its documents turned out to hold.
+    pub columns: Vec<Column>,
 }
 
 /// A column as the database describes it.
@@ -108,6 +140,7 @@ fn product(place: &str) -> Option<Product> {
         "postgres" | "postgresql" => Some(Postgres),
         "mysql" | "mariadb" => Some(MySql),
         "sqlite" => Some(Sqlite),
+        "mongodb" | "mongodb+srv" => Some(Mongo),
         _ if matches!(ext, "db" | "sqlite" | "sqlite3") && !std::path::Path::new(place).is_dir() => Some(Sqlite),
         _ => None,
     }
@@ -219,6 +252,15 @@ impl Remote {
         self.link.lock().await.read(sql, binds, each).await
     }
 
+    /// The same for MongoDB.
+    pub async fn find(
+        &self,
+        f: &Find,
+        each: impl FnMut(Vec<Cell>) -> std::result::Result<(), datafusion::error::DataFusionError> + Send,
+    ) -> std::result::Result<(), Trouble> {
+        self.link.lock().await.find(f, each).await
+    }
+
     /// Runs a statement if this is Postgres.
     pub async fn postgres(&self, sql: &'static str) -> Result<()> {
         self.link.lock().await.postgres(sql).await.map_err(|e| Error::Data(format!("{}: {}", self.place, said(&e))))
@@ -256,6 +298,11 @@ impl Remote {
     pub async fn describe(&self, name: &str) -> Result<Option<(Vec<Found>, Promises)>> {
         let parts: Vec<&str> = name.split('.').collect();
         let mut p = Promises::default();
+        if self.product == Mongo {
+            // Its documents say what they hold, and all of them have a key.
+            p.unique.push(["_id".to_string()].into());
+            return Ok(Some((vec![], p)));
+        }
         let columns;
         let (unique, refers): (Rows, Rows);
         match self.product {
@@ -359,6 +406,7 @@ impl Remote {
                     )
                     .await?;
             }
+            Mongo => unreachable!("it was asked above"),
             Sqlite => {
                 p.id = name.to_lowercase();
                 // Views have no row numbers.
@@ -413,7 +461,7 @@ impl Remote {
                     .filter(|m| *m >= 4)
                     .map(|m| (((m - 4) >> 16) & 0xffff, (((m - 4) & 0x7ff) ^ 1024) - 1024)),
                 MySql => int(&c[4]).zip(int(&c[5])),
-                Sqlite => None,
+                Sqlite | Mongo => None,
             },
         });
         Ok(Some((found.collect(), p)))
@@ -421,6 +469,9 @@ impl Remote {
 
     /// A plan that reads a table's fields, and what the database promises about them, by field.
     pub async fn table(self: &Arc<Self>, t: &Table) -> Result<Option<(LogicalPlan, Promises)>> {
+        if self.product == Mongo {
+            return self.mongo_table(t).await;
+        }
         let name = t.from.as_deref().unwrap_or(&t.name);
         let Some((found, mut p)) = self.describe(name).await? else { return Ok(None) };
         let quoted = self.from(t);
@@ -463,7 +514,7 @@ impl Remote {
             if let Kind::Decimal(0, s) = kind {
                 kind = self.measure(&t.name, n, &quoted, &sql, s).await?;
             }
-            columns.push(Column { field: n.clone(), sql, kind, comparable, wide });
+            columns.push(Column { field: n.clone(), sql, kind, comparable, wide, stored: Stored::Column });
         }
         // From here on, columns go by the names of their fields.
         let field = |c: &String| t.fields.iter().map(|f| &f.0).find(|n| t.column(n) == c).cloned();
@@ -493,6 +544,7 @@ impl Remote {
     /// The tables and views that need no schema in front, and a remark about the others.
     pub async fn tables(&self) -> Result<(Vec<String>, Option<String>)> {
         let sql = match self.product {
+            Mongo => return Ok((self.mongo_tables().await?, None)),
             Postgres => {
                 "SELECT c.relname::text FROM pg_class c
                  WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition AND pg_table_is_visible(c.oid)
@@ -615,7 +667,7 @@ impl Remote {
         let as_int = |x: String| match self.product {
             Postgres => format!("{x}::int8"),
             MySql => format!("CAST({x} AS SIGNED)"),
-            Sqlite => x,
+            Sqlite | Mongo => x,
         };
         let sums = tests.iter().map(|(n, cases)| {
             let c = self.quote(t.column(n));
@@ -630,7 +682,7 @@ impl Remote {
                     let c = match p {
                         Postgres => format!("{c}::text COLLATE \"C\""),
                         MySql => format!("HEX(CAST({c} AS CHAR CHARACTER SET utf8mb4))"),
-                        Sqlite => format!("{c} COLLATE BINARY"),
+                        Sqlite | Mongo => format!("{c} COLLATE BINARY"),
                     };
                     let hex = |s: &str| s.bytes().map(|b| format!("{b:02X}")).collect::<String>();
                     let all: Vec<_> =
@@ -800,7 +852,7 @@ impl Column {
             (Sqlite, Kind::Printed) => format!("CAST({c} AS TEXT)"),
             // It has no type for these. A number could be a count of seconds, of thousandths or of days, so it's refused.
             (Sqlite, Kind::Date | Kind::Instant) => format!("CAST({c} AS TEXT)"),
-            (Sqlite, _) => c.clone(),
+            (Sqlite | Mongo, _) => c.clone(),
             (Postgres, Kind::Int) => format!("{c}::int8"),
             (Postgres, Kind::Bool) => format!("{c}::int4::int8"),
             (Postgres, Kind::Date) => format!("({c} - date '1970-01-01')::int8"),

@@ -1,5 +1,5 @@
 """Drafts a schema with `rustle init` for random shops and for tables with odd names and values, then reads every table
-through its draft and compares each value with what was stored. Takes PARQUET and DATABASE like the others."""
+through its draft and compares each value with what was stored. Takes PARQUET, JSON and DATABASE like the others."""
 import csv, datetime as dt, os, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal as D
@@ -47,6 +47,7 @@ def parse(draft):
 
 
 def same(stored, got):
+    if type(stored) is dt.date and str(got).endswith('T00:00:00Z'): got = got[:10]
     if stored in ('', None) or got in ('', None): return stored in ('', None) and got in ('', None)
     if isinstance(got, bool): return str(stored).lower() in (str(got).lower(), str(int(got)))
     if isinstance(got, (int, D)): return D(str(stored)) == got
@@ -66,14 +67,19 @@ if __name__ == '__main__':
         if 'DATABASE' not in os.environ and 'PARQUET' not in os.environ:
             for i in range(n * 5): places[f'{tmp}/o{i}'] = odd(i, f'{tmp}/o{i}')
         with ThreadPoolExecutor(4) as ex: drafts = list(ex.map(init, places))
+        # What no row has, these can't know of.
+        loose = 'JSON' in os.environ or os.environ.get('DATABASE', '').startswith('mongodb')
         jobs, want = [], []
         for (place, tables), (draft, err) in zip(places.items(), drafts):
             if err: bad.append((place, err)); continue
             found = parse(draft)
             for t, (names, rows) in tables.items():
                 got = found.get(t) or found.get(t + '.csv')
+                if not rows and loose: continue  # an empty file has no names
                 left = [x for x in names if not got or x not in [f[1] for f in got[1]]]
+                if loose: left = [x for x in left if any(r[names.index(x)] is not None for r in rows)]
                 if left: bad.append((place, f'{t}: no {left}\n{draft}')); continue
+                got = got[0], [f for f in got[1] if f[1] in names]
                 for f in got[1]: kinds[f[2]] = kinds.get(f[2], 0) + 1
                 jobs.append(dict(src=f'{draft}\n{got[0]} | select {{ {", ".join(f"f{i}: this.{f[0]}" for i, f in enumerate(got[1]))} }}', data=place, params={}))
                 order = [names.index(f[1]) for f in got[1]]

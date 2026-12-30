@@ -1,5 +1,6 @@
 """Shared by the comparison tests: random shops as files, and answers in a form that can be compared.
-PARQUET=1 writes Parquet instead of CSV. DATABASE=sqlite, or the address of a Postgres or MySQL server to write to,
+PARQUET=1 writes Parquet instead of CSV, and JSON=1 writes JSON in all the forms Rustle reads;
+JSON=plain writes each number one way. DATABASE=sqlite, or the address of a Postgres, MySQL or MongoDB server to write to,
 puts each shop in a database there; the server's own client has to be installed. All of them start with `test_`.
 WEB=1 asks the build of Rustle for web pages, which `playground/build.sh` makes.
 EAGER=1 makes Rustle use the shortcuts it keeps for large tables."""
@@ -45,6 +46,7 @@ def write(folder, data, columns=COLUMNS):
     os.makedirs(folder, exist_ok=True)
     if 'DATABASE' in os.environ: PLACES[folder] = write_database(folder, data, columns); return
     if 'PARQUET' in os.environ: return write_parquet(folder, data, columns)
+    if 'JSON' in os.environ: return write_json(folder, data, columns)
     for t, rows in data.items():
         with open(f'{folder}/{t}.csv', 'w', newline='') as f:
             w = csv.writer(f)
@@ -60,6 +62,7 @@ def write_database(folder, data, columns):
     """Every other shop declares its keys and references, so both what a database promises and what it doesn't are tested."""
     to = os.environ['DATABASE']
     name, strict = f'test_{os.path.basename(folder)}', os.path.basename(folder)[-1] in '02468'
+    if to.startswith('mongodb'): return write_mongo(to, name, strict, data, columns)
     mysql, pg = to.startswith('mysql'), to.startswith('postgres')
     q = '`' if mysql else '"'
     types = dict(placed='date', day='date', a='date', b='date', at='timestamptz', c='timestamptz', d='timestamptz', price='decimal(12, 2)', amount='decimal(12, 2)' if strict or mysql else 'numeric')
@@ -92,6 +95,52 @@ def write_database(folder, data, columns):
     db.executescript(text)
     db.close()
     return f'{folder}/shop.db'
+
+
+def write_mongo(to, name, strict, data, columns):
+    """Numbers of several types in one field, days as moments or as text, and nothing as null or left out. Needs pymongo."""
+    import pymongo
+    from bson import Decimal128, Int64
+    r, client = random.Random(name), pymongo.MongoClient(to)
+    client.drop_database(name)
+    texts = {(t, c): r.random() < .3 for t in data for c in columns[t].split()}
+    def value(t, c, x):
+        if isinstance(x, D): return r.choice([Decimal128(x), Decimal128(f'{x}0' if '.' in str(x) else x), float(x), *([int(x)] if x == int(x) else [])])
+        if isinstance(x, int) and not isinstance(x, bool): return r.choice([Int64(x), *([float(x)] if abs(x) < 10**15 else []), *([x] if abs(x) < 2**31 else [])])
+        if isinstance(x, (dt.date, dt.datetime)) and not texts[t, c]: return dt.datetime.fromisoformat(str(x))
+        return None if x is None else str(x)
+    for t, rows in data.items():
+        table = client[name].create_collection(t)
+        docs = [{c: value(t, c, x[c]) for c in columns[t].split() if x[c] is not None or r.random() < .5} for x in rows]
+        if docs: table.insert_many(docs)
+        if strict: table.create_index(dict(order_items=['order', 'line'], products=['sku']).get(t, ['id']), unique=True)
+    return to.split('?')[0].rstrip('/') + '/' + name + ('?' + to.split('?')[1] if '?' in to else '')
+
+
+def write_json(folder, data, columns):
+    """Lists and lines, with spaces anywhere, fields in any order, nothing as null or left out, and numbers written in several ways."""
+    r = random.Random(folder[-6:] + str(sum(map(len, data.values()))))
+    gap = lambda: r.choice(['', '', '', ' ', '  '])
+    def number(x):
+        ways = [str(x), f'"{x}"']
+        if isinstance(x, D): ways += [f'{x}0' if '.' in str(x) else f'{x}.0', f'{x * 10:f}e-1']
+        else: ways += [f'{x}.0', f'{x}E0']
+        return r.choice(ways)
+    def value(c, x):
+        if x is None: return 'null'
+        # In a text or a key, how a number is written makes a difference.
+        if isinstance(x, (int, D)): return number(x) if c in ('qty', 'price', 'amount') and os.environ['JSON'] != 'plain' else str(x)
+        return json.dumps(str(x), ensure_ascii=r.random() < .5)
+    for t, rows in data.items():
+        cols, lines = columns[t].split(), []
+        for x in rows:
+            some = [c for c in cols if x[c] is not None or r.random() < .5]
+            r.shuffle(some)
+            extra = ['"more": {"id": [1, "}"], "x": null}'] if r.random() < .2 else []
+            lines.append('{' + f',{gap()}'.join([f'{gap()}{json.dumps(c)}{gap()}:{gap()}{value(c, x[c])}' for c in some] + extra) + gap() + '}')
+        form = r.choice(['jsonl', 'ndjson', 'json', 'list', 'joined'])
+        text = {'list': '[' + ',\n'.join(lines) + ']', 'joined': gap().join(lines)}.get(form, '\n'.join(lines + ['']))
+        with open(f'{folder}/{t}.{form if "json" in form or form == "ndjson" else "json"}', 'w') as f: f.write(text)
 
 
 def write_parquet(folder, data, columns):

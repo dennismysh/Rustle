@@ -214,6 +214,13 @@ impl Engine {
         self.options.files.as_ref()
     }
 
+    /// How many threads to use.
+    pub fn threads(&self) -> usize {
+        let all =
+            if cfg!(target_family = "wasm") { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
+        self.options.threads.unwrap_or(all)
+    }
+
     /// For opening files.
     pub fn context(&self) -> &SessionContext {
         &self.files
