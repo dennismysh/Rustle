@@ -18,8 +18,13 @@ pub struct Table {
 #[derive(Clone, Debug, Default)]
 pub struct Schema {
     pub enums: Vec<(String, Vec<String>)>,
+    /// Names for plain types, and what each is made of.
+    pub types: Vec<(String, Ty)>,
     pub tables: Vec<Table>,
 }
+
+/// The types that a program can give a name of its own.
+pub const NAMEABLE: [&str; 5] = ["Int", "Decimal", "Text", "Date", "Instant"];
 
 fn err<T>(pos: Pos, m: String) -> Result<T> {
     Err(Error::Type(pos, m))
@@ -38,7 +43,18 @@ impl Table {
 
 impl Schema {
     pub fn new(d: &ast::Program) -> Result<Schema> {
-        let mut s = Schema { enums: d.enums.clone(), tables: vec![] };
+        let mut s = Schema { enums: d.enums.clone(), ..Schema::default() };
+        for (n, of, pos) in &d.types {
+            if NAMEABLE.iter().chain(&["Bool", "Duration", "Auto", "Json", "Vector", "Id"]).any(|t| t == n) {
+                return err(*pos, format!("`{n}` is a type of Rustle's own; pick another name"));
+            }
+            if !NAMEABLE.contains(&of.as_str()) {
+                let m = format!("a named type is made of `Int`, `Decimal`, `Text`, `Date` or `Instant`, not `{of}`");
+                return err(*pos, m);
+            }
+            let of = s.ty(&TypeExpr::Name(*pos, of.clone()))?;
+            s.types.push((n.clone(), of));
+        }
         // Names first, so tables can refer to each other in any order.
         for t in &d.tables {
             s.tables.push(Table {
@@ -113,6 +129,18 @@ impl Schema {
     pub fn table(&self, n: &str) -> Option<&Table> {
         self.tables.iter().find(|t| t.name == n)
     }
+    pub fn named(&self, n: &str) -> Option<Ty> {
+        self.types.iter().find(|t| t.0 == n).map(|(n, t)| Ty::Named(n.clone(), t.clone().into()))
+    }
+    /// The schema as the data is stored, where names for plain types don't matter.
+    pub fn base(&self) -> Schema {
+        let mut s = self.clone();
+        s.types.clear();
+        for f in s.tables.iter_mut().flat_map(|t| &mut t.fields) {
+            f.1 = f.1.base();
+        }
+        s
+    }
     pub fn cases(&self, n: &str) -> &[String] {
         self.enums.iter().find(|e| e.0 == n).map_or(&[], |e| &e.1)
     }
@@ -150,6 +178,7 @@ impl Schema {
                 "Json" => Ty::Json,
                 "Vector" => Ty::Vector,
                 _ if self.enums.iter().any(|e| e.0 == *n) => Ty::Enum(n.clone()),
+                _ if self.types.iter().any(|t| t.0 == *n) => self.named(n).unwrap(),
                 _ if self.table(n).is_some() => Ty::Id(n.clone()),
                 _ => return err(*pos, format!("unknown type `{n}`")),
             },

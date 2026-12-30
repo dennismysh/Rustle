@@ -44,7 +44,7 @@ pub fn check(d: &Program, schema: &Schema, rules: &Rules) -> Result<Vec<Ask>> {
                 let m = format!("each row needs `{k}`, the key of `{name}`, to say which row an answer is about");
                 return err(a.rows.pos, m);
             };
-            if !matches!(want, Ty::Id(_) | Ty::Loose(_) | Ty::Int | Ty::Text | Ty::Date | Ty::Enum(_)) {
+            if !matches!(want.base(), Ty::Id(_) | Ty::Loose(_) | Ty::Int | Ty::Text | Ty::Date | Ty::Enum(_)) {
                 return Err(Error::Unsupported(format!("answers with a key of type `{want}`")));
             }
             c.assignable(have, want, a.rows.pos, &format!("`{k}`"))?;
@@ -61,7 +61,7 @@ pub fn check(d: &Program, schema: &Schema, rules: &Rules) -> Result<Vec<Ask>> {
         }
         for (n, ty) in &answers {
             let plain = if let Ty::Option(t) = ty { t } else { ty };
-            if !matches!(plain, Ty::Bool | Ty::Int | Ty::Decimal | Ty::Text | Ty::Date | Ty::Enum(_)) {
+            if !matches!(plain.base(), Ty::Bool | Ty::Int | Ty::Decimal | Ty::Text | Ty::Date | Ty::Enum(_)) {
                 let m = format!("a model's answer of type `{ty}`, as in `{name}.{n}`");
                 return Err(Error::Unsupported(m));
             }
@@ -76,6 +76,8 @@ pub fn check(d: &Program, schema: &Schema, rules: &Rules) -> Result<Vec<Ask>> {
             );
             return err(a.pos, m);
         }
+        let base = |all: Vec<(String, Ty)>| all.into_iter().map(|(n, t)| (n, t.base())).collect();
+        let (ty, shown, answers) = (ty.base(), base(shown), base(answers));
         asks.push(Ask { table: name.clone(), question: a.question.clone(), rows, ty, shown, answers });
     }
     Ok(asks)

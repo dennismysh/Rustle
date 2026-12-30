@@ -159,9 +159,10 @@ pub const VALUES: [Word; 7] = [
 ];
 
 /// All other words.
-pub const OTHERS: [Word; 31] = [
+pub const OTHERS: [Word; 32] = [
     word("table", " $0", "`table orders { key id: Id  … }` says which fields the rows of a table have."),
     word("enum", " $0", "`enum Status { Placed, Paid }` is a type with these cases."),
+    word("type", " $0", "`type Money = Decimal` names a kind of value, which then doesn't mix with others."),
     word("param", " $0", "`param min: Decimal = 0` is a value that is given when the query runs."),
     word("let", " $0", "`let big = orders | where total > 100` gives a value a name."),
     word("fn", " $0", "`fn total(o: orders) = …` gives a calculation a name."),

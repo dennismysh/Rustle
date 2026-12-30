@@ -150,7 +150,7 @@ impl Shared {
             return Err(wrong("this query is too long"));
         }
         let checked = Program::new(&self.schema, query).compile_guarded()?;
-        let ty = checked.ty.to_string();
+        let ty = checked.shown.to_string();
         if tool == "check" {
             return Ok(json!({ "ok": true, "type": ty }).to_string());
         }

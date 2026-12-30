@@ -9,7 +9,7 @@ mod types;
 pub use ask::Ask;
 pub(crate) use look::{Look, Offer, Spot, What, look};
 pub use rules::{Rules, needs};
-pub use schema::{Schema, Table};
+pub use schema::{NAMEABLE, Schema, Table};
 pub use types::{Coll, Fields, Record, Ty};
 
 use repeat::{Finder, Repeats, Source};
@@ -26,6 +26,8 @@ pub struct Checked {
     pub schema: Schema,
     pub params: Vec<(String, Ty, Option<Core>)>,
     pub ty: Ty,
+    /// The type of the result as the program writes it, with the names it gave to plain types.
+    pub shown: Ty,
     pub main: Core,
     pub metrics: Vec<Metric>,
     /// What has to be known about whoever is asking, by names such as `user.region`.
@@ -108,6 +110,7 @@ pub fn check(d: &Program) -> Result<Checked> {
             None => None,
             Some(e) => {
                 let (t, x, _) = c.expr(e, &[])?;
+                let t = c.adopt(e, t, &ty);
                 c.assignable(&t, &ty, e.pos, &format!("the default of `{}`", p.name))?;
                 Some(x)
             }
@@ -122,8 +125,12 @@ pub fn check(d: &Program) -> Result<Checked> {
     let Some(main) = &d.main else { return err(Pos::default(), "there is no query here, only definitions") };
     let (ty, main, _) = c.expr(main, &[])?;
     let asking = rules::hidden(&c.asking);
-    let tests = crate::test::check(d, &c.schema, &c.params, &asking, &ty)?;
-    Ok(Checked { schema: c.schema, params, ty, main, metrics: c.metrics, asking, rules, asks, tests })
+    // From here on only how values are stored matters.
+    let base = |all: Vec<(String, Ty)>| -> Vec<_> { all.into_iter().map(|(n, t)| (n, t.base())).collect() };
+    let (schema, shown, ty, asking) = (c.schema.base(), ty.clone(), ty.base(), base(asking));
+    let params: Vec<_> = params.into_iter().map(|(n, t, d)| (n, t.base(), d)).collect();
+    let tests = crate::test::check(d, &schema, &base(c.params), &asking, &ty)?;
+    Ok(Checked { schema, params, ty, shown, main, metrics: c.metrics, asking, rules, asks, tests })
 }
 
 impl<'a> Checker<'a> {
@@ -176,6 +183,67 @@ impl Checker<'_> {
             return err(pos, format!("{what} must be `{u}`, found `{t}`"));
         }
         Ok(())
+    }
+
+    /// A value that is written out takes a named type from what it stands beside, as in `weight > 5`.
+    fn adopt(&self, e: &Expr, t: Ty, beside: &Ty) -> Ty {
+        fn like(s: &Schema, t: &Ty, beside: &Ty) -> Option<Ty> {
+            match (t, beside) {
+                (t, Ty::Option(b)) if !matches!(t, Ty::Option(_)) => like(s, t, b),
+                (Ty::Option(t), Ty::Option(b)) => Some(like(s, t, b)?.opt()),
+                (Ty::Option(t), b) => Some(like(s, t, b)?.opt()),
+                (t, Ty::Named(_, of)) => (s.join(t, of)? == **of).then(|| beside.clone()),
+                _ => None,
+            }
+        }
+        if written(e) { like(&self.schema, &t, beside).unwrap_or(t) } else { t }
+    }
+
+    /// What `+`, `*` and so on give, where one of the sides has a named type.
+    fn measured(&self, op: Op, a: &Ty, b: &Ty, pos: Pos) -> Result<Ty> {
+        let what = |t: &Ty| format!("`{t}`");
+        match (op, a, b) {
+            (Op::Mul, t @ Ty::Named(_, of), o) | (Op::Mul, o, t @ Ty::Named(_, of)) if !matches!(o, Ty::Named(..)) => {
+                // Half an Int is no longer one.
+                let whole = self.schema.join(of, o).is_none_or(|j| j != **of);
+                Ok(if whole { Ty::Decimal } else { t.clone() })
+            }
+            (Op::Div, Ty::Named(..), Ty::Named(..)) if a == b => Ok(Ty::Decimal.opt()),
+            (Op::Div, Ty::Named(_, of), o) if !matches!(o, Ty::Named(..)) => {
+                Ok(if **of == Ty::Decimal { a.clone() } else { Ty::Decimal }.opt())
+            }
+            (Op::Mul | Op::Div, ..) => {
+                let m = format!(
+                    "`{}` between {} and {} has no type; turn one into a plain number first, as in `Decimal(x)`",
+                    op.text(),
+                    what(a),
+                    what(b)
+                );
+                err(pos, m)
+            }
+            _ if a == b => Ok(a.clone()),
+            _ => err(pos, format!("`{}` can't mix {} and {}{}", op.text(), what(a), what(b), hint(a, b))),
+        }
+    }
+
+    /// `Weight(x)` gives a plain value the type `Weight`, and `Decimal(x)` takes it off again.
+    fn retype(&mut self, to: Ty, x: &Expr, sc: &[Scope], pos: Pos) -> Result<(Ty, Core, Path)> {
+        let (t, c, _) = self.expr(x, sc)?;
+        let (from, optional) = if let Ty::Option(t) = &t { (&**t, true) } else { (&t, false) };
+        if let (Ty::Named(..), Ty::Named(_, of)) = (from, &to)
+            && *from != to
+        {
+            let way = match self.schema.join(&from.base(), of) {
+                Some(j) if j == **of => format!("; write `{to}({of}(…))` if that is what you mean"),
+                _ => String::new(),
+            };
+            return err(pos, format!("`{to}(…)` needs a plain `{of}`, found `{from}`{way}"));
+        }
+        let fits = self.schema.join(&from.base(), &to.base()).is_some_and(|j| j == to.base());
+        if !fits {
+            return err(pos, format!("`{to}(…)` needs a `{}`, found `{t}`", to.base()));
+        }
+        Ok((if optional { to.opt() } else { to }, c, None))
     }
 
     fn name(&mut self, n: &str, sc: &[Scope], pos: Pos) -> Result<(Ty, Core, Path)> {
@@ -305,7 +373,7 @@ impl Checker<'_> {
         let (ty, ..) = r?;
         let plain = if let Ty::Option(t) = &ty { t } else { &ty };
         use Ty::*;
-        if !matches!(plain, Bool | Int | Decimal | Text | Date | Instant | Duration | Enum(_)) {
+        if !matches!(plain.base(), Bool | Int | Decimal | Text | Date | Instant | Duration | Enum(_)) {
             return err(m.pos, format!("the metric `{n}` must be one plain value, found `{ty}`"));
         }
         tables.sort();
@@ -475,16 +543,32 @@ impl Checker<'_> {
             }
             ExprKind::Call(f, a) => {
                 if self.d.functions.iter().any(|x| x.name == *f) {
-                    let a = a.iter().map(|x| self.expr(x, sc).map(|r| (r.0, r.1))).collect::<Result<_>>()?;
+                    let wants: Vec<_> = self.d.functions.iter().find(|x| x.name == *f).unwrap().params.iter().collect();
+                    let mut all = vec![];
+                    for (i, x) in a.iter().enumerate() {
+                        let (t, c, _) = self.expr(x, sc)?;
+                        let want = wants.get(i).and_then(|p| self.schema.ty(&p.1).ok());
+                        all.push((want.map_or(t.clone(), |w| self.adopt(x, t, &w)), c));
+                    }
+                    let a = all;
                     let (t, c) = self.call(f, a, pos)?;
                     return plain(t, c);
+                }
+                if let [x] = &a[..] {
+                    let plain = NAMEABLE.contains(&f.as_str());
+                    if let Some(to) = plain.then(|| self.schema.ty(&TypeExpr::Name(pos, f.clone())).unwrap()) {
+                        return self.retype(to, x, sc, pos);
+                    }
+                    if let Some(to) = self.schema.named(f) {
+                        return self.retype(to, x, sc, pos);
+                    }
                 }
                 self.builtin(f, a, sc, pos)
             }
             ExprKind::Every(n, unit, a, b) => {
                 let (ta, ca, _) = self.expr(a, sc)?;
                 let (tb, cb, _) = self.expr(b, sc)?;
-                let inner = |t: Ty| if let Ty::Option(t) = t { *t } else { t };
+                let inner = |t: Ty| if let Ty::Option(t) = t.base() { *t } else { t.base() };
                 let (ta, tb) = (inner(ta), inner(tb));
                 let t = if ta == Ty::Never { tb.clone() } else { ta.clone() };
                 if !matches!(t, Ty::Date | Ty::Instant) {
@@ -551,11 +635,12 @@ impl Checker<'_> {
                 let (t, c) = self.binary(*op, a, b, sc, pos)?;
                 plain(t, c)
             }
-            ExprKind::If(c, a, b) => {
+            ExprKind::If(c, ea, eb) => {
                 let (t, c, _) = self.expr(c, sc)?;
                 self.want(&t, &Ty::Bool, pos, "the condition of `if`")?;
-                let (ta, a, _) = self.expr(a, sc)?;
-                let (tb, b, _) = self.expr(b, sc)?;
+                let (ta, a, _) = self.expr(ea, sc)?;
+                let (tb, b, _) = self.expr(eb, sc)?;
+                let (ta, tb) = (self.adopt(ea, ta.clone(), &tb), self.adopt(eb, tb, &ta));
                 let Some(t) = self.schema.join(&ta, &tb) else {
                     return err(pos, format!("the branches of `if` differ: `{ta}` and `{tb}`"));
                 };
@@ -581,6 +666,14 @@ impl Checker<'_> {
         self.before(r, Some(if let (Op::Default, Ty::Option(t)) = (op, &a) { t } else { &a }), [].iter());
         let (b, y, _) = self.expr(r, sc)?;
         let o = op.text();
+        let (a, b) = match op {
+            Op::Mul | Op::Div => (a, b),
+            Op::Default => {
+                let b = self.adopt(r, b, &a);
+                (a, b)
+            }
+            _ => (self.adopt(l, a.clone(), &b), self.adopt(r, b, &a)),
+        };
         let bin = |op, x: Core, y: Core| Core::Bin(op, x.into(), y.into());
         match op {
             Op::And | Op::Or => {
@@ -594,7 +687,7 @@ impl Checker<'_> {
                 if self.schema.join(&a, &b).is_none() {
                     let opt = matches!(a, Ty::Option(_)) != matches!(b, Ty::Option(_));
                     let hint = match op {
-                        _ if !opt => "",
+                        _ if !opt => return err(pos, format!("cannot compare `{a}` with `{b}`{}", hint(&a, &b))),
                         Op::Eq | Op::Ne => "; wrap the value in `some(...)`",
                         _ => "; give the option a default with `??`",
                     };
@@ -617,7 +710,11 @@ impl Checker<'_> {
                 Ok((drop_keys(j), Core::CaseOption(x.into(), y.into(), s, Core::Var(s).into())))
             }
             _ => {
-                match (&a, &b, op) {
+                let (pa, pb) = (a.base(), b.base());
+                match (&pa, &pb, op) {
+                    (Ty::Date | Ty::Instant, Ty::Date | Ty::Instant, Op::Sub) if a != b => {
+                        return err(pos, format!("`-` can't mix `{a}` and `{b}`{}", hint(&a, &b)));
+                    }
                     (Ty::Date, Ty::Duration, Op::Add | Op::Sub) => {
                         if !matches!(&r.kind, ExprKind::Get(_, f, ..) if f == "days") {
                             return err(r.pos, "a `Date` moves only by whole days; use an `Instant` for hours");
@@ -633,6 +730,9 @@ impl Checker<'_> {
                 }
                 self.number(&a, l.pos, &format!("`{o}`"))?;
                 self.number(&b, r.pos, &format!("`{o}`"))?;
+                if matches!(a, Ty::Named(..)) || matches!(b, Ty::Named(..)) {
+                    return Ok((self.measured(op, &a, &b, pos)?, bin(op, x, y)));
+                }
                 if op == Op::Div {
                     return Ok((Ty::Decimal.opt(), bin(op, x, y)));
                 }
@@ -651,6 +751,8 @@ impl Checker<'_> {
         let mut seen: Vec<u32> = vec![];
         let mut out: Vec<(Vec<u32>, Slot, Core)> = vec![];
         let mut tt = Ty::Never;
+        // Whether all arms so far are written out.
+        let mut loose = true;
         for arm in arms {
             let mut which = vec![];
             let mut bind = None;
@@ -677,6 +779,11 @@ impl Checker<'_> {
                 inner.push(Scope::Var(b, (**v).clone(), s, false));
             }
             let (bt, bc, _) = self.expr(&arm.body, &inner)?;
+            let bt = self.adopt(&arm.body, bt, &tt);
+            if loose {
+                tt = arms.first().map_or(tt.clone(), |a| self.adopt(&a.body, tt, &bt));
+            }
+            loose &= written(&arm.body);
             let Some(j) = self.schema.join(&tt, &bt) else {
                 return err(arm.body.pos, format!("the match arms differ: `{tt}` and `{bt}`"));
             };
@@ -712,10 +819,18 @@ impl Checker<'_> {
         if ts.first().is_some_and(is_json) {
             return self.json(n, args, &ts, cs.swap_remove(0), pos);
         }
+        // Text functions read a named text as any other. Those that give the same kind of value keep its type.
+        let kept =
+            ts.first().filter(|t| ["lower", "upper", "trim"].contains(&n) && matches!(t, Ty::Named(..))).cloned();
+        if !["divide", "repeated"].contains(&n) {
+            ts.iter_mut().for_each(|t| *t = t.base());
+        }
         let (t, f) = match (n, &ts[..]) {
             ("divide", [a, b, _]) => {
                 self.number(a, args[0].pos, "`divide`")?;
                 self.number(b, args[1].pos, "`divide`")?;
+                let named = matches!(a, Ty::Named(..)) || matches!(b, Ty::Named(..));
+                let t = if named { self.measured(Op::Div, a, b, pos)? } else { Ty::Decimal.opt() };
                 // The digits decide how the result is stored, so they can't come from the data.
                 let digits = if let ExprKind::Lit(Lit::Int(n)) = args[2].kind { u8::try_from(n).ok() } else { None };
                 let Some(digits) = digits.filter(|n| *n <= MAX_QUOTIENT_SCALE) else {
@@ -723,7 +838,7 @@ impl Checker<'_> {
                     return err(args[2].pos, format!("the digits in `divide` must be {what}"));
                 };
                 cs.pop();
-                (Ty::Decimal.opt(), Func::Divide(digits))
+                (t, Func::Divide(digits))
             }
             ("repeated", [a]) => {
                 self.number(a, args[0].pos, "`repeated`")?;
@@ -766,7 +881,7 @@ impl Checker<'_> {
                 return err(pos, format!("no function `{n}` for ({})", given.join(", ")));
             }
         };
-        Ok((t, Core::Func(f, cs), None))
+        Ok((kept.unwrap_or(t), Core::Func(f, cs), None))
     }
 
     /// Functions on JSON, or on an option of it.
@@ -1209,6 +1324,22 @@ impl Checker<'_> {
                 ext(n, acc.clone())?;
                 let s = self.slot();
                 let mut step = Core::None;
+                if written(a) {
+                    // `scan total = 0 then total + price` starts as whatever type `price` has.
+                    let mut sc = inner.clone();
+                    sc.push(Scope::Var(n.clone(), acc.clone(), s, false));
+                    if self.expr(e, &sc).is_err() {
+                        let all: Vec<Ty> = self.schema.types.iter().filter_map(|t| self.schema.named(&t.0)).collect();
+                        let all: Vec<Ty> = all.iter().map(|t| self.adopt(a, acc.clone(), t)).collect();
+                        for t in all.into_iter().filter(|t| *t != acc) {
+                            *sc.last_mut().unwrap() = Scope::Var(n.clone(), t.clone(), s, false);
+                            if self.expr(e, &sc).is_ok_and(|r| r.0 == t) {
+                                acc = t;
+                                break;
+                            }
+                        }
+                    }
+                }
                 for _ in 0..2 {
                     let mut sc = inner.clone();
                     sc.push(Scope::Var(n.clone(), acc.clone(), s, false));
@@ -1239,7 +1370,11 @@ impl Checker<'_> {
                     Agg::Sum | Agg::Avg => {
                         self.number(&u, e.pos, &format!("`{word}`"))?;
                         once(Finder::new(row, &k).source(&x), e.pos)?;
-                        if *a == Agg::Sum { u } else { Ty::Decimal.opt() }
+                        match (a, &u) {
+                            (Agg::Sum, _) => u,
+                            (_, Ty::Named(_, of)) if **of == Ty::Decimal => u.opt(),
+                            _ => Ty::Decimal.opt(),
+                        }
                     }
                     _ => {
                         self.comparable(&u, e.pos)?;
@@ -1253,6 +1388,30 @@ impl Checker<'_> {
             }
             StageKind::Call(..) => unreachable!(),
         }
+    }
+}
+
+/// Whether a value is written out, and not read or worked out from something.
+fn written(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Lit(_) | ExprKind::None => true,
+        ExprKind::Some(e) | ExprKind::Neg(e) => written(e),
+        ExprKind::Bin(_, a, b) => written(a) && written(b),
+        _ => false,
+    }
+}
+
+/// How to bring two types together, where one of them has a name.
+fn hint(a: &Ty, b: &Ty) -> String {
+    let inner = |t: &Ty| if let Ty::Option(t) = t { (**t).clone() } else { t.clone() };
+    match (inner(a), inner(b)) {
+        (Ty::Named(n, x), Ty::Named(m, y)) if n != m && x == y => {
+            format!("; they mean different things, and `{x}(…)` gives the plain value of either")
+        }
+        (Ty::Named(n, x), t) | (t, Ty::Named(n, x)) if *x == t || (*x == Ty::Decimal && t == Ty::Int) => {
+            format!("; write `{n}(…)` around the `{t}` if it is one")
+        }
+        _ => String::new(),
     }
 }
 

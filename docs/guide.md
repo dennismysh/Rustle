@@ -176,6 +176,30 @@ Dividing gives an option, because the divisor may be 0: `(a / b) ?? 0`.
 `in` looks for a record in a set of records: `{ c: city } in (db.customers | select { c: city })`. Following a `many`
 field is usually simpler. There is no list of values to use with `in`; write `(status == Paid || status == Shipped)`.
 
+## Named types
+
+`type Money = Decimal` in a schema gives a kind of value its own name. Fields can then have that type, and the checker
+keeps it apart from other numbers. It can be made of `Int`, `Decimal`, `Text`, `Date` or `Instant`, and the data stays
+as it is.
+
+```
+type Money  = Decimal
+type Weight = Decimal
+table parcels { key id: Id  weight: Weight  postage: Money }
+
+parcels | where weight > 5 | select { id, postage: postage * 2, each: Money(1.50) + postage }
+```
+
+| What | Result |
+| --- | --- |
+| `weight > 5`, `postage + 1.50` | a number that is written out takes the type beside it |
+| `postage + postage`, `postage * 2`, `sum(postage)`, `avg(postage)` | `Money` |
+| `postage / postage` | a plain number: how many times it fits |
+| `postage + weight`, `postage < weight`, `postage * weight` | an error |
+| `Money(x)`, `Decimal(postage)` | give a plain value the type, and take it off again |
+
+Name what shouldn't be mixed up, and leave counts such as `qty` plain, so that `price * qty` stays `Money`.
+
 ## JSON
 
 A field of type `Json` can hold anything. Follow names into it with `.`, then say which type to read. The result is an

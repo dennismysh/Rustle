@@ -467,6 +467,10 @@ fn texts(text: &str, at: usize) -> Vec<(usize, usize, &str)> {
 
 fn candidates(text: &str, at: usize, m: &str) -> Vec<Edit> {
     let mut out = vec![];
+    // Whether a value really is a `Weight` is for whoever wrote it to say.
+    if m.contains("(…)` needs a") {
+        return out;
+    }
     let mut edit = |at: usize, len: usize, new: &str| out.push(Edit { at, len, new: new.into() });
     let rest = &text[at..];
     let word = word_at(text, at);
