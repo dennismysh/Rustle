@@ -6,8 +6,11 @@
 pub mod ask;
 pub mod check;
 pub mod core;
+pub mod editor;
 pub mod error;
 pub mod exec;
+#[cfg(not(target_family = "wasm"))]
+pub mod lsp;
 #[cfg(not(target_family = "wasm"))]
 pub mod mcp;
 pub mod plan;

@@ -1,11 +1,13 @@
 //! Name resolution, types and key tracking. Turns a parsed program into core.
 mod ask;
+mod look;
 mod repeat;
 mod rules;
 mod schema;
 mod types;
 
 pub use ask::Ask;
+pub(crate) use look::{Look, Offer, Spot, What, look};
 pub use rules::{Rules, needs};
 pub use schema::{Schema, Table};
 pub use types::{Coll, Fields, Record, Ty};
@@ -76,6 +78,8 @@ struct Checker<'a> {
     given: Option<(String, Ty, Slot)>,
     /// The tables read by name so far, which is how a metric's own table is found.
     read: Vec<String>,
+    /// For an editor, what was seen so far.
+    look: Option<Box<look::Seen>>,
 }
 
 fn err<T>(pos: Pos, m: impl Into<String>) -> Result<T> {
@@ -130,6 +134,7 @@ impl<'a> Checker<'a> {
             rule: false,
             given: None,
             read: vec![],
+            look: None,
         }
     }
 }
@@ -386,6 +391,10 @@ impl Checker<'_> {
     }
 
     fn expr(&mut self, e: &Expr, sc: &[Scope]) -> Result<(Ty, Core, Path)> {
+        if self.look.is_some() { self.looked(e, sc) } else { self.typed(e, sc) }
+    }
+
+    fn typed(&mut self, e: &Expr, sc: &[Scope]) -> Result<(Ty, Core, Path)> {
         let pos = e.pos;
         let plain = |t, c| Ok((t, c, None));
         match &e.kind {
@@ -407,7 +416,7 @@ impl Checker<'_> {
                 plain(t.opt(), Core::Some(c.into()))
             }
             ExprKind::Name(n) => self.name(n, sc, pos),
-            ExprKind::Get(x, f, opt) => {
+            ExprKind::Get(x, f, opt, _) => {
                 if let ExprKind::Name(db) = &x.kind
                     && db == "db"
                 {
@@ -448,7 +457,7 @@ impl Checker<'_> {
                     (t, false) => self.field(&t, c, p, f, pos),
                 }
             }
-            ExprKind::Method(x, f, a) => {
+            ExprKind::Method(x, f, a, _) => {
                 let mut all = vec![(**x).clone()];
                 all.extend(a.iter().cloned());
                 self.builtin(f, &all, sc, pos)
@@ -484,7 +493,9 @@ impl Checker<'_> {
             ExprKind::Record(fs) => {
                 let (mut ts, mut cs) = (vec![], vec![]);
                 for (n, x) in fs {
+                    self.before(x, None, fs.iter().map(|f| &f.0).filter(|_| n.is_empty()));
                     let (t, c, _) = self.expr(x, sc)?;
+                    self.defined(x.pos, &t);
                     ts.push((n.clone(), t));
                     cs.push((n.clone(), c));
                 }
@@ -543,7 +554,11 @@ impl Checker<'_> {
             ExprKind::Pipe(x, alias, stages) => {
                 let (mut t, mut c, _) = self.expr(x, sc)?;
                 for s in stages {
-                    (t, c) = self.stage(s, t, c, sc, alias.as_deref())?;
+                    (t, c) = if self.look.is_some() {
+                        self.looked_stage(s, t, c, sc, alias.as_deref())?
+                    } else {
+                        self.stage(s, t, c, sc, alias.as_deref())?
+                    };
                 }
                 plain(t, c)
             }
@@ -552,6 +567,7 @@ impl Checker<'_> {
 
     fn binary(&mut self, op: Op, l: &Expr, r: &Expr, sc: &[Scope], pos: Pos) -> Result<(Ty, Core)> {
         let (a, x, _) = self.expr(l, sc)?;
+        self.before(r, Some(if let (Op::Default, Ty::Option(t)) = (op, &a) { t } else { &a }), [].iter());
         let (b, y, _) = self.expr(r, sc)?;
         let o = op.text();
         let bin = |op, x: Core, y: Core| Core::Bin(op, x.into(), y.into());
@@ -592,7 +608,7 @@ impl Checker<'_> {
             _ => {
                 match (&a, &b, op) {
                     (Ty::Date, Ty::Duration, Op::Add | Op::Sub) => {
-                        if !matches!(&r.kind, ExprKind::Get(_, f, _) if f == "days") {
+                        if !matches!(&r.kind, ExprKind::Get(_, f, ..) if f == "days") {
                             return err(r.pos, "a `Date` moves only by whole days; use an `Instant` for hours");
                         }
                         return Ok((a, bin(op, x, y)));
@@ -628,6 +644,9 @@ impl Checker<'_> {
             let mut which = vec![];
             let mut bind = None;
             for (n, b) in &arm.cases {
+                if n.is_empty() {
+                    return self.arms(&t, &cases, &seen);
+                }
                 let Some(i) = cases.iter().position(|c| c == n).map(|i| i as u32) else {
                     return err(arm.body.pos, format!("`{n}` is not a case of `{t}`"));
                 };
@@ -941,6 +960,7 @@ impl Checker<'_> {
                 need_rec()?;
                 let (u, x, _) = self.expr(e, &inner)?;
                 ends_in(n, &u)?;
+                self.defined(pos, &u);
                 let repeats = Finder::new(row, &k).extended(n, &x);
                 Ok((Coll { elem: ext(n, u)?, repeats, ..k.clone() }.into(), Core::With(src, row, n.clone(), x.into())))
             }
@@ -948,7 +968,9 @@ impl Checker<'_> {
                 need_rec()?;
                 let mut out = vec![];
                 for (n, e) in fs {
+                    self.before(e, None, fs.iter().map(|f| &f.0).filter(|_| n.is_empty()));
                     let (u, x, p) = self.expr(e, &inner)?;
+                    self.defined(e.pos, &u);
                     out.push((n.clone(), u, x, p));
                 }
                 if let Some((n, u, ..)) = out.last() {
@@ -992,6 +1014,7 @@ impl Checker<'_> {
                 need_rec()?;
                 let (u, x, p) = self.expr(e, &inner)?;
                 self.comparable(&u, e.pos)?;
+                self.defined(pos, &u);
                 if n == "rows" {
                     return err(pos, "a group key cannot be called `rows`");
                 }
@@ -1007,11 +1030,13 @@ impl Checker<'_> {
                 let core = |x: Core, opt| Core::Flatten(src, row, x.into(), n.clone(), opt);
                 match u {
                     Ty::Option(u) => {
+                        self.defined(pos, &u);
                         let elem = ext(n, *u)?;
                         let repeats = Finder::new(row, &k).extended(n, &x);
                         Ok((Coll { elem, det: None, via: None, repeats, ..k.clone() }.into(), core(x, true)))
                     }
                     Ty::Coll(u) => {
+                        self.defined(pos, &u.elem);
                         let mut keys = std::collections::BTreeSet::new();
                         for a in &k.keys {
                             for b in &u.keys {
@@ -1059,6 +1084,7 @@ impl Checker<'_> {
                         Some(c)
                     }
                 };
+                self.defined(pos, &Ty::Int);
                 let elem = if let Some(d) = depth { ext(d, Ty::Int)? } else { k.elem.clone() };
                 let key = self.schema.table(table).unwrap().key_set();
                 let x = Expand { table: table.clone(), start: *src, row, step, depth: depth.clone(), limit };
@@ -1121,6 +1147,7 @@ impl Checker<'_> {
             StageKind::Lag(n) => {
                 must_be_list()?;
                 let mut c = k.clone();
+                self.defined(pos, &k.elem.clone().opt());
                 c.elem = ext(n, k.elem.clone().opt())?;
                 c.repeats.extend(k.repeats.iter().map(|(p, r)| (join_path(n, p), r.clone())));
                 Ok((c.into(), Core::Lag(src, n.clone())))
@@ -1141,6 +1168,7 @@ impl Checker<'_> {
                     };
                     (acc, step) = (j, x);
                 }
+                self.defined(pos, &acc);
                 once(Finder::new(row, &k).added(&step, s), e.pos)?;
                 Ok((like(ext(n, acc)?), Core::Scan(src, row, s, n.clone(), start.into(), step.into())))
             }

@@ -1,0 +1,53 @@
+{
+  "name": "rustle",
+  "displayName": "Rustle",
+  "description": "Mistakes, completion and types for the Rustle query language",
+  "version": "0.0.1",
+  "publisher": "rustle-lang",
+  "private": true,
+  "repository": { "type": "git", "url": "https://github.com/dennismysh/Rustle.git" },
+  "engines": { "vscode": "^1.91.0" },
+  "categories": ["Programming Languages"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "rustle",
+        "aliases": ["Rustle"],
+        "extensions": [".rustle"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      { "language": "rustle", "scopeName": "source.rustle", "path": "./syntaxes/rustle.tmLanguage.json" }
+    ],
+    "configuration": {
+      "title": "Rustle",
+      "properties": {
+        "rustle.path": {
+          "type": "string",
+          "default": "rustle",
+          "scope": "machine-overridable",
+          "description": "The `rustle` program, if it isn't on the PATH."
+        },
+        "rustle.schema": {
+          "type": "string",
+          "default": "",
+          "description": "The schema for every query, from the first folder on. Without one, each query uses the nearest `schema.rustle`, or the only file beside it that declares tables."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "[rustle]": { "editor.tabSize": 2, "editor.insertSpaces": true, "editor.semanticHighlighting.enabled": true }
+    }
+  },
+  "scripts": {
+    "build": "esbuild extension.js --bundle --platform=node --external:vscode --minify --outfile=out/extension.js",
+    "package": "npm run build && vsce package --no-dependencies --skip-license -o out/rustle.vsix"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.0.0",
+    "esbuild": "^0.25.0",
+    "vscode-languageclient": "^9.0.1"
+  }
+}

@@ -1,7 +1,7 @@
 use rustle_lang::check::Checked;
 use rustle_lang::error::{Error, Result};
 use rustle_lang::types::Language;
-use rustle_lang::{Database, GUIDE, Limits, Model, Options, Problem, Program, mcp, syntax, write_json};
+use rustle_lang::{Database, GUIDE, Limits, Model, Options, Problem, Program, lsp, mcp, syntax, write_json};
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -27,6 +27,8 @@ Rustle: a typed relational query language
                                          typescript, python or rust
   rustle metrics --schema FILE           list the metrics a schema defines, one JSON object each
   rustle guide                           print a short guide to the language, for people and AI assistants
+  rustle lsp [--schema FILE]             help a code editor over the Language Server Protocol; it finds the schema beside
+                                         a query by itself
   rustle mcp [options]                   serve the tables to an AI assistant over MCP, on standard input and output
 
   --schema FILE     read this file before the query
@@ -234,6 +236,16 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     if matches!(command.as_str(), "--help" | "-h" | "help") {
         println!("{HELP}");
         return Ok(());
+    }
+    if command == "lsp" {
+        let schema = match (args.next().as_deref(), args.next(), args.next()) {
+            // Editors may say which way to talk; there is one.
+            (None | Some("--stdio"), None, None) => None,
+            (Some("--schema"), Some(f), None) => Some(std::path::absolute(&f).unwrap_or(f.into())),
+            _ => return Err(usage("`lsp` only takes `--schema`").into()),
+        };
+        let well = lsp::serve(std::io::BufReader::new(std::io::stdin()), std::io::stdout(), schema);
+        std::process::exit(if well { 0 } else { 1 });
     }
     if command == "guide" {
         print!("{GUIDE}");
