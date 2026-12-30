@@ -39,6 +39,9 @@ pub struct Database {
     /// Who is asking, for a schema with rules about that: values by names such as `user.region`. They come from
     /// whoever opens the database, never from the query.
     pub asking: HashMap<String, String>,
+    /// A command that turns text into a vector, for parameters of that type. It gets the text on standard input and
+    /// prints a list of numbers. Like `asking`, it comes from whoever opens the database.
+    pub embed: Option<String>,
 }
 
 /// Parses and checks a program without touching any data.
@@ -54,6 +57,7 @@ impl Database {
             places: vec![dir.into()],
             check: true,
             asking: HashMap::new(),
+            embed: None,
         })
     }
 
@@ -69,6 +73,7 @@ impl Database {
             places: self.places.clone(),
             check: self.check,
             asking: self.asking.clone(),
+            embed: self.embed.clone(),
         })
     }
 
@@ -92,7 +97,14 @@ impl Database {
         let mut given = self.who(q)?;
         for (n, ty, default) in &q.params {
             match (params.get(n), default) {
-                (Some(text), _) => given.insert(n.clone(), parameter(&q.schema, n, ty, text)?),
+                (Some(text), _) => {
+                    let vector = matches!(ty, Ty::Vector) || *ty == Ty::Vector.opt();
+                    let made = match &self.embed {
+                        Some(command) if vector && !text.trim_start().starts_with('[') => Some(embed(command, text)?),
+                        _ => None,
+                    };
+                    given.insert(n.clone(), parameter(&q.schema, n, ty, made.as_ref().unwrap_or(text))?)
+                }
                 (None, Some(c)) => given.insert(n.clone(), c.clone()),
                 (None, None) if matches!(ty, Ty::Option(_)) => given.insert(n.clone(), Core::None),
                 (None, None) => {
@@ -203,8 +215,27 @@ impl Database {
     }
 
     pub async fn explain(&self, plan: LogicalPlan) -> Result<String> {
-        self.engine.budget.keep(self.engine.explain(plan)).await
+        Ok(shorten(&self.engine.budget.keep(self.engine.explain(plan)).await?))
     }
+}
+
+/// A plan without the numbers of long vectors, which nobody wants to read.
+fn shorten(plan: &str) -> String {
+    let mut out = String::new();
+    let mut rest = plan;
+    while let Some(i) = rest.find('[') {
+        let (before, list) = rest.split_at(i + 1);
+        out += before;
+        let end = list.find(|c: char| !c.is_ascii_digit() && !"+-.eE, ".contains(c)).unwrap_or(list.len());
+        let many = list[..end].matches(',').count() + 1;
+        if many > 8 && list[end..].starts_with(']') {
+            out += &format!("{many} numbers");
+            rest = &list[end..];
+        } else {
+            rest = list;
+        }
+    }
+    out + rest
 }
 
 pub fn write_json(b: &RecordBatch, out: &mut impl std::io::Write) -> Result<()> {
@@ -214,6 +245,36 @@ pub fn write_json(b: &RecordBatch, out: &mut impl std::io::Write) -> Result<()> 
         .with_encoder_factory(std::sync::Arc::new(exec::json::Raw))
         .build::<_, LineDelimited>(out);
     w.write(b).and_then(|_| w.finish()).map_err(|e| Error::Engine(e.to_string()))
+}
+
+/// Asks the command for the vector of a text.
+fn embed(command: &str, text: &str) -> Result<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+    let bad = |m: String| Error::Usage(format!("the `--embed` command {m}"));
+    let mut run = Command::new(shell)
+        .args([flag, command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| bad(format!("can't be started: {e}")))?;
+    // Writing from another thread, because the command may print before it has read everything. One that never reads
+    // closes its end, which is no fault.
+    let (mut to, text) = (run.stdin.take().unwrap(), text.to_string());
+    let writer = std::thread::spawn(move || _ = to.write_all(text.as_bytes()));
+    let out = run.wait_with_output().map_err(|e| bad(format!("failed: {e}")))?;
+    _ = writer.join();
+    let said = |b: &[u8]| String::from_utf8_lossy(b).trim().chars().take(300).collect::<String>();
+    if !out.status.success() {
+        return Err(bad(format!("failed: {}", said(&out.stderr))));
+    }
+    let vector = String::from_utf8_lossy(&out.stdout).into_owned();
+    if exec::vector::parse(&vector).is_none() {
+        return Err(bad(format!("has to print a list of numbers like [0.1, 0.2], not `{}`", said(&out.stdout))));
+    }
+    Ok(vector)
 }
 
 fn parameter(schema: &Schema, name: &str, ty: &Ty, text: &str) -> Result<Core> {
@@ -231,6 +292,13 @@ fn parameter(schema: &Schema, name: &str, ty: &Ty, text: &str) -> Result<Core> {
         Ty::Text => Lit::Text(text.into()),
         Ty::Date => Lit::Date(parse_date(text).ok_or_else(bad)?),
         Ty::Instant => Lit::Instant(parse_instant(text).ok_or_else(bad)?),
+        Ty::Vector => Lit::Vector(exec::vector::parse(text).ok_or_else(|| {
+            let short: String = text.chars().take(40).collect();
+            let hint = "to give text instead, name a command that turns it into one with `--embed`";
+            Error::Usage(format!(
+                "the parameter `{name}` must be a list of numbers like [0.1, 0.2], not `{short}`; {hint}"
+            ))
+        })?),
         Ty::Id(_) | Ty::Loose(_) => int().map_or_else(|| Lit::Text(text.into()), Lit::Int),
         Ty::Enum(e) => {
             let i = schema.cases(e).iter().position(|c| c == text).ok_or_else(bad)?;

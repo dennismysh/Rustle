@@ -11,6 +11,8 @@ pub enum Lit {
     Date(i32),
     /// Microseconds since 1970-01-01T00:00:00Z.
     Instant(i64),
+    /// Only as a parameter.
+    Vector(Vec<f32>),
 }
 
 #[derive(Clone, Debug)]

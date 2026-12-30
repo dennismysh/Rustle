@@ -122,6 +122,35 @@ doesn't fit. A name that isn't there is no error.
   what they hold. Elsewhere it calls a column of text `Text`, which you can change.
 - JSON is read again by each query. A value that many queries filter by is better off in a column of its own.
 
+## Search by meaning
+
+```
+table docs { key id: Id  title: Text  kind: Text  embedding: Vector }
+
+param question: Vector
+docs
+| sort near(embedding, question) - mentions(title, "return policy") * 0.1
+| take 10
+| select { id, title }
+```
+
+A `Vector` holds the numbers that an embedding model gives for a text or a picture. `near` measures how far apart two of
+them point (cosine distance): 0 for the same direction, 1 for unrelated ones, 2 for opposite ones. It is an ordinary
+number, so a search can have filters, joins, a best match for each group, or a bonus for exact words. `mentions(text, words)`
+counts how many different words of the second text stand in the first.
+
+```
+rustle run search.rustle --schema docs.rustle --embed ./embed.sh --question "how do I send something back?"
+```
+
+- **Rustle has no model of its own.** `--embed` names a command that gets the text on standard input and prints its
+  vector, such as `[0.1, 0.2]`. It has to use the model that made the stored vectors. Without it, give the numbers.
+- **The answer is exact.** Every row that passes the filters is measured, with no index that might miss one. That takes
+  a while on many millions of rows, and with a database those vectors are all fetched first.
+- Stored as a list of numbers in Parquet, as text like `[0.1, 0.2]` in CSV, SQLite and MySQL, and in Postgres as a `vector`
+  of pgvector or an array of floats. `rustle init` finds them.
+- Vectors are kept as 32-bit numbers, as models give them, and distances have 7 digits after the point.
+
 ## See where a number comes from
 
 ```
@@ -219,7 +248,7 @@ a time. Each query has [limits](#limit-what-a-run-may-use). Rows that the assist
 of the schema what it shouldn't see, or hide some rows with [rules](#decide-who-sees-which-rows). The assistant can't change
 who is asking: that is set where the server starts, as in `"args": ["mcp", "--user.region", "EU", …]`.
 
-**The guide** is [docs/guide.md](docs/guide.md), about 1,700 words. `rustle guide` prints it, for an assistant without MCP.
+**The guide** is [docs/guide.md](docs/guide.md), about 1,900 words. `rustle guide` prints it, for an assistant without MCP.
 
 **Mistakes come with a repair,** for people and for programs:
 
@@ -281,6 +310,7 @@ python3 tests/differential/expand.py            # recursion on random graphs, so
 python3 tests/differential/metrics.py           # metrics against their definitions written out
 python3 tests/differential/why.py               # the rows behind a number against the simulator
 python3 tests/differential/json_values.py 2000 1   # random JSON documents against Python's own parser
+python3 tests/differential/vectors.py 300 1        # nearest rows against the same worked out in Python
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables

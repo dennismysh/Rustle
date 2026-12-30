@@ -103,6 +103,10 @@ pub enum Func {
     EndsWith,
     /// The value itself, from someone who knows that a total counts it more than once.
     Repeated,
+    /// How far apart two vectors are.
+    Near,
+    /// How many words of a text stand in another.
+    Mentions,
     /// Division with this many digits after the point.
     Divide(u8),
 }

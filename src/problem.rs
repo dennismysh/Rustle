@@ -278,12 +278,26 @@ fn repair(
 }
 
 const AGGREGATES: [&str; 9] = ["count", "empty", "sum", "min", "max", "avg", "any", "all", "first"];
-const FUNCTIONS: [&str; 10] =
-    ["divide", "repeated", "month", "year", "lower", "upper", "trim", "contains", "starts_with", "ends_with"];
-const TYPES: [&str; 8] = ["Json", "Id", "Int", "Decimal", "Text", "Bool", "Date", "Instant"];
+const FUNCTIONS: [&str; 12] = [
+    "near",
+    "mentions",
+    "divide",
+    "repeated",
+    "month",
+    "year",
+    "lower",
+    "upper",
+    "trim",
+    "contains",
+    "starts_with",
+    "ends_with",
+];
+const TYPES: [&str; 9] = ["Vector", "Json", "Id", "Int", "Decimal", "Text", "Bool", "Date", "Instant"];
 
 /// Words from SQL and other languages, and what Rustle calls them.
-const WORDS: [(&str, &str); 29] = [
+const WORDS: [(&str, &str); 31] = [
+    ("cosine_distance", "near"),
+    ("embedding", "Vector"),
     ("jsonb", "Json"),
     ("and", "&&"),
     ("or", "||"),

@@ -13,10 +13,10 @@ use crate::check::{Rules, Schema, Ty};
 use crate::core::*;
 use crate::error::Error;
 use crate::exec::functions::{self as f, Math};
-use crate::exec::json;
 use crate::exec::only::UNIQUE;
 use crate::exec::total;
 use crate::exec::{Checked, Expand as ExpandNode};
+use crate::exec::{json, vector};
 use crate::syntax::ast::{Agg, Lit, Op, SetOp};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::metadata::FieldMetadata;
@@ -330,6 +330,7 @@ fn literal(l: &Lit) -> Scalar {
         Lit::Text(t) => ScalarValue::Utf8(Some(t.clone())),
         Lit::Date(d) => ScalarValue::Date32(Some(*d)),
         Lit::Instant(t) => ScalarValue::TimestampMicrosecond(Some(*t), Some("UTC".into())),
+        Lit::Vector(v) => vector::scalar(v),
     };
     Scalar::new(lit(v.clone()), v.data_type())
 }
@@ -1399,6 +1400,8 @@ impl Planner<'_> {
                     Func::Contains => (sf::contains(x(0), x(1)), DataType::Boolean),
                     Func::StartsWith => (sf::starts_with(x(0), x(1)), DataType::Boolean),
                     Func::EndsWith => (sf::ends_with(x(0), x(1)), DataType::Boolean),
+                    Func::Near => (vector::near(x(0), x(1)), vector::distance_type()),
+                    Func::Mentions => (vector::mention(x(0), x(1)), DataType::Int64),
                     Func::Divide(_) | Func::Repeated => unreachable!("returned above"),
                 };
                 let s = Scalar { e, dt, tag: Tag::Plain, risky };
@@ -1813,11 +1816,14 @@ impl Planner<'_> {
             }
         };
         match v {
+            // No query can ask for this, and as a tie-breaker it would only cost time.
+            Val::S(s) if s.dt == vector::arrow() => {}
             Val::S(s) => {
                 let e = self.need(s, guard.clone())?;
                 add(if yes(&guard) { e } else { choose(&guard, e, lit(ScalarValue::try_from(&s.dt)?)) });
             }
             Val::Opt(is, x) => match &**x {
+                Val::S(s) if s.dt == vector::arrow() => {}
                 Val::S(s) if simple(is, s) && yes(&guard) => add(s.e.clone()),
                 Val::Never => {}
                 x => {

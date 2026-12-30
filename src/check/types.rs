@@ -16,6 +16,8 @@ pub enum Ty {
     Auto,
     /// Data whose shape isn't known.
     Json,
+    /// Numbers that stand for the meaning of something.
+    Vector,
     /// The type of the value inside `none`, which joins with anything.
     Never,
     Enum(String),
