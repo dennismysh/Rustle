@@ -29,6 +29,7 @@ Rustle: a typed relational query language
                       `mcp` starts with 30s, 10GB and 4GB of memory for each query; `none` lifts a limit
   --json-errors     print a mistake as JSON, with its place and a suggested fix
   --no-check        skip checking keys, references and missing values
+  --user.NAME VALUE say who is asking, for a schema with `asking user { … }` and rules about which rows they see
   --NAME VALUE      set the parameter NAME; min_total can be written --min-total";
 
 fn usage(m: impl std::fmt::Display) -> Error {
@@ -118,7 +119,8 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
         return Err(usage(format!("unknown command `{command}`")).into());
     }
     let (mut query, mut schema, mut data): (Option<PathBuf>, Option<PathBuf>, Vec<PathBuf>) = (None, None, vec![]);
-    let (mut options, mut check, mut params) = (Options::default(), true, HashMap::new());
+    let (mut options, mut check) = (Options::default(), true);
+    let (mut params, mut asking) = (HashMap::new(), HashMap::new());
     if command == "mcp" {
         options.memory = Some(4 << 30);
         options.limits.time = Some(Duration::from_secs(30));
@@ -156,13 +158,16 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
                 let n = v.parse().ok().filter(|n| *n > 0);
                 options.threads = Some(n.ok_or_else(|| usage("`--threads` needs a number above zero"))?);
             }
+            who if who.contains('.') => {
+                asking.insert(name.replace('-', "_"), v);
+            }
             _ => {
                 params.insert(name.replace('-', "_"), v);
             }
         }
     }
     if command == "init" {
-        if query.is_some() || schema.is_some() || !params.is_empty() {
+        if query.is_some() || schema.is_some() || !params.is_empty() || !asking.is_empty() {
             return Err(usage("`init` only takes `--data`, `--memory` and `--threads`").into());
         }
         let db = open(data, ".".into(), options)?;
@@ -172,7 +177,7 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     }
     let schema = schema.map(|s| read(&s)).transpose()?;
     if command == "metrics" {
-        if query.is_some() || !params.is_empty() || !data.is_empty() {
+        if query.is_some() || !params.is_empty() || !asking.is_empty() || !data.is_empty() {
             return Err(usage("`metrics` only takes `--schema`").into());
         }
         let schema = schema.ok_or_else(|| usage("which schema? Give it with `--schema`"))?;
@@ -196,6 +201,7 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
         };
         let mut db = open(data, ".".into(), options)?;
         db.check = check;
+        db.asking = asking;
         return Ok(mcp::serve(db, schema).await?);
     }
     let query = query.ok_or_else(|| usage("which query?"))?;
@@ -207,6 +213,7 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     let here = query.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut db = open(data, here.into(), options)?;
     db.check = check;
+    db.asking = asking;
     watch(&db);
     let plan = db.plan(&checked, &params).await?;
     if command == "explain" {

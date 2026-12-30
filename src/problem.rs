@@ -73,6 +73,17 @@ impl Program {
                 let m = "a query can't declare tables here; use the ones in the schema";
                 return Err(Error::Type(t.pos, m.into()).into());
             }
+            if let Some(pos) = own.asking.iter().map(|a| a.pos).chain(own.rules.iter().map(|r| r.pos)).next() {
+                let m = "a query can't say who is asking or which rows are visible; the schema does";
+                return Err(Error::Type(pos, m.into()).into());
+            }
+            // Nor may it become the end of a rule.
+            let rules = |text: &str| syntax::parse(text).map(|p| format!("{:?}", p.rules));
+            let whole = rules(&format!("{}{}", self.schema, self.query));
+            if whole.is_ok_and(|w| rules(&self.schema).is_ok_and(|r| r != w)) {
+                let m = "the last rule of the schema would go on into this query; end the schema with another line";
+                return Err(Error::Data(m.into()).into());
+            }
             let parts = own
                 .main
                 .iter()

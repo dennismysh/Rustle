@@ -4,7 +4,8 @@ A program the simulator stops for overflow may still give an answer in Rust, bec
 skip work nobody needs. The other way round is a bug.
 
 Checks that both accept or reject the same programs, and both give the same
-answer of the same type. usage: random_queries.py [queries] [first seed]"""
+answer of the same type. With RULES=1, Rust gets every row and rules that hide some of them, while the simulator gets a
+shop without those rows. usage: random_queries.py [queries] [first seed]"""
 import tempfile, time
 from common import *
 
@@ -221,6 +222,42 @@ class Gen:
         return text
 
 
+ASKING = 'asking user { city: Text?  order: orders? }\n'
+# Each has the rules, and the same tests in Python on a row and the whole shop.
+RULES = [
+    ('orders visible where status != Cancelled\n', dict(orders=lambda x, d: x['status'] != 'Cancelled')),
+    ('customers visible where city == user.city\n', dict(customers=lambda x, d: x['city'] == 'Durham')),
+    ('customers visible where city is some\n'
+     'orders visible where placed > @2025-11-15 && (customer is none || customer?.city == user.city)\n',
+     dict(customers=lambda x, d: x['city'] is not None,
+          orders=lambda x, d: x['placed'] > dt.date(2025, 11, 15) and (x['customer'] is None or owner(x, d)['city'] == 'Durham'))),
+    ('products visible where !starts_with(category, "Te")\n', dict(products=lambda x, d: x['category'] != 'Tea')),
+    ('fn big(o: orders) = (o.items | count) > 1\norders visible where big(this)\npayments visible where amount > 2\n',
+     dict(orders=lambda x, d: sum(i['order'] == x['id'] for i in d['order_items']) > 1, payments=lambda x, d: x['amount'] > 2)),
+    ('customers visible where (this.orders | any(status == Paid))\norder_items visible where order.status == Paid\n',
+     dict(customers=lambda x, d: any(o['customer'] == x['id'] and o['status'] == 'Paid' for o in d['orders']),
+          order_items=lambda x, d: next(o for o in d['orders'] if o['id'] == x['order'])['status'] == 'Paid')),
+    ('orders visible where some(id) == user.order\n', dict(orders=lambda x, d: x['id'] == 3)),
+    ('let mine = orders | where status == Shipped | select { id }\norders visible where { id } in mine\n',
+     dict(orders=lambda x, d: x['status'] == 'Shipped')),
+]
+
+
+def owner(o, d):
+    return next(c for c in d['customers'] if c['id'] == o['customer'])
+
+
+def hide(d, tests):
+    """The shop that the rules leave: rows that need a hidden row go too, and optional references to one become none."""
+    out = {t: [dict(x) for x in rows if t not in tests or tests[t](x, d)] for t, rows in d.items()}
+    ids = lambda t, k='id': {x[k] for x in out[t]}
+    for t in ('order_items', 'payments'): out[t] = [x for x in out[t] if x['order'] in ids('orders')]
+    out['order_items'] = [x for x in out['order_items'] if x['product'] in ids('products', 'sku')]
+    for o in out['orders']:
+        if o['customer'] not in ids('customers'): o['customer'] = None
+    return out
+
+
 def program(seed):
     g = Gen(seed)
     if g.r.random() < .1:
@@ -239,6 +276,11 @@ if __name__ == '__main__':
         shops = 25
         data = [shop(s, s % 3 > 0) for s in range(shops)]
         for i, x in enumerate(data): write(f'{tmp}/{i}', x)
+        rules, who = [''] * shops, {}
+        if 'RULES' in os.environ:
+            who = dict(asking={'user.city': 'Durham', 'user.order': '3'})
+            rules = [ASKING + RULES[i % len(RULES)][0] for i in range(shops)]
+            data = [hide(x, RULES[i % len(RULES)][1]) for i, x in enumerate(data)]
         jobs, want, twice = [], [], []
         sim.CELLS[0] = True
         for seed in range(base, base + n):
@@ -250,7 +292,7 @@ if __name__ == '__main__':
                 want.append((q, i, p.type, a, 'tie' if sim.TIES else None))
             except sim.Overflow: want.append((q, i, p.type, None, 'overflow'))
             except sim.RustleError as e: want.append((q, i, None, None, f'{type(e).__name__}: {e}'))
-            jobs.append(dict(src=SHOP + q, data=f'{tmp}/{i}', params={}))
+            jobs.append(dict(src=SHOP + rules[i] + q, data=f'{tmp}/{i}', params={}, **who))
             twice.append(bool(sim.TWICE))
         t1 = time.time()
         for r, (q, i, t, a, e), two in zip(rust(jobs), want, twice):
@@ -268,7 +310,7 @@ if __name__ == '__main__':
             tally[kind] += 1
             if kind.split(':')[0].isupper() and seen[kind[:40]] < 2:
                 seen[kind[:40]] += 1
-                print(f'--- {kind}\nshop {i}: {q}\n  {err[:700]}')
+                print(f'--- {kind}\nshop {i}: {rules[i]}{q}\n  {err[:700]}')
                 if kind == 'DIFFERENT ANSWER': print(f'  simulator {str(a)[:400]}\n  rust      {str(from_json(r["rows"], t, True))[:400]}')
     print(f'simulator {t1 - t0:.0f}s, rust {time.time() - t1:.0f}s')
     for k, v in tally.most_common(): print(f'{v:6} {k}')

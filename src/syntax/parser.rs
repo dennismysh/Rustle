@@ -64,6 +64,11 @@ impl Parser {
         }
         yes
     }
+    /// Whether the name just read is called. A bracket on the next line starts something new, such as the query after
+    /// a definition that ends in a name.
+    fn calls(&self) -> bool {
+        self.at("(") && self.at > 0 && self.toks[self.at - 1].pos.line == self.pos().line
+    }
     fn found(&self) -> String {
         match self.tok().kind {
             Kind::End => "the end of the program".into(),
@@ -89,13 +94,18 @@ impl Parser {
         while self.tok().kind != Kind::End {
             let pos = self.pos();
             let word = self.peek(1).kind == Kind::Ident;
+            let special = |n: &str, pos| match STAGES.contains(&n) || ["this", "rows", "db"].contains(&n) {
+                true => Err(Error::Parse(pos, format!("`{n}` already means something; pick another name"))),
+                false => Ok(()),
+            };
             let taken = |n: &str, d: &Program| {
                 let used = d.enums.iter().any(|x| x.0 == n)
                     || d.tables.iter().any(|x| x.name == n)
                     || d.params.iter().any(|x| x.name == n)
                     || d.functions.iter().any(|x| x.name == n)
                     || d.lets.iter().any(|x| x.0 == n)
-                    || d.metrics.iter().any(|x| x.name == n);
+                    || d.metrics.iter().any(|x| x.name == n)
+                    || d.asking.iter().any(|x| x.name == n);
                 if used { Err(Error::Parse(pos, format!("`{n}` is defined twice"))) } else { Ok(()) }
             };
             if self.at("enum") && word {
@@ -150,13 +160,44 @@ impl Parser {
                 let pos = self.pos();
                 let name = self.ident()?;
                 taken(&name, &d)?;
-                if STAGES.contains(&name.as_str()) || ["this", "rows", "db"].contains(&name.as_str()) {
-                    return Err(Error::Parse(pos, format!("`{name}` already means something; pick another name")));
-                }
+                special(&name, pos)?;
                 let text = self.tok().kind == Kind::Str;
                 let about = text.then(|| self.next().text.trim_matches('"').to_string());
                 self.need("=")?;
                 d.metrics.push(Metric { pos, name, about, body: self.pipe()? });
+            } else if self.at("asking") && word && self.peek(2).is("{") {
+                self.next();
+                let pos = self.pos();
+                let name = self.ident()?;
+                taken(&name, &d)?;
+                special(&name, pos)?;
+                if let Some(a) = &d.asking {
+                    let m = format!("`asking {}` already says who is asking; add the fields there", a.name);
+                    return Err(Error::Parse(pos, m));
+                }
+                self.need("{")?;
+                let mut fields: Vec<(String, TypeExpr)> = vec![];
+                while !self.eat("}") {
+                    let here = self.pos();
+                    let n = self.ident()?;
+                    if fields.iter().any(|f| f.0 == n) {
+                        return Err(Error::Parse(here, format!("field `{n}` appears twice")));
+                    }
+                    self.need(":")?;
+                    fields.push((n, self.ty()?));
+                    self.eat(",");
+                }
+                d.asking = Some(Asking { pos, name, fields });
+            } else if self.peek(1).is("visible") && self.peek(2).is("where") && self.tok().kind == Kind::Ident {
+                let table = self.ident()?;
+                if d.rules.iter().any(|r| r.table == table) {
+                    let m = format!("`{table}` already has a rule; join the two with `&&`");
+                    return Err(Error::Parse(pos, m));
+                }
+                self.next();
+                self.next();
+                let after = [d.functions.len(), d.lets.len(), d.metrics.len()];
+                d.rules.push(Rule { pos, table, test: self.or()?, after });
             } else if d.main.is_none() {
                 d.main = Some(self.pipe()?);
             } else {
@@ -387,7 +428,7 @@ impl Parser {
                 if value && !joins && next.pos.line == pos.line {
                     return Err(Error::Parse(pos, format!("unknown stage `{n}`")));
                 }
-                StageKind::Call(n, if self.at("(") { self.args()? } else { vec![] })
+                StageKind::Call(n, if self.calls() { self.args()? } else { vec![] })
             }
         };
         Ok(Stage { pos, kind, dedent: false })
@@ -460,7 +501,7 @@ impl Parser {
         while self.at(".") || self.at("?.") {
             let opt = self.next().text == "?.";
             let f = self.ident()?;
-            let kind = if self.at("(") && !opt {
+            let kind = if self.calls() && !opt {
                 ExprKind::Method(e.into(), f, self.args()?)
             } else {
                 ExprKind::Get(e.into(), f, opt)
@@ -543,7 +584,7 @@ impl Parser {
                     }
                     ExprKind::Match(e.into(), arms)
                 }
-                _ if self.at("(") => ExprKind::Call(t.text, self.args()?),
+                _ if self.calls() => ExprKind::Call(t.text, self.args()?),
                 _ => ExprKind::Name(t.text),
             },
             _ => return Err(Error::Parse(pos, format!("expected a value, found {found}"))),

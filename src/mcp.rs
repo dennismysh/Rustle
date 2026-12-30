@@ -47,6 +47,15 @@ pub async fn serve(db: Database, schema: String) -> Result<()> {
             names.join(", ")
         );
     }
+    db.who(&checked)?;
+    if !checked.rules.tests.is_empty() {
+        let names: Vec<_> = checked.rules.tests.iter().map(|t| format!("`{}`", t.0)).collect();
+        instructions += &format!(
+            " Rules in the schema hide some rows, by {}. Totals count only the rows that can be seen, so say that they \
+             may be partial.",
+            names.join(", ")
+        );
+    }
     let broken = |e: String| Error::Engine(format!("the MCP connection failed: {e}"));
     let server = Server(Arc::new(Shared { db, schema, instructions }));
     let running = server.serve(rmcp::transport::stdio()).await.map_err(|e| broken(e.to_string()))?;
@@ -74,7 +83,7 @@ fn tools() -> Vec<Tool> {
         Tool::new(name, about, schema).with_annotations(hints)
     };
     vec![
-        tool("guide", "How to write Rustle, in about 1,400 words. Read it once before writing a query.", json!({})),
+        tool("guide", "How to write Rustle, in about 1,500 words. Read it once before writing a query.", json!({})),
         tool(
             "schema",
             "The tables, with their fields, keys and references, and the metrics with what they mean.",

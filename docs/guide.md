@@ -116,6 +116,12 @@ orders | group month(placed) as m | select { m, sales: rows | revenue, each: row
 metric reads one table and gives one value. Its rows have to be whole rows of that table, so filter them first, but
 don't `flatten` or `select`.
 
+## Rules
+
+A schema can hide rows, as in `orders visible where region == user.region`. Every query already follows such a rule, so
+don't repeat it. Totals then count only what can be seen. `user`, or whichever name follows `asking` in the schema, holds
+what is known about who is asking, and a query can read it: `orders | where region == user.region`.
+
 ## Missing values
 
 There is no NULL. A value that may be missing has a type ending in `?`, and is `none` or `some(x)`.

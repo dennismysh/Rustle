@@ -180,6 +180,25 @@ pub struct Metric {
     pub body: Expr,
 }
 
+/// Which rows of a table anyone gets to see.
+#[derive(Clone, Debug)]
+pub struct Rule {
+    pub pos: Pos,
+    pub table: String,
+    pub test: Expr,
+    /// How many functions, lets and metrics come before it. Those are all it can use, so that nothing written
+    /// later, such as a query, can change what it means.
+    pub after: [usize; 3],
+}
+
+/// What is known about whoever runs a query, such as `asking user { region: Text }`.
+#[derive(Clone, Debug)]
+pub struct Asking {
+    pub pos: Pos,
+    pub name: String,
+    pub fields: Vec<(String, TypeExpr)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub enums: Vec<(String, Vec<String>)>,
@@ -188,6 +207,8 @@ pub struct Program {
     pub functions: Vec<Function>,
     pub lets: Vec<(String, Expr)>,
     pub metrics: Vec<Metric>,
+    pub asking: Option<Asking>,
+    pub rules: Vec<Rule>,
     pub main: Option<Expr>,
 }
 

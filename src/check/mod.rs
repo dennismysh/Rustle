@@ -1,8 +1,10 @@
 //! Name resolution, types and key tracking. Turns a parsed program into core.
 mod repeat;
+mod rules;
 mod schema;
 mod types;
 
+pub use rules::{Rules, needs};
 pub use schema::{Schema, Table};
 pub use types::{Coll, Fields, Record, Ty};
 
@@ -20,6 +22,9 @@ pub struct Checked {
     pub ty: Ty,
     pub main: Core,
     pub metrics: Vec<Metric>,
+    /// What has to be known about whoever is asking, by names such as `user.region`.
+    pub asking: Vec<(String, Ty)>,
+    pub rules: Rules,
 }
 
 /// A metric that was checked. It gives one plain value for any rows of its table.
@@ -57,6 +62,10 @@ struct Checker<'a> {
     /// Functions and lets being expanded, to catch definitions that use themselves.
     stack: Vec<String>,
     metrics: Vec<Metric>,
+    /// What the schema knows about whoever is asking: the name for it, and its fields.
+    asking: Option<(String, Vec<(String, Ty)>)>,
+    /// While a rule is checked: the text can use less there.
+    rule: bool,
     /// While a metric measures some rows: its table, and the rows that stand for it.
     given: Option<(String, Ty, Slot)>,
     /// The tables read by name so far, which is how a metric's own table is found.
@@ -73,8 +82,9 @@ fn join_path(p: &str, f: &str) -> String {
 
 pub fn check(d: &Program) -> Result<Checked> {
     let schema = Schema::new(d)?;
-    let mut c =
-        Checker { d, schema, params: vec![], slots: 0, stack: vec![], metrics: vec![], given: None, read: vec![] };
+    let asking = rules::asking(d, &schema)?;
+    let rules = rules::check(d, &schema, &asking)?;
+    let mut c = Checker::new(d, schema, asking);
     let mut params = vec![];
     for p in &d.params {
         let ty = c.schema.ty(&p.ty)?;
@@ -95,7 +105,24 @@ pub fn check(d: &Program) -> Result<Checked> {
     c.read.clear();
     let Some(main) = &d.main else { return err(Pos::default(), "there is no query here, only definitions") };
     let (ty, main, _) = c.expr(main, &[])?;
-    Ok(Checked { schema: c.schema, params, ty, main, metrics: c.metrics })
+    Ok(Checked { schema: c.schema, params, ty, main, metrics: c.metrics, asking: rules::hidden(&c.asking), rules })
+}
+
+impl<'a> Checker<'a> {
+    fn new(d: &'a Program, schema: Schema, asking: Option<(String, Vec<(String, Ty)>)>) -> Self {
+        Checker {
+            d,
+            schema,
+            params: vec![],
+            slots: 0,
+            stack: vec![],
+            metrics: vec![],
+            asking,
+            rule: false,
+            given: None,
+            read: vec![],
+        }
+    }
 }
 
 impl Checker<'_> {
@@ -138,6 +165,12 @@ impl Checker<'_> {
                                 format!("`{n}` is both a field of this row and a table; write `this.{n}` or `db.{n}`");
                             return err(pos, m);
                         }
+                        if self.rule && self.asking.iter().any(|a| a.0 == n) {
+                            let m = format!(
+                                "`{n}` is both a field of this row and who is asking; pick another name after `asking`"
+                            );
+                            return err(pos, m);
+                        }
                         if mine {
                             return Ok((ft.clone(), Core::Get(Core::Var(*s).into(), n.into()), Some(n.into())));
                         }
@@ -155,6 +188,11 @@ impl Checker<'_> {
         }
         if let Some((_, t)) = self.params.iter().find(|p| p.0 == n) {
             return Ok((t.clone(), Core::Param(n.into()), None));
+        }
+        if let Some((_, fields)) = self.asking.iter().find(|a| a.0 == n) {
+            let of = |f: &str| rules::hidden_name(n, f);
+            let row = Core::Record(fields.iter().map(|(f, _)| (f.clone(), Core::Param(of(f)))).collect());
+            return Ok((Ty::Record(Record { fields: fields.clone(), virt: Fields::new() }), row, None));
         }
         let d = self.d;
         if let Some((_, e)) = d.lets.iter().find(|l| l.0 == n) {
