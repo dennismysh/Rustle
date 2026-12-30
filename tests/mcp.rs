@@ -70,7 +70,7 @@ fn an_assistant_can_explore_and_query() {
     let mut c = Client::new(&SHOP);
     let tools = c.ask("tools/list", json!({}));
     let names: Vec<_> = tools["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["guide", "schema", "check", "explain", "run"]);
+    assert_eq!(names, ["guide", "schema", "check", "explain", "run", "why"]);
     assert_eq!(c.call("guide", json!({})).1, rustle_lang::GUIDE);
     assert!(c.call("schema", json!({})).1.contains("table order_items"));
     assert!(c.call("explain", json!({ "query": "orders" })).1.contains("Exec"));
@@ -99,6 +99,24 @@ fn an_assistant_is_told_about_metrics() {
     let out = Command::new(env!("CARGO_BIN_EXE_rustle")).args(["metrics", "--schema"]).arg(&path).output().unwrap();
     let m: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(m, json!({ "name": "order_count", "about": "All orders", "measures": "orders", "type": "Int" }));
+}
+
+#[test]
+fn an_assistant_can_ask_where_a_number_comes_from() {
+    let mut c = Client::new(&SHOP);
+    let q = "customers | select { id, city, n: this.orders | count }";
+    let mut why = |more: Value| -> Value {
+        let mut args = json!({ "query": q });
+        args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        serde_json::from_str(&c.call("why", args).1).unwrap()
+    };
+    let r = why(json!({ "at": { "id": 6, "city": null }, "limit": 2 }));
+    assert_eq!((&r["field"], &r["row"]), (&json!("n"), &json!({ "id": 6, "city": null })), "{r}");
+    let p = &r["parts"][0];
+    assert_eq!((&p["total"], &p["value"], &p["more"]), (&json!("count"), &r["value"], &json!(true)), "{r}");
+    assert_eq!(p["rows"].as_array().unwrap().len(), 2);
+    assert!(p["rows"][0]["customer"] == 6);
+    assert_eq!(why(json!({}))["error"]["kind"], "usage");
 }
 
 #[test]
