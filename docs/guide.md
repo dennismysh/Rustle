@@ -178,6 +178,25 @@ events | select { id, total: data.lines.items() | sum(value.price.decimal(2) ?? 
 
 `Json` itself can't be compared, grouped or sorted; read a type first. A `Json?` field needs `?.` at each step.
 
+## Search by meaning
+
+A field of type `Vector` holds numbers from an embedding model. `near(a, b)` is how far apart two of them are: 0 for the
+same meaning, 1 for unrelated ones, at most 2. So the closest rows come first when sorted by it.
+
+```
+param question: Vector
+docs
+| where kind == "help" || kind == "shop"
+| sort near(embedding, question)
+| take 10
+| select { id, title }
+```
+
+Give the parameter a list of numbers from the same model, or plain text if Rustle was started with `--embed`. To favour
+exact words as well, sort by `near(embedding, question) - mentions(title, "return policy") * 0.1`; `mentions(text, words)`
+counts how many of the words stand in the text. If the field is a `Vector?`, begin with `flatten embedding as e` and use
+`e`, which leaves out rows without one. Vectors can't be compared or grouped.
+
 ## Parameters and names
 
 A parameter has a type and is used by its plain name. An id is only comparable with an id of the same table, so to look

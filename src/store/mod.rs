@@ -6,7 +6,7 @@ pub mod scan;
 
 use crate::check::{Schema, Table, Ty};
 use crate::error::{Error, Result};
-use crate::exec::{Budget, Engine, json};
+use crate::exec::{Budget, Engine, json, vector};
 use crate::plan::Source;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema as ArrowSchema, TimeUnit};
@@ -255,11 +255,27 @@ impl Store {
                     if !from.is_string() {
                         return Err(Error::Data(format!("`{table}.{n}` is stored as {from}, not as JSON text")));
                     }
-                    if !remote.as_ref().is_some_and(|(_, p)| p.json.contains(n)) {
+                    if !remote.as_ref().is_some_and(|(_, p)| p.sure.contains(n)) {
                         broken.push((not(json::valid(c.clone())), "a value that isn't JSON".to_string(), n, None));
                     }
                     cast(c.clone(), DataType::Utf8)
                 }
+                Ty::Vector => match &from {
+                    t if t.is_string() => {
+                        let v = vector::read(c.clone());
+                        if !remote.as_ref().is_some_and(|(_, p)| p.sure.contains(n)) {
+                            let odd = c.clone().is_not_null().and(v.clone().is_null());
+                            broken.push((odd, "a value that isn't a list of numbers like [0.1, 0.2]".into(), n, None));
+                        }
+                        v
+                    }
+                    DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _)
+                        if f.data_type().is_numeric() =>
+                    {
+                        cast(c.clone(), vector::arrow())
+                    }
+                    t => return Err(Error::Data(format!("`{table}.{n}` is stored as {t}, not as a list of numbers"))),
+                },
                 Ty::Bool => cast(c.clone(), DataType::Boolean),
                 Ty::Int | Ty::Duration => cast(c.clone(), DataType::Int64),
                 Ty::Date => cast(c.clone(), DataType::Date32),

@@ -68,7 +68,9 @@ impl Schema {
                 match s.tables[i].fields.iter().find(|f| f.0 == *k) {
                     None => return err(t.pos, format!("the key of `{}` names `{k}`, which isn't a field", t.name)),
                     Some((_, Ty::Option(_))) => return err(t.pos, format!("key field `{k}` can't be optional")),
-                    Some((_, Ty::Json)) => return err(t.pos, format!("key field `{k}` can't be `Json`")),
+                    Some((_, ty @ (Ty::Json | Ty::Vector))) => {
+                        return err(t.pos, format!("key field `{k}` can't be `{ty}`"));
+                    }
                     _ => {}
                 }
             }
@@ -143,6 +145,7 @@ impl Schema {
                 "Duration" => Ty::Duration,
                 "Auto" => Ty::Auto,
                 "Json" => Ty::Json,
+                "Vector" => Ty::Vector,
                 _ if self.enums.iter().any(|e| e.0 == *n) => Ty::Enum(n.clone()),
                 _ if self.table(n).is_some() => Ty::Id(n.clone()),
                 _ => return err(*pos, format!("unknown type `{n}`")),
@@ -175,13 +178,14 @@ impl Schema {
         }
     }
 
-    /// Whether comparing two of these would mean comparing JSON, which can write one value in many ways.
-    pub fn holds_json(&self, t: &Ty) -> bool {
+    /// The part of a type that can't be compared, if it has one: JSON can write one value in many ways, and vectors
+    /// are only ever more or less alike.
+    pub fn incomparable(&self, t: &Ty) -> Option<Ty> {
         match t {
-            Ty::Json => true,
-            Ty::Option(t) => self.holds_json(t),
-            Ty::Row(_) | Ty::Record(_) => self.record(t).unwrap().fields.iter().any(|f| self.holds_json(&f.1)),
-            _ => false,
+            Ty::Json | Ty::Vector => Some(t.clone()),
+            Ty::Option(t) => self.incomparable(t),
+            Ty::Row(_) | Ty::Record(_) => self.record(t).unwrap().fields.iter().find_map(|f| self.incomparable(&f.1)),
+            _ => None,
         }
     }
 

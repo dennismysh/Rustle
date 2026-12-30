@@ -8,6 +8,7 @@ use crate::check::{Schema, Table, Ty};
 use crate::error::{Error, Result};
 use crate::exec::Engine;
 use crate::exec::json::is_nested;
+use crate::exec::vector;
 use crate::syntax::literal::*;
 use datafusion::arrow::array::AsArray;
 use datafusion::arrow::datatypes::DataType;
@@ -61,6 +62,8 @@ struct Seen {
     decimal: bool,
     /// Whether each is a JSON object or list.
     json: bool,
+    /// How many numbers each has, if each is a list of as many.
+    vector: Option<usize>,
     /// Digits before and after the point.
     digits: (usize, usize),
     few: Option<BTreeSet<String>>,
@@ -81,6 +84,7 @@ impl Seen {
             instant: true,
             decimal: true,
             json: true,
+            vector: Some(0),
             digits: (1, 0),
             few: Some(BTreeSet::new()),
             texts: 0,
@@ -96,6 +100,7 @@ impl Seen {
         self.date = self.date && parse_date(s).is_some();
         self.instant = self.instant && instant(s).is_some();
         self.json = self.json && is_nested(s);
+        self.vector = self.vector.and_then(|n| Some(vector::parse(s)?.len()).filter(|m| n == 0 || n == *m));
         if self.decimal {
             let digits = s.strip_prefix('-').unwrap_or(s);
             let (whole, frac) = digits.split_once('.').unwrap_or((digits, ""));
@@ -126,6 +131,7 @@ impl Seen {
                 self.reals += 1;
                 self.values += 1;
                 (self.int, self.bool, self.json, self.few) = (false, false, false, None);
+                self.vector = None;
                 match decimal(c) {
                     Ok(Some((n, s))) => {
                         let digits = n.unsigned_abs().checked_ilog10().map_or(1, |d| d as usize + 1);
@@ -142,6 +148,11 @@ impl Seen {
         self.decimal && self.digits.0 + self.digits.1 <= 38
     }
 
+    /// A shorter list is more likely something else, such as a place on a map.
+    fn is_vector(&self) -> bool {
+        self.vector.is_some_and(|n| n >= 16)
+    }
+
     /// The type of a column that arrives as text.
     fn ty(&self) -> Ty {
         match self {
@@ -151,6 +162,7 @@ impl Seen {
             _ if self.date => Ty::Date,
             _ if self.instant => Ty::Instant,
             _ if self.decimal() => Ty::Decimal,
+            _ if self.is_vector() => Ty::Vector,
             _ if self.json => Ty::Json,
             _ => Ty::Text,
         }
@@ -173,6 +185,7 @@ impl Seen {
             },
             _ if self.texts == self.values && self.date => Ty::Date,
             _ if self.texts == self.values && self.instant => Ty::Instant,
+            _ if self.texts == self.values && self.is_vector() => Ty::Vector,
             _ if self.texts == self.values && self.json => Ty::Json,
             _ if self.texts == self.values => Ty::Text,
             _ if self.texts > 0 => return Err("mixes numbers and text"),
@@ -205,7 +218,8 @@ const WORDS: [&str; 24] = [
     "enum", "table", "param", "fn", "let", "match", "if", "then", "else", "true", "false", "none", "some", "this",
     "db", "end", "in", "with", "rows", "loose", "many", "key", "unique", "check",
 ];
-const TYPES: [&str; 10] = ["Json", "Bool", "Int", "Decimal", "Text", "Date", "Instant", "Duration", "Auto", "Id"];
+const TYPES: [&str; 11] =
+    ["Vector", "Json", "Bool", "Int", "Decimal", "Text", "Date", "Instant", "Duration", "Auto", "Id"];
 
 /// The words of a name: `customerId`, `Customer ID` and `customer_id` are all `customer` and `id`.
 fn words(s: &str) -> Vec<String> {
@@ -390,6 +404,11 @@ async fn file(e: &Engine, p: &Path) -> Result<Columns> {
             DataType::Decimal32(..) | DataType::Decimal64(..) | DataType::Decimal128(..) => Ok(Ty::Decimal),
             t if t.is_string() => Ok(Ty::Text),
             DataType::Dictionary(_, t) if t.is_string() => Ok(Ty::Text),
+            DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _)
+                if f.data_type().is_floating() =>
+            {
+                Ok(Ty::Vector)
+            }
             DataType::Date32 => Ok(Ty::Date),
             DataType::Timestamp(..) => Ok(Ty::Instant),
             t if t.is_floating() => Err(format!("stored as {t}, which holds rounded numbers")),

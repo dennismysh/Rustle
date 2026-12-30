@@ -11,6 +11,7 @@ pub mod only;
 mod same;
 mod texts;
 pub mod total;
+pub mod vector;
 
 pub use budget::{Budget, Limits};
 pub use checked::Checked;

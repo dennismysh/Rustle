@@ -144,11 +144,13 @@ impl Checker<'_> {
     }
     /// Comparing the text would call 1 and 1.0 different, and sort 10 before 9.
     fn comparable(&self, t: &Ty, pos: Pos) -> Result<()> {
-        if self.schema.holds_json(t) {
-            let m = "`Json` can hold anything, so it can't be compared, grouped or sorted; read a type from it first";
-            return err(pos, format!("{m}, as in `data.age.int()`"));
-        }
-        Ok(())
+        let hint = match self.schema.incomparable(t) {
+            None => return Ok(()),
+            Some(Ty::Vector) => "measure how far apart two of them are with `near(a, b)`",
+            _ => "it can hold anything, so read a type from it first, as in `data.age.int()`",
+        };
+        let t = self.schema.incomparable(t).unwrap();
+        err(pos, format!("`{t}` can't be compared, grouped or sorted; {hint}"))
     }
     fn assignable(&self, t: &Ty, u: &Ty, pos: Pos, what: &str) -> Result<()> {
         if self.schema.join(t, u).is_none_or(|j| !self.schema.same(&j, u)) {
@@ -387,6 +389,7 @@ impl Checker<'_> {
                     Lit::Text(_) => Ty::Text,
                     Lit::Date(_) => Ty::Date,
                     Lit::Instant(_) => Ty::Instant,
+                    Lit::Vector(_) => Ty::Vector,
                 };
                 plain(t, Core::Lit(l.clone()))
             }
@@ -676,6 +679,12 @@ impl Checker<'_> {
             ("contains", [Ty::Text, Ty::Text]) => (Ty::Bool, Func::Contains),
             ("starts_with", [Ty::Text, Ty::Text]) => (Ty::Bool, Func::StartsWith),
             ("ends_with", [Ty::Text, Ty::Text]) => (Ty::Bool, Func::EndsWith),
+            ("mentions", [Ty::Text, Ty::Text]) => (Ty::Int, Func::Mentions),
+            ("near", [Ty::Vector, Ty::Vector]) => (Ty::Decimal, Func::Near),
+            ("near", [a, b]) if [a, b].iter().all(|t| matches!(t, Ty::Vector) || **t == Ty::Vector.opt()) => {
+                let m = "`near` needs vectors that are there; leave out the rows without one first, as in";
+                return err(pos, format!("{m} `flatten embedding as e | sort near(e, question)`"));
+            }
             ("matches", [Ty::Text, Ty::Text]) => return Err(Error::Unsupported("`matches`".into())),
             ("date", [Ty::Instant, Ty::Text]) => return Err(Error::Unsupported("`date` with a time zone".into())),
             _ => {

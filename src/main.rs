@@ -34,6 +34,8 @@ Rustle: a typed relational query language
   --json            for `why`: print one JSON object
   --json-errors     print a mistake as JSON, with its place and a suggested fix
   --no-check        skip checking keys, references and missing values
+  --embed COMMAND   turn text given for a `Vector` parameter into one: the command gets the text on standard input
+                    and prints a list of numbers
   --user.NAME VALUE say who is asking, for a schema with `asking user { … }` and rules about which rows they see
   --NAME VALUE      set the parameter NAME; min_total can be written --min-total";
 
@@ -125,6 +127,7 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     }
     let (mut query, mut schema, mut data): (Option<PathBuf>, Option<PathBuf>, Vec<PathBuf>) = (None, None, vec![]);
     let (mut options, mut check) = (Options::default(), true);
+    let mut embed = None;
     let (mut params, mut asking) = (HashMap::new(), HashMap::new());
     let why = command == "why";
     let (mut field, mut at, mut show, mut as_json) = (None, vec![], 20, false);
@@ -166,6 +169,7 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
                 Some(n) => std::env::var(n).map_err(|_| usage(format!("the variable `{n}` isn't set")))?.into(),
                 None => v.into(),
             }),
+            "embed" => embed = Some(v),
             "memory" => options.memory = limit(&v, size)?,
             "max-time" => options.limits.time = limit(&v, time)?,
             "max-read" => options.limits.read = limit(&v, size)?.map(|n| n as u64),
@@ -222,6 +226,7 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
         let mut db = open(data, ".".into(), options)?;
         db.check = check;
         db.asking = asking;
+        db.embed = embed;
         return Ok(mcp::serve(db, schema).await?);
     }
     let query = query.ok_or_else(|| usage("which query?"))?;
@@ -234,6 +239,7 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     let mut db = open(data, here.into(), options)?;
     db.check = check;
     db.asking = asking;
+    db.embed = embed;
     watch(&db);
     if why {
         let answer = db.why(&checked, &params, field.as_deref(), &at, show).await?;

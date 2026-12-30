@@ -82,8 +82,8 @@ pub struct Promises {
     pub unique: Vec<HashSet<String>>,
     /// A column, and the table and column it always finds.
     pub refers: Vec<(String, String, String)>,
-    /// Columns that can only hold JSON.
-    pub json: HashSet<String>,
+    /// Columns of JSON or vectors that can hold nothing else.
+    pub sure: HashSet<String>,
     /// Whether it makes sure of that. SQLite doesn't unless each program that writes asks it to.
     pub enforced: bool,
 }
@@ -96,6 +96,9 @@ pub struct Found {
     pub full: String,
     digits: Option<(i64, i64)>,
 }
+
+/// Types that hold vectors: those of the pgvector extension, and arrays.
+const VECTORS: [&str; 4] = ["vector", "halfvec", "_float4", "_float8"];
 
 fn is_json(f: &Found) -> bool {
     ["json", "jsonb"].contains(&f.ty.as_str())
@@ -560,8 +563,8 @@ impl Remote {
         let zero =
             |n: &String| self.product == MySql && kind(n).is_some_and(|c| matches!(c.kind, Kind::Date | Kind::Instant));
         p.present = p.present.iter().filter_map(field).filter(|n| !zero(n)).collect();
-        let sure = |f: &&Found| self.product != Sqlite && is_json(f);
-        p.json = found.iter().filter(sure).filter_map(|f| field(&f.name)).collect();
+        let sure = |f: &&Found| self.product != Sqlite && (is_json(f) || VECTORS[..2].contains(&f.ty.as_str()));
+        p.sure = found.iter().filter(sure).filter_map(|f| field(&f.name)).collect();
         p.unique = p.unique.iter().filter_map(|u| u.iter().map(field).collect()).collect();
         // SQLite may keep 7 and '7' apart where they read the same.
         p.unique.retain(|u: &HashSet<String>| u.iter().all(|n| kind(n).is_some_and(|c| c.comparable)));
@@ -638,6 +641,9 @@ impl Remote {
     pub fn usual(&self, f: &Found) -> Option<Ty> {
         if is_json(f) {
             return Some(Ty::Json);
+        }
+        if VECTORS.contains(&f.ty.as_str()) {
+            return Some(Ty::Vector);
         }
         // MySQL has no type for true and false, and uses these.
         let bool = self.product == Postgres || ["tinyint(1)", "bit(1)"].contains(&f.full.as_str());
@@ -738,6 +744,7 @@ impl Remote {
                 Ty::Decimal => (Kind::Decimal(0, -1), number, false),
                 Ty::Id(_) | Ty::Loose(_) if whole => (Kind::Int, true, false),
                 Ty::Id(_) | Ty::Loose(_) | Ty::Text | Ty::Enum(_) => (Kind::Text, text, false),
+                Ty::Vector => (Kind::Text, false, false),
                 Ty::Date => (Kind::Date, text, false),
                 Ty::Instant => (Kind::Instant, false, false),
                 Ty::Json => (Kind::Printed, false, false),
@@ -780,6 +787,7 @@ impl Remote {
             Ty::Decimal => matches!(kind, Kind::Int | Kind::Decimal(..)),
             Ty::Text | Ty::Enum(_) => matches!(kind, Kind::Text | Kind::Uuid | Kind::Printed),
             Ty::Json => kind == Kind::Text || is_json(f),
+            Ty::Vector => kind == Kind::Text || is_json(f) || VECTORS.contains(&f.ty.as_str()),
             Ty::Id(_) | Ty::Loose(_) => matches!(kind, Kind::Int | Kind::Text | Kind::Uuid | Kind::Printed),
             Ty::Date => kind == Kind::Date,
             Ty::Instant => kind == Kind::Instant,

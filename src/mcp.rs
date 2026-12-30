@@ -66,7 +66,8 @@ fn tools() -> Vec<Tool> {
     let query = json!({ "type": "string", "description": "A query in Rustle, without the schema" });
     let params = json!({
         "type": "object",
-        "description": "Values for the query's `param`s, by name. Dates are text such as \"2026-01-31\".",
+        "description": "Values for the query's `param`s, by name. Dates are text such as \"2026-01-31\". \
+                        A `Vector` can be given as text to search for, if the server has an `--embed` command.",
         "additionalProperties": { "type": ["string", "number", "boolean", "null"] }
     });
     let limit = json!({
@@ -83,7 +84,7 @@ fn tools() -> Vec<Tool> {
         Tool::new(name, about, schema).with_annotations(hints)
     };
     vec![
-        tool("guide", "How to write Rustle, in about 1,700 words. Read it once before writing a query.", json!({})),
+        tool("guide", "How to write Rustle, in about 1,900 words. Read it once before writing a query.", json!({})),
         tool(
             "schema",
             "The tables, with their fields, keys and references, and the metrics with what they mean.",
