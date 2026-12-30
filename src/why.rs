@@ -303,6 +303,7 @@ impl Trace {
                 self.found(None, name, one, None, around, out);
             }
             Core::Get(x, _) | Core::Deref(x, _) | Core::DerefLoose(x, _) => go(self, x, None)?,
+            Core::Json(x, ..) | Core::Parts(x, _) => go(self, x, None)?,
             Core::Some(x) | Core::Not(x) | Core::Neg(x) | Core::Duration(x, _) => go(self, x, None)?,
             Core::Bin(_, a, b) => {
                 go(self, a, None)?;

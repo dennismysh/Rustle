@@ -157,6 +157,27 @@ Dividing gives an option, because the divisor may be 0: `(a / b) ?? 0`.
 `in` looks for a record in a set of records: `{ c: city } in (db.customers | select { c: city })`. Following a `many`
 field is usually simpler. There is no list of values to use with `in`; write `(status == Paid || status == Shipped)`.
 
+## JSON
+
+A field of type `Json` can hold anything. Follow names into it with `.`, then say which type to read. The result is an
+option, `none` where the value is missing or doesn't fit.
+
+```
+events | where (data.age.int() ?? 0) > 40 | select { id, city: data.address.city.text() }
+events | flatten data.lines.items() as l | select { id, l.at, qty: l.value.qty.int() }
+events | select { id, total: data.lines.items() | sum(value.price.decimal(2) ?? 0) }
+```
+
+| To do | Write |
+| --- | --- |
+| Read a type | `.text()`, `.int()`, `.decimal(2)`, `.bool()`, `.date()`, `.instant()` |
+| Ask what is there | `.kind()`: `"object"`, `"list"`, `"text"`, `"number"`, `"bool"` or `"none"` |
+| Go to an odd name, or a place in a list | `data.get("first name")`, `data.at(0)` |
+| Turn a list into rows | `.items()` gives `{ at, value }`, counting from 0 |
+| Turn an object into rows | `.entries()` gives `{ name, value }` |
+
+`Json` itself can't be compared, grouped or sorted; read a type first. A `Json?` field needs `?.` at each step.
+
 ## Parameters and names
 
 A parameter has a type and is used by its plain name. An id is only comparable with an id of the same table, so to look

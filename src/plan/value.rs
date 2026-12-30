@@ -15,6 +15,8 @@ pub enum Tag {
     Enum(String),
     /// Microseconds.
     Duration,
+    /// Text that stands for itself in the result.
+    Json,
 }
 
 #[derive(Clone, Debug)]
