@@ -1,0 +1,29 @@
+{
+  "name": "Rustle",
+  "scopeName": "source.rustle",
+  "patterns": [
+    { "name": "comment.line.double-slash.rustle", "match": "//.*$" },
+    { "name": "string.quoted.double.rustle", "begin": "\"", "end": "\"|$" },
+    { "name": "constant.other.date.rustle", "match": "@[A-Za-z0-9:.-]+" },
+    { "name": "constant.numeric.rustle", "match": "\\b[0-9]+(\\.[0-9]+)?\\b" },
+    {
+      "match": "(\\|)\\s*(where|with|select|group|flatten|union|minus|intersect|sort|take|first|distinct|expand|scan|lag|count|empty|sum|min|max|avg|any|all)\\b",
+      "captures": { "1": { "name": "keyword.operator.pipe.rustle" }, "2": { "name": "keyword.control.stage.rustle" } }
+    },
+    { "match": "(\\.)([A-Za-z_][A-Za-z0-9_]*)", "captures": { "2": { "name": "variable.other.property.rustle" } } },
+    { "match": "([A-Za-z_][A-Za-z0-9_]*)\\s*(?=:)", "captures": { "1": { "name": "variable.other.property.rustle" } } },
+    {
+      "match": "^\\s*(table|enum|fn|let|param|metric|asking|ask)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": { "1": { "name": "storage.type.rustle" }, "2": { "name": "entity.name.type.rustle" } }
+    },
+    { "name": "constant.language.rustle", "match": "\\b(true|false|none|some)\\b" },
+    { "name": "variable.language.rustle", "match": "\\b(this|db)\\b" },
+    { "name": "support.type.rustle", "match": "\\b(Id|Int|Decimal|Text|Bool|Date|Instant|Json|Vector|Auto)\\b" },
+    {
+      "name": "keyword.control.rustle",
+      "match": "\\b(if|then|else|match|every|from|to|as|in|is|desc|end|test|given|expect|visible|where|key|many|via|loose)\\b"
+    },
+    { "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(?=\\()", "captures": { "1": { "name": "entity.name.function.rustle" } } },
+    { "name": "keyword.operator.rustle", "match": "\\?\\?|\\?\\.|=>|==|!=|<=|>=|&&|\\|\\||\\.\\.|[|+*/<>=!?-]" }
+  ]
+}

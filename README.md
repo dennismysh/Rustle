@@ -43,6 +43,36 @@ involved. `target/playground` is a folder of plain files, 7.4 MB to load, that a
 A page has one thread and less memory than a program, so it suits looking around in data up to about a million rows. It
 can't read Parquet or databases, and has no `rustle ask` or `rustle why` yet.
 
+## Write it in your editor
+
+`rustle lsp` helps while you type, in any editor that speaks the
+[Language Server Protocol](https://microsoft.github.io/language-server-protocol/):
+
+- **Mistakes** are marked at once, one at a time, with a repair to click where there is one.
+- **Completion** knows the rows at the cursor: their fields with types, the stages that fit them, your functions and
+  metrics, and the cases of an enum after `status ==`. It works in a query that is only half written. Picking a field of
+  a value that may be missing writes `?.` for you.
+- **Hover** shows the type of a name, the fields of a table, and what the rows are after each stage.
+
+It finds the schema by itself: the nearest `schema.rustle`, in the query's folder or one above it, or else the only file
+there that declares tables. `rustle lsp --schema FILE` uses one schema for everything. It never opens the data.
+
+**VS Code:** build the extension with [these four lines](editors/vscode/README.md). It adds colours too.
+
+**Neovim**, in `init.lua`:
+
+```lua
+vim.filetype.add({ extension = { rustle = 'rustle' } })
+vim.api.nvim_create_autocmd('FileType', {
+  pattern = 'rustle',
+  callback = function(a)
+    vim.lsp.start({ name = 'rustle', cmd = { 'rustle', 'lsp' }, root_dir = vim.fs.dirname(a.file) })
+  end,
+})
+```
+
+Other editors need the same two things: files that end in `.rustle`, and the command `rustle lsp`.
+
 ## Start from the data you have
 
 ```
@@ -438,6 +468,8 @@ values and layout. Where two repairs would mean different things, it offers neit
 | `src/test.rs` | Tests beside a query |
 | `src/types.rs` | Types for other languages |
 | `src/mcp.rs` | The server for AI assistants |
+| `src/editor`, `src/lsp.rs` | Help while a query is being written, and the server that gives it to editors |
+| `editors` | The extension for VS Code |
 | `playground` | The page for browsers |
 | `src/store` | Opening files and database tables, checking the data, and drafting schemas |
 
@@ -479,6 +511,7 @@ python3 tests/differential/every.py 1000 1         # steps in time and rows by r
 python3 tests/differential/ask.py 50 1             # a stand-in model that slips up, with runs killed halfway
 python3 tests/differential/beside.py 400 1         # `rustle test` on right answers, wrong ones and missing fields
 python3 tests/differential/languages.py 200 1      # `rustle types` and real rows, past tsc, mypy and cargo
+python3 tests/differential/editor.py 100 1         # `rustle lsp` at every kind of name in random queries
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables

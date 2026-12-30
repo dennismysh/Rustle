@@ -27,9 +27,9 @@ pub enum ExprKind {
     Name(String),
     None,
     Some(Box<Expr>),
-    /// `e.field`, or `e?.field` when the flag is set.
-    Get(Box<Expr>, String, bool),
-    Method(Box<Expr>, String, Vec<Expr>),
+    /// `e.field`, or `e?.field` when the flag is set, and where the field's name is.
+    Get(Box<Expr>, String, bool, Pos),
+    Method(Box<Expr>, String, Vec<Expr>, Pos),
     Record(Vec<(String, Expr)>),
     Not(Box<Expr>),
     Neg(Box<Expr>),
@@ -284,7 +284,7 @@ impl Expr {
         1 + match &self.kind {
             Lit(_) | Name(_) | None => 0,
             Some(a) | Get(a, ..) | Not(a) | Neg(a) | Is(a, _) => a.depth(),
-            Method(a, _, v) => a.depth().max(most(v)),
+            Method(a, _, v, _) => a.depth().max(most(v)),
             Record(v) => v.iter().map(|f| f.1.depth()).max().unwrap_or(0),
             In(a, b) | Bin(_, a, b) | Every(_, _, a, b) => a.depth().max(b.depth()),
             If(a, b, c) => a.depth().max(b.depth()).max(c.depth()),

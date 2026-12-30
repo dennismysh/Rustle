@@ -2,6 +2,7 @@ use super::ast::*;
 use super::lexer::{Kind, Token};
 use super::literal::{parse_date, parse_decimal, parse_instant};
 use crate::error::{Error, Pos, Result};
+use std::cell::RefCell;
 
 /// Words that start a stage.
 pub(crate) const STAGES: [&str; 23] = [
@@ -33,13 +34,64 @@ pub(crate) const STAGES: [&str; 23] = [
 struct Parser {
     toks: Vec<Token>,
     at: usize,
+    /// For a program that breaks off: what could stand at its end.
+    open: Option<RefCell<Wanted>>,
+}
+
+/// What fits where a program breaks off, as far as grammar can tell. Everything else is up to the types there.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Wanted {
+    pub words: Vec<String>,
+    pub names: Names,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) enum Names {
+    #[default]
+    None,
+    Types,
+    /// Types of a table's fields.
+    Columns,
+    Tables,
+    /// A field of this table that refers to that one.
+    Via(String, String),
+    /// Whatever a test can be given.
+    Given,
 }
 
 pub fn program(toks: Vec<Token>) -> Result<Program> {
-    Parser { toks, at: 0 }.program()
+    Parser { toks, at: 0, open: None }.program()
+}
+
+/// Parses the start of a program, which can break off anywhere. If it ends in a name without letters, that stands for
+/// what is still to be written. Whatever is open there counts as closed. Says whether it makes sense up to there.
+pub(crate) fn beginning(mut toks: Vec<Token>) -> (Program, Wanted, bool) {
+    // Closing brackets that the layout added.
+    if let Some(i) = toks.iter().rposition(|t| t.kind == Kind::Ident && t.text.is_empty()) {
+        toks.truncate(i + 1);
+        toks.push(Token { kind: Kind::End, text: String::new(), pos: toks[i].pos, tab: false });
+    }
+    let mut d = Program::default();
+    let mut p = Parser { toks, at: 0, open: Some(Default::default()) };
+    // What comes before a mistake is still good.
+    let well = p.items(&mut d).is_ok();
+    (d, p.open.unwrap().into_inner(), well)
 }
 
 impl Parser {
+    /// Whether the program breaks off here, so that whatever is needed can be taken as given.
+    fn over(&self) -> bool {
+        self.open.is_some() && self.tok().kind == Kind::End
+    }
+    /// Whether this is the place for what is still to be written.
+    fn hole(&self) -> bool {
+        self.open.is_some() && self.tok().kind == Kind::Ident && self.tok().text.is_empty()
+    }
+    fn want(&self, names: impl FnOnce() -> Names) {
+        if self.hole() {
+            self.open.as_ref().unwrap().borrow_mut().names = names();
+        }
+    }
     fn tok(&self) -> &Token {
         &self.toks[self.at]
     }
@@ -55,9 +107,15 @@ impl Parser {
         t
     }
     fn at(&self, s: &str) -> bool {
+        if self.hole() && s.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            self.open.as_ref().unwrap().borrow_mut().words.push(s.into());
+        }
         self.tok().is(s)
     }
     fn eat(&mut self, s: &str) -> bool {
+        if self.over() {
+            return matches!(s, "}" | ")" | "]");
+        }
         let yes = self.at(s);
         if yes {
             self.next();
@@ -80,9 +138,12 @@ impl Parser {
         Err(Error::Parse(self.pos(), m.into()))
     }
     fn need(&mut self, s: &str) -> Result<()> {
-        if self.eat(s) { Ok(()) } else { self.fail(format!("expected `{s}`, found {}", self.found())) }
+        if self.eat(s) || self.over() { Ok(()) } else { self.fail(format!("expected `{s}`, found {}", self.found())) }
     }
     fn ident(&mut self) -> Result<String> {
+        if self.over() {
+            return Ok("?".into());
+        }
         if self.tok().kind != Kind::Ident {
             return self.fail(format!("expected a name, found {}", self.found()));
         }
@@ -91,7 +152,19 @@ impl Parser {
 
     fn program(mut self) -> Result<Program> {
         let mut d = Program::default();
+        self.items(&mut d)?;
+        Ok(d)
+    }
+
+    fn items(&mut self, d: &mut Program) -> Result<()> {
         while self.tok().kind != Kind::End {
+            if self.hole() {
+                // It could only go on with what comes before it.
+                if self.at > 0 && self.toks[self.at - 1].pos.line == self.pos().line {
+                    break;
+                }
+                *self.open.as_ref().unwrap().borrow_mut() = Wanted::default();
+            }
             let pos = self.pos();
             let word = self.peek(1).kind == Kind::Ident;
             let special = |n: &str, pos| match STAGES.contains(&n) || ["this", "rows", "db"].contains(&n) {
@@ -111,7 +184,7 @@ impl Parser {
             if self.at("enum") && word {
                 self.next();
                 let n = self.ident()?;
-                taken(&n, &d)?;
+                taken(&n, d)?;
                 self.need("{")?;
                 let mut cases = vec![self.ident()?];
                 while self.eat(",") {
@@ -121,12 +194,12 @@ impl Parser {
                 d.enums.push((n, cases));
             } else if self.at("table") && word {
                 let t = self.table()?;
-                taken(&t.name, &d)?;
+                taken(&t.name, d)?;
                 d.tables.push(t);
             } else if self.at("param") && word {
                 self.next();
                 let name = self.ident()?;
-                taken(&name, &d)?;
+                taken(&name, d)?;
                 self.need(":")?;
                 let ty = self.ty()?;
                 let default = if self.eat("=") { Some(self.pipe()?) } else { None };
@@ -134,7 +207,7 @@ impl Parser {
             } else if self.at("fn") && word {
                 self.next();
                 let name = self.ident()?;
-                taken(&name, &d)?;
+                taken(&name, d)?;
                 self.need("(")?;
                 let mut params = vec![];
                 while !self.eat(")") {
@@ -151,7 +224,7 @@ impl Parser {
             } else if self.at("let") && word {
                 self.next();
                 let n = self.ident()?;
-                taken(&n, &d)?;
+                taken(&n, d)?;
                 self.need("=")?;
                 let e = self.pipe()?;
                 d.lets.push((n, e));
@@ -159,7 +232,7 @@ impl Parser {
                 self.next();
                 let pos = self.pos();
                 let name = self.ident()?;
-                taken(&name, &d)?;
+                taken(&name, d)?;
                 special(&name, pos)?;
                 let text = self.tok().kind == Kind::Str;
                 let about = text.then(|| self.next().text.trim_matches('"').to_string());
@@ -180,7 +253,7 @@ impl Parser {
                 self.next();
                 let pos = self.pos();
                 let name = self.ident()?;
-                taken(&name, &d)?;
+                taken(&name, d)?;
                 special(&name, pos)?;
                 if let Some(a) = &d.asking {
                     let m = format!("`asking {}` already says who is asking; add the fields there", a.name);
@@ -219,12 +292,13 @@ impl Parser {
                 return self.fail(format!("unexpected {} after the query", self.found()));
             }
         }
-        Ok(d)
+        Ok(())
     }
 
     fn given(&mut self, all: &mut Vec<Given>) -> Result<()> {
         self.next();
         let pos = self.pos();
+        self.want(|| Names::Given);
         let mut name = self.ident()?;
         if self.eat(".") {
             name = format!("{name}.{}", self.ident()?);
@@ -254,7 +328,8 @@ impl Parser {
             }
             self.eat(",");
         }
-        let Some(expect) = expect else {
+        let nothing = Value { pos, kind: ValueKind::None };
+        let Some(expect) = expect.or(self.over().then_some(nothing)) else {
             let m = format!("the test \"{name}\" expects nothing; add `expect` and the answer, such as `expect []`");
             return Err(Error::Parse(pos, m));
         };
@@ -264,6 +339,9 @@ impl Parser {
     /// A value in a test, which is written out.
     fn value(&mut self) -> Result<Value> {
         let pos = self.pos();
+        if self.over() {
+            return Ok(Value { pos, kind: ValueKind::None });
+        }
         if self.eat("[") {
             let mut all = vec![];
             while !self.eat("]") {
@@ -348,11 +426,18 @@ impl Parser {
                 t.key.push(n.clone());
             }
             if self.eat("many") {
+                self.want(|| Names::Tables);
                 let of = self.ident()?;
                 self.need("via")?;
+                self.want(|| Names::Via(of.clone(), t.name.clone()));
                 t.many.push((n, of, self.ident()?));
             } else {
                 t.fields.push((n.clone(), self.ty()?));
+                if let Some(o) = &self.open
+                    && o.borrow().names == Names::Types
+                {
+                    o.borrow_mut().names = Names::Columns;
+                }
                 // `from` can also be the next field.
                 if self.at("from") && self.peek(1).kind == Kind::Str {
                     self.next();
@@ -400,6 +485,7 @@ impl Parser {
             self.next();
             TypeExpr::Loose(pos, self.ident()?)
         } else {
+            self.want(|| Names::Types);
             TypeExpr::Name(pos, self.ident()?)
         };
         Ok(if self.eat("?") { TypeExpr::Option(t.into()) } else { t })
@@ -450,7 +536,8 @@ impl Parser {
 
     fn auto_name(&self, e: &Expr) -> Result<String> {
         match &e.kind {
-            ExprKind::Name(n) | ExprKind::Get(_, n, _) => Ok(n.clone()),
+            ExprKind::Name(n) | ExprKind::Get(_, n, ..) => Ok(n.clone()),
+            _ if self.over() => Ok("?".into()),
             _ => Err(Error::Parse(e.pos, "a computed field needs a name, as in `total: …`".into())),
         }
     }
@@ -609,11 +696,12 @@ impl Parser {
         let mut e = self.atom()?;
         while self.at(".") || self.at("?.") {
             let opt = self.next().text == "?.";
+            let at = self.pos();
             let f = self.ident()?;
             let kind = if self.calls() && !opt {
-                ExprKind::Method(e.into(), f, self.args()?)
+                ExprKind::Method(e.into(), f, self.args()?, at)
             } else {
-                ExprKind::Get(e.into(), f, opt)
+                ExprKind::Get(e.into(), f, opt, at)
             };
             e = Expr { pos, kind };
         }
@@ -621,6 +709,9 @@ impl Parser {
     }
     fn atom(&mut self) -> Result<Expr> {
         let pos = self.pos();
+        if self.over() {
+            return Ok(Expr { pos, kind: ExprKind::Name("?".into()) });
+        }
         if self.eat("(") {
             let e = self.pipe()?;
             self.need(")")?;
@@ -676,6 +767,10 @@ impl Parser {
                         ));
                     };
                     self.need(".")?;
+                    if self.hole() {
+                        let units = ["minutes", "hours", "days", "weeks", "months", "years"].map(String::from);
+                        self.open.as_ref().unwrap().borrow_mut().words.extend(units);
+                    }
                     let (at, unit) = (self.pos(), self.ident()?);
                     let unit = match unit.strip_suffix('s').unwrap_or(&unit) {
                         "minute" => Unit::Minute,

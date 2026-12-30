@@ -209,14 +209,14 @@ impl fmt::Display for Problem {
     }
 }
 
-fn position(e: &Error) -> Option<Pos> {
+pub(crate) fn position(e: &Error) -> Option<Pos> {
     match e {
         Error::Parse(p, _) | Error::Type(p, _) if p.line > 0 => Some(*p),
         _ => None,
     }
 }
 
-fn message(e: &Error) -> &str {
+pub(crate) fn message(e: &Error) -> &str {
     match e {
         Error::Parse(_, m) | Error::Type(_, m) => m,
         Error::Unsupported(m)
@@ -233,7 +233,7 @@ fn shape(e: &Error) -> String {
     message(e).split('`').step_by(2).collect()
 }
 
-fn offset(text: &str, p: Pos) -> usize {
+pub(crate) fn offset(text: &str, p: Pos) -> usize {
     let line: usize = text.split_inclusive('\n').take(p.line as usize - 1).map(str::len).sum();
     (line + p.col as usize - 1).min(text.len())
 }
