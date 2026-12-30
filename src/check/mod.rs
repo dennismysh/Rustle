@@ -10,9 +10,10 @@ pub use types::{Coll, Fields, Record, Ty};
 
 use repeat::{Finder, Repeats, Source};
 
-use crate::core::{Core, Expand, Func, Slot};
+use crate::core::{Core, Expand, Func, Read, Slot, Step};
 use crate::error::{Error, Pos, Result};
-use crate::exec::functions::MAX_QUOTIENT_SCALE;
+use crate::exec::functions::{MAX_QUOTIENT_SCALE, QUOTIENT_SCALE};
+use crate::exec::json::MAX_PLACES;
 use crate::syntax::ast::*;
 
 /// A checked program, ready to be planned.
@@ -135,7 +136,19 @@ impl Checker<'_> {
         if self.schema.same(t, u) { Ok(()) } else { err(pos, format!("{what} must be `{u}`, found `{t}`")) }
     }
     fn number(&self, t: &Ty, pos: Pos, what: &str) -> Result<()> {
-        if t.is_num() { Ok(()) } else { err(pos, format!("{what} needs a number, found `{t}`")) }
+        if t.is_num() {
+            return Ok(());
+        }
+        let hint = if is_json(t) { "; read one from it with `.int()` or `.decimal()`" } else { "" };
+        err(pos, format!("{what} needs a number, found `{t}`{hint}"))
+    }
+    /// Comparing the text would call 1 and 1.0 different, and sort 10 before 9.
+    fn comparable(&self, t: &Ty, pos: Pos) -> Result<()> {
+        if self.schema.holds_json(t) {
+            let m = "`Json` can hold anything, so it can't be compared, grouped or sorted; read a type from it first";
+            return err(pos, format!("{m}, as in `data.age.int()`"));
+        }
+        Ok(())
     }
     fn assignable(&self, t: &Ty, u: &Ty, pos: Pos, what: &str) -> Result<()> {
         if self.schema.join(t, u).is_none_or(|j| !self.schema.same(&j, u)) {
@@ -354,6 +367,7 @@ impl Checker<'_> {
                 let q = p.map(|p| if is_key { p } else { join_path(&p, f) });
                 Ok((u, Core::Get(Core::Deref(c.into(), tab.clone()).into(), f.into()), q))
             }
+            (Ty::Json, _) => Ok((Ty::Json, Core::Json(c.into(), vec![Step::Field(f.into())], Read::Json), None)),
             (Ty::Int, "days") => Ok((Ty::Duration, Core::Duration(c.into(), 86_400_000_000), None)),
             (Ty::Int, "hours") => Ok((Ty::Duration, Core::Duration(c.into(), 3_600_000_000), None)),
             (Ty::Int, "minutes") => Ok((Ty::Duration, Core::Duration(c.into(), 60_000_000), None)),
@@ -459,7 +473,8 @@ impl Checker<'_> {
                 let (t, c, _) = self.expr(x, sc)?;
                 if !matches!(t, Ty::Option(_)) {
                     let w = if *some { "some" } else { "none" };
-                    return err(pos, format!("`is {w}` needs an option, found `{t}`"));
+                    let hint = if t == Ty::Json { "; read a type from it, or use `.kind()`" } else { "" };
+                    return err(pos, format!("`is {w}` needs an option, found `{t}`{hint}"));
                 }
                 let b = |b| Box::new(Core::Lit(Lit::Bool(b)));
                 plain(Ty::Bool, Core::CaseOption(c.into(), b(!some), self.slot(), b(*some)))
@@ -473,6 +488,7 @@ impl Checker<'_> {
                 if self.schema.join(&a, &k.elem).is_none() {
                     return err(pos, format!("cannot look for `{a}` in `{b}`"));
                 }
+                self.comparable(&a, pos)?;
                 let (v, row) = (self.slot(), self.slot());
                 let eq = Core::Bin(Op::Eq, Core::Var(v).into(), Core::Var(row).into());
                 let any = Core::Fold(Agg::Any, s.into(), row, Some(eq.into()));
@@ -515,6 +531,8 @@ impl Checker<'_> {
                 Ok((Ty::Bool, bin(op, x, y)))
             }
             Op::Eq | Op::Ne | Op::Lt | Op::Gt | Op::Le | Op::Ge => {
+                self.comparable(&a, l.pos)?;
+                self.comparable(&b, r.pos)?;
                 if self.schema.join(&a, &b).is_none() {
                     let opt = matches!(a, Ty::Option(_)) != matches!(b, Ty::Option(_));
                     let hint = match op {
@@ -630,6 +648,9 @@ impl Checker<'_> {
             ts.push(t);
             cs.push(c);
         }
+        if ts.first().is_some_and(is_json) {
+            return self.json(n, args, &ts, cs.swap_remove(0), pos);
+        }
         let (t, f) = match (n, &ts[..]) {
             ("divide", [a, b, _]) => {
                 self.number(a, args[0].pos, "`divide`")?;
@@ -663,6 +684,60 @@ impl Checker<'_> {
             }
         };
         Ok((t, Core::Func(f, cs), None))
+    }
+
+    /// Functions on JSON, or on an option of it.
+    fn json(&mut self, n: &str, args: &[Expr], ts: &[Ty], c: Core, pos: Pos) -> Result<(Ty, Core, Path)> {
+        // What these say decides the type or the plan, so it can't come from the data.
+        let written = |what: &str| err(args[1].pos, format!("`{n}` needs {what}, written out"));
+        let number = |most: i64| match args.get(1).map(|a| &a.kind) {
+            Some(ExprKind::Lit(Lit::Int(i))) => Some(*i).filter(|i| (0..=most).contains(i)),
+            _ => None,
+        };
+        let step = match (n, args.len()) {
+            ("get", 2) => match &args[1].kind {
+                ExprKind::Lit(Lit::Text(s)) => Step::Field(s.clone()),
+                _ => return written("the name of a field in quotes"),
+            },
+            ("at", 2) => match number(u32::MAX as i64) {
+                Some(i) => Step::At(i as u32),
+                None => return written("a place in a list, counting from 0"),
+            },
+            ("items" | "entries", 1) => {
+                let names = n == "entries";
+                let (key, t) = if names { ("name", Ty::Text) } else { ("at", Ty::Int) };
+                let fields = vec![(key.to_string(), t), ("value".to_string(), Ty::Json)];
+                let elem = Ty::Record(Record { fields, virt: Fields::new() });
+                return Ok((Ty::set(elem, [[key.to_string()].into()]), Core::Parts(c.into(), names), None));
+            }
+            ("decimal", 2) => {
+                let Some(places) = number(MAX_PLACES as i64) else {
+                    return written(&format!("the digits after the point, from 0 to {MAX_PLACES}"));
+                };
+                return Ok((Ty::Decimal.opt(), Core::Json(c.into(), vec![], Read::Decimal(places as u8)), None));
+            }
+            (_, 1) => {
+                let (t, read) = match n {
+                    "text" => (Ty::Text, Read::Text),
+                    "int" => (Ty::Int, Read::Int),
+                    "decimal" => (Ty::Decimal, Read::Decimal(QUOTIENT_SCALE as u8)),
+                    "bool" => (Ty::Bool, Read::Bool),
+                    "date" => (Ty::Date, Read::Date),
+                    "instant" => (Ty::Instant, Read::Instant),
+                    "kind" => return Ok((Ty::Text, Core::Json(c.into(), vec![], Read::Kind), None)),
+                    _ => return err(pos, no_json(n, ts)),
+                };
+                return Ok((t.opt(), Core::Json(c.into(), vec![], read), None));
+            }
+            _ => return err(pos, no_json(n, ts)),
+        };
+        let go = |c: Core| Core::Json(c.into(), vec![step], Read::Json);
+        if ts[0] == Ty::Json {
+            return Ok((Ty::Json, go(c), None));
+        }
+        let s = self.slot();
+        let some = Core::Some(go(Core::Var(s)).into());
+        Ok((Ty::Json.opt(), Core::CaseOption(c.into(), Core::None.into(), s, some.into()), None))
     }
 
     /// Checks an argument against a declared parameter. Returns the table whose row must be looked up first.
@@ -879,6 +954,7 @@ impl Checker<'_> {
                 must_be_set()?;
                 need_rec()?;
                 let (u, x, p) = self.expr(e, &inner)?;
+                self.comparable(&u, e.pos)?;
                 if n == "rows" {
                     return err(pos, "a group key cannot be called `rows`");
                 }
@@ -923,7 +999,10 @@ impl Checker<'_> {
                         let elem = ext(n, u.elem)?;
                         Ok((Coll { list: false, elem, keys, det: None, via: None, repeats }.into(), core(x, false)))
                     }
-                    u => err(e.pos, format!("`flatten` needs a set, list or option, found `{u}`")),
+                    u => {
+                        let hint = if is_json(&u) { "; list its parts with `.items()` or `.entries()`" } else { "" };
+                        err(e.pos, format!("`flatten` needs a set, list or option, found `{u}`{hint}"))
+                    }
                 }
             }
             StageKind::Expand(e, depth, to) => {
@@ -984,6 +1063,7 @@ impl Checker<'_> {
                 let mut out = vec![];
                 for (e, desc) in keys {
                     let (u, x, _) = self.expr(e, &inner)?;
+                    self.comparable(&u, e.pos)?;
                     if matches!(u, Ty::Coll(_) | Ty::Record(_) | Ty::Row(_)) {
                         return err(e.pos, format!("cannot sort by `{u}`"));
                     }
@@ -1047,6 +1127,7 @@ impl Checker<'_> {
                         if *a == Agg::Sum { u } else { Ty::Decimal.opt() }
                     }
                     _ => {
+                        self.comparable(&u, e.pos)?;
                         if matches!(u, Ty::Option(_) | Ty::Coll(_) | Ty::Record(_) | Ty::Row(_)) {
                             return err(e.pos, format!("`{word}` needs plain values, found `{u}`"));
                         }
@@ -1058,6 +1139,16 @@ impl Checker<'_> {
             StageKind::Call(..) => unreachable!(),
         }
     }
+}
+
+fn is_json(t: &Ty) -> bool {
+    matches!(t, Ty::Json) || matches!(t, Ty::Option(t) if **t == Ty::Json)
+}
+
+fn no_json(n: &str, ts: &[Ty]) -> String {
+    let given: Vec<_> = ts.iter().map(|t| t.to_string()).collect();
+    let all = "text, int, decimal, bool, date, instant, kind, get, at, items, entries";
+    format!("no function `{n}` for ({}); `Json` has {all}", given.join(", "))
 }
 
 /// `e?.f` is an option already when the field is one.

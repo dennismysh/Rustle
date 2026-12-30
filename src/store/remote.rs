@@ -82,6 +82,8 @@ pub struct Promises {
     pub unique: Vec<HashSet<String>>,
     /// A column, and the table and column it always finds.
     pub refers: Vec<(String, String, String)>,
+    /// Columns that can only hold JSON.
+    pub json: HashSet<String>,
     /// Whether it makes sure of that. SQLite doesn't unless each program that writes asks it to.
     pub enforced: bool,
 }
@@ -93,6 +95,10 @@ pub struct Found {
     /// The type in full, for messages.
     pub full: String,
     digits: Option<(i64, i64)>,
+}
+
+fn is_json(f: &Found) -> bool {
+    ["json", "jsonb"].contains(&f.ty.as_str())
 }
 
 pub fn is_database(place: &str) -> bool {
@@ -554,6 +560,8 @@ impl Remote {
         let zero =
             |n: &String| self.product == MySql && kind(n).is_some_and(|c| matches!(c.kind, Kind::Date | Kind::Instant));
         p.present = p.present.iter().filter_map(field).filter(|n| !zero(n)).collect();
+        let sure = |f: &&Found| self.product != Sqlite && is_json(f);
+        p.json = found.iter().filter(sure).filter_map(|f| field(&f.name)).collect();
         p.unique = p.unique.iter().filter_map(|u| u.iter().map(field).collect()).collect();
         // SQLite may keep 7 and '7' apart where they read the same.
         p.unique.retain(|u: &HashSet<String>| u.iter().all(|n| kind(n).is_some_and(|c| c.comparable)));
@@ -628,6 +636,9 @@ impl Remote {
 
     /// The type to give a column of Postgres or MySQL.
     pub fn usual(&self, f: &Found) -> Option<Ty> {
+        if is_json(f) {
+            return Some(Ty::Json);
+        }
         // MySQL has no type for true and false, and uses these.
         let bool = self.product == Postgres || ["tinyint(1)", "bit(1)"].contains(&f.full.as_str());
         let all = [Ty::Bool, Ty::Int, Ty::Decimal, Ty::Date, Ty::Instant, Ty::Text];
@@ -729,6 +740,7 @@ impl Remote {
                 Ty::Id(_) | Ty::Loose(_) | Ty::Text | Ty::Enum(_) => (Kind::Text, text, false),
                 Ty::Date => (Kind::Date, text, false),
                 Ty::Instant => (Kind::Instant, false, false),
+                Ty::Json => (Kind::Printed, false, false),
                 _ => return None,
             });
         }
@@ -767,6 +779,7 @@ impl Remote {
             Ty::Bool => kind == Kind::Bool,
             Ty::Decimal => matches!(kind, Kind::Int | Kind::Decimal(..)),
             Ty::Text | Ty::Enum(_) => matches!(kind, Kind::Text | Kind::Uuid | Kind::Printed),
+            Ty::Json => kind == Kind::Text || is_json(f),
             Ty::Id(_) | Ty::Loose(_) => matches!(kind, Kind::Int | Kind::Text | Kind::Uuid | Kind::Printed),
             Ty::Date => kind == Kind::Date,
             Ty::Instant => kind == Kind::Instant,
@@ -837,6 +850,8 @@ impl Column {
     pub fn select(&self, p: Product) -> String {
         let c = &self.sql;
         match (p, &self.kind) {
+            // A column of JSON may hold numbers, which SQLite keeps as such.
+            (Sqlite, Kind::Printed) => format!("CAST({c} AS TEXT)"),
             (Sqlite, _) => c.clone(),
             (Postgres, Kind::Int) => format!("{c}::int8"),
             (Postgres, Kind::Bool) => format!("{c}::int4::int8"),

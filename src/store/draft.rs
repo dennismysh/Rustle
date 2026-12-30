@@ -7,6 +7,7 @@ use super::{Place, Store, col, count_if, number};
 use crate::check::{Schema, Table, Ty};
 use crate::error::{Error, Result};
 use crate::exec::Engine;
+use crate::exec::json::is_nested;
 use crate::syntax::literal::*;
 use datafusion::arrow::array::AsArray;
 use datafusion::arrow::datatypes::DataType;
@@ -58,6 +59,8 @@ struct Seen {
     date: bool,
     instant: bool,
     decimal: bool,
+    /// Whether each is a JSON object or list.
+    json: bool,
     /// Digits before and after the point.
     digits: (usize, usize),
     few: Option<BTreeSet<String>>,
@@ -77,6 +80,7 @@ impl Seen {
             date: true,
             instant: true,
             decimal: true,
+            json: true,
             digits: (1, 0),
             few: Some(BTreeSet::new()),
             texts: 0,
@@ -91,6 +95,7 @@ impl Seen {
         self.bool = self.bool && (s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false"));
         self.date = self.date && parse_date(s).is_some();
         self.instant = self.instant && instant(s).is_some();
+        self.json = self.json && is_nested(s);
         if self.decimal {
             let digits = s.strip_prefix('-').unwrap_or(s);
             let (whole, frac) = digits.split_once('.').unwrap_or((digits, ""));
@@ -120,7 +125,7 @@ impl Seen {
             Cell::Real(_) => {
                 self.reals += 1;
                 self.values += 1;
-                (self.int, self.bool, self.few) = (false, false, None);
+                (self.int, self.bool, self.json, self.few) = (false, false, false, None);
                 match decimal(c) {
                     Ok(Some((n, s))) => {
                         let digits = n.unsigned_abs().checked_ilog10().map_or(1, |d| d as usize + 1);
@@ -146,6 +151,7 @@ impl Seen {
             _ if self.date => Ty::Date,
             _ if self.instant => Ty::Instant,
             _ if self.decimal() => Ty::Decimal,
+            _ if self.json => Ty::Json,
             _ => Ty::Text,
         }
     }
@@ -161,11 +167,13 @@ impl Seen {
                 _ if has(&["datetime", "timestamp"]) => Ty::Instant,
                 _ if has(&["date"]) => Ty::Date,
                 _ if whole => Ty::Int,
-                _ if text || declared.is_empty() || has(&["blob", "json", "uuid"]) => Ty::Text,
+                _ if has(&["json"]) => Ty::Json,
+                _ if text || declared.is_empty() || has(&["blob", "uuid"]) => Ty::Text,
                 _ => Ty::Decimal,
             },
             _ if self.texts == self.values && self.date => Ty::Date,
             _ if self.texts == self.values && self.instant => Ty::Instant,
+            _ if self.texts == self.values && self.json => Ty::Json,
             _ if self.texts == self.values => Ty::Text,
             _ if self.texts > 0 => return Err("mixes numbers and text"),
             _ if self.int && has(&["bool"]) && self.zero_one => Ty::Bool,
@@ -197,7 +205,7 @@ const WORDS: [&str; 24] = [
     "enum", "table", "param", "fn", "let", "match", "if", "then", "else", "true", "false", "none", "some", "this",
     "db", "end", "in", "with", "rows", "loose", "many", "key", "unique", "check",
 ];
-const TYPES: [&str; 9] = ["Bool", "Int", "Decimal", "Text", "Date", "Instant", "Duration", "Auto", "Id"];
+const TYPES: [&str; 10] = ["Json", "Bool", "Int", "Decimal", "Text", "Date", "Instant", "Duration", "Auto", "Id"];
 
 /// The words of a name: `customerId`, `Customer ID` and `customer_id` are all `customer` and `id`.
 fn words(s: &str) -> Vec<String> {

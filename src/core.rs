@@ -34,6 +34,10 @@ pub enum Core {
     /// A whole number of this many microseconds each, as a duration.
     Duration(Box<Core>, i64),
     Func(Func, Vec<Core>),
+    /// A part of a JSON value, read as some type. The value may be an option.
+    Json(Box<Core>, Vec<Step>, Read),
+    /// The parts of a JSON list, or of an object if the flag is set. The value may be an option.
+    Parts(Box<Core>, bool),
 
     Where(Box<Core>, Slot, Box<Core>),
     With(Box<Core>, Slot, String, Box<Core>),
@@ -61,6 +65,30 @@ pub struct Expand {
     pub step: Core,
     pub depth: Option<String>,
     pub limit: Option<Core>,
+}
+
+/// One step into a JSON value.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Step {
+    Field(String),
+    /// Counting from zero.
+    At(u32),
+}
+
+/// What to make of a JSON value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Read {
+    /// JSON still, and `null` if nothing is there.
+    Json,
+    Text,
+    Int,
+    /// With this many digits after the point.
+    Decimal(u8),
+    Bool,
+    Date,
+    Instant,
+    /// The kind of value it is, as a word.
+    Kind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

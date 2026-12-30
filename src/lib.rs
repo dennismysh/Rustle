@@ -209,7 +209,10 @@ impl Database {
 
 pub fn write_json(b: &RecordBatch, out: &mut impl std::io::Write) -> Result<()> {
     use datafusion::arrow::json::{WriterBuilder, writer::LineDelimited};
-    let mut w = WriterBuilder::new().with_explicit_nulls(true).build::<_, LineDelimited>(out);
+    let mut w = WriterBuilder::new()
+        .with_explicit_nulls(true)
+        .with_encoder_factory(std::sync::Arc::new(exec::json::Raw))
+        .build::<_, LineDelimited>(out);
     w.write(b).and_then(|_| w.finish()).map_err(|e| Error::Engine(e.to_string()))
 }
 

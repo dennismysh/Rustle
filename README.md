@@ -97,6 +97,31 @@ It only measures whole rows of its table, each once. After a `flatten` that repe
 and so is a bare `revenue` beside other fields, which would be the same total in every row. The text in quotes is
 optional. `rustle metrics --schema FILE` lists them, and an AI assistant is told to use them.
 
+## Read JSON whose shape varies
+
+```
+table events { key id: Id  who: people  data: Json }
+
+events
+| flatten data.lines.items() as line
+| select { id, who.name, sku: line.value.sku.text(), qty: line.value.qty.int() ?? 1 }
+```
+
+Follow names into a `Json` field with `.`, then say which type to read: `.text()`, `.int()`, `.decimal(2)`, `.bool()`,
+`.date()` or `.instant()`. The answer is an option, so a query has to say what happens where a value is missing or
+doesn't fit. A name that isn't there is no error.
+
+- **Numbers are exact.** They are read from the digits in the text. `.decimal(2)` rounds a half to the even digit and
+  keeps 12 digits without a number. `.int()` takes `5`, `5.0` and `"5"`, but not `5.5`.
+- **Lists and objects become rows** with `.items()` and `.entries()`, to flatten, filter and add up like any other rows.
+- `.kind()` says what is there, `.get("first name")` follows an odd name, and `.at(0)` goes to a place in a list.
+- **`Json` itself can't be compared, grouped or sorted,** since 1, 1.0 and "1" may or may not mean the same. Read a type
+  first. `distinct` and `union` merge JSON only when it is written the same.
+- It works for `json` and `jsonb` columns in databases, and for columns of text that hold JSON. Text that isn't JSON is
+  an error when the table is first used. `rustle init` finds these columns by their type, and in CSV and SQLite by
+  what they hold. Elsewhere it calls a column of text `Text`, which you can change.
+- JSON is read again by each query. A value that many queries filter by is better off in a column of its own.
+
 ## See where a number comes from
 
 ```
@@ -194,7 +219,7 @@ a time. Each query has [limits](#limit-what-a-run-may-use). Rows that the assist
 of the schema what it shouldn't see, or hide some rows with [rules](#decide-who-sees-which-rows). The assistant can't change
 who is asking: that is set where the server starts, as in `"args": ["mcp", "--user.region", "EU", …]`.
 
-**The guide** is [docs/guide.md](docs/guide.md), about 1,500 words. `rustle guide` prints it, for an assistant without MCP.
+**The guide** is [docs/guide.md](docs/guide.md), about 1,700 words. `rustle guide` prints it, for an assistant without MCP.
 
 **Mistakes come with a repair,** for people and for programs:
 
@@ -240,7 +265,7 @@ values and layout. Where two repairs would mean different things, it offers neit
 
 ## Not there yet
 
-`matches`, `date` with a time zone, JSON input, sets as parameters, `scan` beyond a running total,
+`matches`, `date` with a time zone, tables from `.json` files, sets as parameters, `scan` beyond a running total,
 `union`, `minus` and `intersect` on rows that hold other sets, choosing between two sets with `if` or `match`,
 and references to a table whose key has several fields. Each one stops with a message that says so.
 
@@ -255,6 +280,7 @@ python3 tests/differential/draft.py             # reads tables back through sche
 python3 tests/differential/expand.py            # recursion on random graphs, some with cycles
 python3 tests/differential/metrics.py           # metrics against their definitions written out
 python3 tests/differential/why.py               # the rows behind a number against the simulator
+python3 tests/differential/json_values.py 2000 1   # random JSON documents against Python's own parser
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables

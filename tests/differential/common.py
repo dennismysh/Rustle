@@ -142,13 +142,13 @@ def from_json(v, t, top=False):
     return v
 
 
-def rust(jobs, workers=4):
+def rust(jobs, workers=4, number=D):
     """Runs jobs through the Rust build, split over a few processes."""
     jobs = [dict(j, data=PLACES.get(j['data'], j['data'])) for j in jobs]
 
     def part(js):
         p = subprocess.run([BATCH], input='\n'.join(map(json.dumps, js)) + '\n', capture_output=True, text=True)
-        out = [json.loads(x, parse_float=D) for x in p.stdout.splitlines()]
+        out = [json.loads(x, parse_float=number) for x in p.stdout.splitlines()]
         assert len(out) == len(js), f'stopped after {len(out)} of {len(js)}: {js[len(out)]["src"][-600:]}\n{p.stderr[-800:]}'
         return out
     cuts = [jobs[i::workers] for i in range(workers)]

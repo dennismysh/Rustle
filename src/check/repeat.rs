@@ -139,6 +139,7 @@ impl<'a> Finder<'a> {
             // The author has said that repeating is right.
             Core::Func(Func::Repeated, _) => Own,
             Core::Func(_, xs) => self.all(xs.iter()),
+            Core::Json(x, ..) | Core::Parts(x, _) => self.source(x),
             Core::Record(fs) => self.all(fs.iter().map(|f| &f.1)),
 
             // A nested query belongs to the row when anything it reads does.

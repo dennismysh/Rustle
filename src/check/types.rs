@@ -14,6 +14,8 @@ pub enum Ty {
     Instant,
     Duration,
     Auto,
+    /// Data whose shape isn't known.
+    Json,
     /// The type of the value inside `none`, which joins with anything.
     Never,
     Enum(String),

@@ -6,7 +6,7 @@ pub mod scan;
 
 use crate::check::{Schema, Table, Ty};
 use crate::error::{Error, Result};
-use crate::exec::{Budget, Engine};
+use crate::exec::{Budget, Engine, json};
 use crate::plan::Source;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema as ArrowSchema, TimeUnit};
@@ -199,7 +199,7 @@ impl Store {
             return Err(Error::Data(format!("no data for table `{}`: looked for {name} in {places}", t.name)));
         };
         let widths = if text { decimal_widths(e, t, &raw).await? } else { HashMap::new() };
-        let (mut cols, mut tests) = (vec![], vec![]);
+        let (mut cols, mut tests, mut broken) = (vec![], vec![], vec![]);
         for (n, ty) in &t.fields {
             let (ty, opt) = plain(ty);
             if *ty == Ty::Auto {
@@ -251,6 +251,15 @@ impl Store {
                         cast(c.clone(), DataType::Utf8)
                     }
                 }
+                Ty::Json => {
+                    if !from.is_string() {
+                        return Err(Error::Data(format!("`{table}.{n}` is stored as {from}, not as JSON text")));
+                    }
+                    if !remote.as_ref().is_some_and(|(_, p)| p.json.contains(n)) {
+                        broken.push((not(json::valid(c.clone())), "a value that isn't JSON".to_string(), n, None));
+                    }
+                    cast(c.clone(), DataType::Utf8)
+                }
                 Ty::Bool => cast(c.clone(), DataType::Boolean),
                 Ty::Int | Ty::Duration => cast(c.clone(), DataType::Int64),
                 Ty::Date => cast(c.clone(), DataType::Date32),
@@ -265,9 +274,23 @@ impl Store {
         if let Some((_, p)) = &remote {
             tests.retain(|(.., n, cases)| cases.is_some() || !p.present.contains(*n));
         }
-        if check && !tests.is_empty() {
-            let counts = if let Some((r, _)) = &remote {
+        // The database counts what it can. Whether text is JSON is for us to say.
+        let counted = match &remote {
+            Some((r, _)) if check && !tests.is_empty() => {
                 r.count(t, &tests.iter().map(|(.., n, cases)| (n.as_str(), *cases)).collect::<Vec<_>>()).await?
+            }
+            Some(_) => vec![],
+            None => {
+                tests.append(&mut broken);
+                vec![]
+            }
+        };
+        for (tests, counts) in [(tests, counted), (broken, vec![])] {
+            if !check || tests.is_empty() {
+                continue;
+            }
+            let counts = if !counts.is_empty() {
+                counts
             } else {
                 let sums = tests
                     .iter()
