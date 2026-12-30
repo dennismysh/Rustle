@@ -281,3 +281,15 @@ fn a_query_in_brackets_that_may_give_several_rows() {
     let sql = "SELECT status, COUNT(*) AS n FROM (SELECT * FROM orders ORDER BY placed DESC LIMIT 9) o GROUP BY status";
     assert!(plain(sql).contains("| take 9 | distinct) | group status"));
 }
+
+#[test]
+fn parameters_get_named_types() {
+    let shop = format!("type Money = Decimal\ntype City = Text\n{SHOP}").replace("amount: Decimal", "amount: Money");
+    let shop = shop.replace("city:   Text?", "city:   City?");
+    assert!(shop.contains("City?") && shop.contains("amount: Money"));
+    let sql = "SELECT id FROM payments WHERE amount BETWEEN :least AND :most";
+    let text = translate(&shop, sql, Flavour::Any).unwrap().text;
+    assert!(text.starts_with("param least: Money\nparam most: Money\npayments"), "{text}");
+    let text = translate(&shop, "SELECT id FROM customers WHERE city = $1 AND name = $2", Flavour::Any).unwrap().text;
+    assert!(text.contains(": City\nparam") && text.contains(": Text\ncustomers"), "{text}");
+}

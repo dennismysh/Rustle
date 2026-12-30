@@ -567,3 +567,85 @@ async fn an_unclosed_quote_is_an_error() {
     let d = folder("quoted", &[("t.csv", "id,x\n1,\"a\nb \"\"c\"\"\"\n2,b\n")]);
     assert_eq!(run(&d, table).await.unwrap().len(), 2);
 }
+
+const PARCELS: &str = "type Money = Decimal\ntype Weight = Decimal\ntype Code = Text\ntype Day = Date\ntype Place = Int
+table p { key id: Id  w: Weight  m: Money  n: Int  c: Code  d: Day  s: Place  o: Money? }\n";
+
+#[tokio::test]
+async fn named_types() {
+    let rows = "id,w,m,n,c,d,s,o\n1,2.5,10,3,ab,2024-01-31,7,\n2,5,1.5,2,Cd,2024-02-01,2,4\n";
+    let d = folder("named", &[("p.csv", rows)]);
+    let ty = |q: &str| compile(&format!("{PARCELS}{q}")).map(|c| c.shown.to_string()).map_err(|e| e.to_string());
+    for (q, want) in [
+        ("m * 2", "Money"),
+        ("2 * m", "Money"),
+        ("m * n", "Money"),
+        ("m + 1", "Money"),
+        ("1.5 - m", "Money"),
+        ("-m", "Money"),
+        ("m / m", "Decimal?"),
+        ("m / n", "Money?"),
+        ("divide(m, 3, 2)", "Money?"),
+        ("s * 2", "Place"),
+        ("s * 1.5", "Decimal"),
+        ("s / 2", "Decimal?"),
+        ("o ?? 0", "Money"),
+        ("if n > 1 then 0 else m", "Money"),
+        ("match o { some(x) => x, none => 0 }", "Money"),
+        ("match o { none => 0, some(x) => x }", "Money"),
+        ("Decimal(m) + Decimal(w)", "Decimal"),
+        ("Decimal(s)", "Decimal"),
+        ("Money(n)", "Money"),
+        ("Decimal(o)", "Decimal?"),
+        ("lower(c)", "Code"),
+        ("c + \"!\"", "Text"),
+        ("d + 1.days", "Day"),
+        ("d - d", "Duration"),
+        ("month(d)", "Date"),
+        ("m > 5 && w < 3.5 && c == \"ab\" && d > @2024-01-01 && o == some(4)", "Bool"),
+    ] {
+        assert_eq!(
+            ty(&format!("p | select {{ id, x: {q} }}")).unwrap(),
+            format!("{{ {{ id: Id<p>, x: {want} }} }}"),
+            "{q}"
+        );
+    }
+    for (q, want) in [
+        ("sum(m)", "Money"),
+        ("avg(m)", "Money?"),
+        ("avg(s)", "Decimal?"),
+        ("max(d)", "Day?"),
+        ("sort id | scan t = 0 then t + m | select { t }", "[ { t: Money } ]"),
+        ("group m | select { m }", "{ { m: Money } }"),
+    ] {
+        assert_eq!(ty(&format!("p | {q}")).unwrap(), want, "{q}");
+    }
+    for (q, why) in [
+        ("m + w", "`+` can't mix `Money` and `Weight`; they mean different things"),
+        ("m < w", "cannot compare `Money` with `Weight`"),
+        ("m == n", "write `Money(…)` around the `Int` if it is one"),
+        ("m * w", "`*` between `Money` and `Weight` has no type"),
+        ("1 / m", "`/` between `Int` and `Money` has no type"),
+        ("Money(w)", "write `Money(Decimal(…))`"),
+        ("Money(c)", "`Money(…)` needs a plain `Decimal`, found `Code`"),
+        ("Place(1.5)", "`Place(…)` needs a `Int`, found `Decimal`"),
+        ("if n > 1 then w else m", "the branches of `if` differ"),
+        ("d - @2024-01-01 + (Date(d) - d)", "`-` can't mix"),
+    ] {
+        let e = ty(&format!("p | select {{ id, x: {q} }}")).unwrap_err();
+        assert!(e.contains(why), "{q}\n{e}");
+    }
+    for (types, why) in [
+        ("type Int = Decimal", "a type of Rustle's own"),
+        ("type A = Json", "a named type is made of"),
+        ("type A = Int type B = A", "a named type is made of"),
+        ("type A = Int enum A { x }", "defined twice"),
+    ] {
+        let e = compile(&format!("{types} table t {{ key id: Id }} t")).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains(why), "{types}\n{e}");
+    }
+    let q = format!(
+        "{PARCELS}param least: Money = 2\nfn twice(x: Money) = x * 2\np | where m > least | select {{ id, a: twice(m), b: twice(1) }}"
+    );
+    assert_eq!(run(&d, &q).await.unwrap(), ["{\"id\":1,\"a\":20.0,\"b\":2}"]);
+}

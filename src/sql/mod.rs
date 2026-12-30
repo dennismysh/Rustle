@@ -122,11 +122,38 @@ pub fn translate(schema: &str, sql: &str, flavour: Flavour) -> Result<Translatio
                 continue;
             }
         }
+        if let Some(text) = named_params(schema, &text) {
+            return Ok(Translation { text, notes: w.notes });
+        }
         return Err(Error::Usage(format!(
             "can't translate this query: the closest there is doesn't check: {}\n\n{text}",
             error.error
         )));
     }
+}
+
+/// The same program where parameters have one of the types that the schema names, if it checks then.
+fn named_params(schema: &str, text: &str) -> Option<String> {
+    let types = crate::syntax::parse(schema).ok()?.types;
+    let reach = |text: &str| match Program::new(schema, text).compile() {
+        Ok(_) => (usize::MAX, 0),
+        Err(p) => crate::problem::position(&p.error).map_or((0, 0), |p| (p.line as usize, p.col as usize)),
+    };
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let mut best = reach(text);
+    for i in 0..lines.iter().take_while(|l| l.starts_with("param ")).count() {
+        let (name, plain) = lines[i].split_once(": ").map(|(a, b)| (a.to_string(), b.to_string()))?;
+        for (n, ..) in types.iter().filter(|t| t.1 == plain) {
+            let before = std::mem::replace(&mut lines[i], format!("{name}: {n}"));
+            let now = reach(&lines.join("\n"));
+            if now > best {
+                best = now;
+                break;
+            }
+            lines[i] = before;
+        }
+    }
+    (best.0 == usize::MAX).then(|| lines.join("\n"))
 }
 
 struct Names(Vec<String>);

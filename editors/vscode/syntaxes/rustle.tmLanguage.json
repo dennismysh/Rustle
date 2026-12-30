@@ -13,7 +13,7 @@
     { "match": "(\\.)([A-Za-z_][A-Za-z0-9_]*)", "captures": { "2": { "name": "variable.other.property.rustle" } } },
     { "match": "([A-Za-z_][A-Za-z0-9_]*)\\s*(?=:)", "captures": { "1": { "name": "variable.other.property.rustle" } } },
     {
-      "match": "^\\s*(table|enum|fn|let|param|metric|asking|ask)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "match": "^\\s*(table|enum|type|fn|let|param|metric|asking|ask)\\s+([A-Za-z_][A-Za-z0-9_]*)",
       "captures": { "1": { "name": "storage.type.rustle" }, "2": { "name": "entity.name.type.rustle" } }
     },
     { "name": "constant.language.rustle", "match": "\\b(true|false|none|some)\\b" },

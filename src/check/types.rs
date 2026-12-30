@@ -21,6 +21,8 @@ pub enum Ty {
     /// The type of the value inside `none`, which joins with anything.
     Never,
     Enum(String),
+    /// A type that the program named, and the plain one it is made of.
+    Named(String, Box<Ty>),
     Id(String),
     Loose(String),
     Option(Box<Ty>),
@@ -60,7 +62,20 @@ impl Ty {
             .into()
     }
     pub fn is_num(&self) -> bool {
-        matches!(self, Ty::Int | Ty::Decimal)
+        matches!(self, Ty::Int | Ty::Decimal) || matches!(self, Ty::Named(_, t) if t.is_num())
+    }
+    /// The same type without names for plain types, which only matter while a program is checked.
+    pub fn base(&self) -> Ty {
+        match self {
+            Ty::Named(_, t) => (**t).clone(),
+            Ty::Option(t) => t.base().opt(),
+            Ty::Record(r) => {
+                let fields = r.fields.iter().map(|(n, t)| (n.clone(), t.base())).collect();
+                Ty::Record(Record { fields, virt: r.virt.clone() })
+            }
+            Ty::Coll(c) => Coll { elem: c.elem.base(), ..(**c).clone() }.into(),
+            t => t.clone(),
+        }
     }
 }
 
@@ -73,7 +88,7 @@ impl From<Coll> for Ty {
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Ty::Enum(n) | Ty::Row(n) => write!(f, "{n}"),
+            Ty::Enum(n) | Ty::Row(n) | Ty::Named(n, _) => write!(f, "{n}"),
             Ty::Id(t) => write!(f, "Id<{t}>"),
             Ty::Loose(t) => write!(f, "loose {t}"),
             Ty::Option(t) => write!(f, "{t}?"),

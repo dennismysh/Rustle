@@ -128,6 +128,7 @@ impl Writer {
             Ty::Json => Kind::Json,
             Ty::Vector => Kind::Vector,
             Ty::Never => Kind::Null,
+            Ty::Named(_, t) => self.kind(schema, t, name),
             Ty::Enum(e) => Kind::Named(self.cases(schema, e)),
             Ty::Id(t) | Ty::Loose(t) => {
                 let key = schema.table(t).and_then(|t| match &t.key[..] {

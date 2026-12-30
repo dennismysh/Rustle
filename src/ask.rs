@@ -157,6 +157,7 @@ impl Database {
             schema: schema.clone(),
             params: vec![],
             ty: a.ty.clone(),
+            shown: a.ty.clone(),
             main: a.rows.clone(),
             metrics: vec![],
             asking: vec![],

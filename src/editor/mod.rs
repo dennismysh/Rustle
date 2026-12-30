@@ -307,6 +307,7 @@ fn add(d: &mut ast::Program, p: ast::Program) {
         };
     }
     new!(enums, |x: &(String, Vec<String>)| x.0.clone());
+    new!(types, |x: &(String, String, Pos)| x.0.clone());
     new!(tables, |x: &ast::Table| x.name.clone());
     new!(params, |x: &ast::Param| x.name.clone());
     new!(functions, |x: &ast::Function| x.name.clone());
@@ -352,6 +353,7 @@ impl Listing<'_> {
                     .filter(|w| all || !["Id", "Auto"].contains(&w.name))
                     .for_each(|w| self.word(Sort::Type, w));
                 s.enums.iter().for_each(|e| self.push(&e.0, Sort::Type, None, Some(&cases(e)), ""));
+                s.types.iter().for_each(|t| self.push(&t.0, Sort::Type, None, Some(&made(t)), ""));
                 self.tables(d);
             }
             Names::Tables => self.tables(d),
@@ -584,6 +586,9 @@ impl Named<'_> {
         if let Some(e) = self.seen.schema.enums.iter().find(|e| e.0 == *name) {
             return Some(code(&cases(e)));
         }
+        if let Some(t) = self.seen.schema.types.iter().find(|t| t.0 == *name) {
+            return Some(code(&made(t)));
+        }
         if let Some(m) = self.d.metrics.iter().find(|m| m.name == *name) {
             return Some(format!(
                 "{}\n\n{}",
@@ -604,6 +609,10 @@ impl Named<'_> {
 
 fn code(text: &str) -> String {
     format!("```rustle\n{text}\n```")
+}
+
+fn made(t: &(String, Ty)) -> String {
+    format!("type {} = {}", t.0, t.1)
 }
 
 fn cases(e: &(String, Vec<String>)) -> String {

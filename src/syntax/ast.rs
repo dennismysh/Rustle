@@ -265,6 +265,8 @@ pub enum ValueKind {
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub enums: Vec<(String, Vec<String>)>,
+    /// `type Weight = Decimal`: its name, what it is made of, and where that stands.
+    pub types: Vec<(String, String, Pos)>,
     pub tables: Vec<Table>,
     pub params: Vec<Param>,
     pub functions: Vec<Function>,

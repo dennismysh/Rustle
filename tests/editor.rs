@@ -227,3 +227,15 @@ fn colours() {
     let stages = [offers("order_items | §"), offers("order_items | sort line | §")].concat();
     assert!(stages.iter().all(|s| words.contains(&s.as_str())), "{stages:?}");
 }
+
+#[test]
+fn named_types_are_offered_and_explained() {
+    let text = "type Money = Decimal\ntable a { key id: Id  x: Mo";
+    let items = Draft::new("", text).complete(text.len());
+    let money = items.iter().find(|i| i.name == "Money").expect("the type is offered");
+    assert!(money.about.as_ref().is_some_and(|a| a.contains("type Money = Decimal")));
+    let text = "type Money = Decimal\ntable a { key id: Id  x: Money }\na | select { id, y: x + 1 }";
+    let hover = |part: &str| Draft::new("", text).hover(text.rfind(part).unwrap()).unwrap().1;
+    assert!(hover("Money").contains("type Money = Decimal"), "{}", hover("Money"));
+    assert!(hover("x + 1").contains("x: Money"), "{}", hover("x + 1"));
+}
