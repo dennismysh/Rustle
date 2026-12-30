@@ -26,7 +26,7 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
+use datafusion::logical_expr::{ColumnarValue, EmitTo, GroupsAccumulator};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::{Column, lit};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
@@ -253,6 +253,8 @@ struct Table {
     index: Index,
     totals: Vec<Box<dyn GroupsAccumulator>>,
     numbers: Vec<usize>,
+    /// The texts behind the last codes, and the number of the group each code belongs to, once it came up.
+    codes: Option<(ArrayRef, Vec<u32>)>,
     /// Bytes set aside so far.
     bytes: usize,
     /// Rows added, and how many of them came after `bytes` was last brought up to date.
@@ -263,7 +265,7 @@ struct Table {
 impl Table {
     fn new(what: &What, shift: u32) -> Result<Table> {
         let totals = what.aggs.iter().map(|a| a.create_groups_accumulator()).collect::<Result<_>>()?;
-        Ok(Table { index: Index::new(shift), totals, numbers: vec![], bytes: 0, seen: 0, fresh: 0 })
+        Ok(Table { index: Index::new(shift), totals, numbers: vec![], codes: None, bytes: 0, seen: 0, fresh: 0 })
     }
 
     /// Adds rows, or totals from another table when `merge` is set.
@@ -289,13 +291,69 @@ impl Table {
                 self.numbers.push(self.index.null as usize);
             }
         }
+        self.total(values, merge, mem)
+    }
+
+    /// Adds rows whose keys are codes for texts, none of them missing. Codes mostly stand for the same texts as in
+    /// the rows before, so this goes from a code to its group in one step.
+    fn add_codes(
+        &mut self,
+        keys: &Int32DictionaryArray,
+        texts: &Texts,
+        seen: &mut Seen,
+        values: &[Vec<ArrayRef>],
+        merge: bool,
+        mem: &MemoryReservation,
+    ) -> Result<()> {
+        let mut known = match self.codes.take() {
+            Some((t, known)) if Arc::ptr_eq(&t, keys.values()) => known,
+            _ => vec![NONE; keys.values().len()],
+        };
+        let codes = keys.keys().values();
+        let mut find = |known: &[u32]| {
+            let mut last = 0;
+            self.numbers.clear();
+            self.numbers.extend(codes.iter().map(|c| {
+                let n = known[*c as usize];
+                last = last.max(n);
+                n as usize
+            }));
+            last != NONE
+        };
+        if !find(&known) {
+            let mut new: Vec<i32> = vec![];
+            for c in codes {
+                let n = &mut known[*c as usize];
+                if *n == NONE {
+                    // Anything else will do, so that the same code isn't listed twice.
+                    *n = 0;
+                    new.push(*c);
+                }
+            }
+            let new = Int32Array::from(new);
+            let numbers = texts.number_codes(keys.values(), &new, seen)?;
+            let mut groups = Vec::with_capacity(new.len());
+            for k in numbers.values().chunks(AHEAD) {
+                self.index.number(k, &mut groups);
+            }
+            for (c, g) in new.values().iter().zip(groups) {
+                known[*c as usize] = g as u32;
+            }
+            find(&known);
+        }
+        self.codes = Some((keys.values().clone(), known));
+        self.total(values, merge, mem)
+    }
+
+    /// Adds rows to the groups in `numbers`.
+    fn total(&mut self, values: &[Vec<ArrayRef>], merge: bool, mem: &MemoryReservation) -> Result<()> {
         let n = self.index.keys.len();
         for (t, v) in self.totals.iter_mut().zip(values) {
             if merge { t.merge_batch(v, &self.numbers, n)? } else { t.update_batch(v, &self.numbers, None, n)? }
         }
         // Asking a total for its size can take as long as it has batches, so ask less often as they pile up.
-        self.fresh += keys.len();
-        self.seen += keys.len();
+        self.fresh += self.numbers.len();
+        self.seen += self.numbers.len();
         if self.fresh * 16 < self.seen {
             return Ok(());
         }
@@ -340,11 +398,15 @@ pub struct What {
 }
 
 impl What {
-    /// The columns each total is worked out from.
-    fn values(&self, b: &RecordBatch) -> Result<Vec<Vec<ArrayRef>>> {
-        let array = |e: &Phys| e.evaluate(b)?.into_array(b.num_rows());
+    /// The columns each total is worked out from. `constants` are those that came up before, to use again.
+    fn values(&self, b: &RecordBatch, constants: &mut Constants) -> Result<Vec<Vec<ArrayRef>>> {
+        let n = b.num_rows();
         if self.round != Round::Second {
-            return self.aggs.iter().map(|a| a.expressions().iter().map(array).collect()).collect();
+            let mut array = |e: &Phys| match e.evaluate(b)? {
+                ColumnarValue::Scalar(x) => constants.column(x, n),
+                a => a.into_array(n),
+            };
+            return self.aggs.iter().map(|a| a.expressions().iter().map(&mut array).collect()).collect();
         }
         let sizes = self.aggs.iter().map(|a| Ok(a.state_fields()?.len())).collect::<Result<Vec<_>>>()?;
         let mut at = b.num_columns() - sizes.iter().sum::<usize>();
@@ -359,6 +421,22 @@ impl What {
     fn is_plain(&self) -> bool {
         self.out.len() == self.schema.fields().len()
             && self.out.iter().enumerate().all(|(i, e)| e.downcast_ref::<Column>().is_some_and(|c| c.index() == i))
+    }
+}
+
+/// Columns with the same value in every row, such as the one that counting rows goes by.
+#[derive(Default)]
+struct Constants(Vec<(ScalarValue, ArrayRef)>);
+
+impl Constants {
+    fn column(&mut self, x: ScalarValue, rows: usize) -> Result<ArrayRef> {
+        if let Some((_, a)) = self.0.iter().find(|(y, a)| *y == x && a.len() >= rows) {
+            return Ok(a.slice(0, rows));
+        }
+        let a = x.to_array_of_size(rows)?;
+        self.0.retain(|(y, _)| *y != x);
+        self.0.push((x, a.clone()));
+        Ok(a)
     }
 }
 
@@ -451,25 +529,32 @@ impl Shared {
             Ok(())
         };
         let (mut own, mut seen) = (Some(Table::new(&self.what, 0)?), 0);
-        let mut words = Seen::default();
+        let (mut words, mut constants) = (Seen::default(), Constants::default());
         while let Some(b) = rows.next().await.transpose()? {
             let n = b.num_rows();
             if n == 0 {
                 continue;
             }
             let array = |e: &Phys| e.evaluate(&b)?.into_array(n);
-            let keys =
-                numbers(&array(&self.what.key)?, |a| self.texts.as_ref().map(|t| t.column(a, &mut words, true)))?;
-            if let Some(t) = &self.texts {
-                self.mem.try_grow(t.new_bytes())?;
-            }
-            let values = self.what.values(&b)?;
+            let key = array(&self.what.key)?;
+            let values = self.what.values(&b, &mut constants)?;
             let merge = self.what.round == Round::Second;
-            let Some(t) = &mut own else {
-                self.add(&keys, &values, merge)?;
-                continue;
-            };
-            t.add(&keys, &values, merge, &self.mem)?;
+            let codes = key.as_dictionary_opt::<Int32Type>().filter(|k| k.logical_null_count() == 0);
+            if let (Some(t), Some(texts), Some(codes)) = (&mut own, &self.texts, codes) {
+                t.add_codes(codes, texts, &mut words, &values, merge, &self.mem)?;
+                self.mem.try_grow(texts.new_bytes())?;
+            } else {
+                let keys = numbers(&key, |a| self.texts.as_ref().map(|t| t.column(a, &mut words, true)))?;
+                if let Some(t) = &self.texts {
+                    self.mem.try_grow(t.new_bytes())?;
+                }
+                let Some(t) = &mut own else {
+                    self.add(&keys, &values, merge)?;
+                    continue;
+                };
+                t.add(&keys, &values, merge, &self.mem)?;
+            }
+            let Some(t) = &mut own else { continue };
             seen += n;
             let groups = t.index.keys.len();
             if groups > LOCAL {
@@ -1184,8 +1269,8 @@ fn two_rounds(g: &GroupExec, eager: bool) -> Result<Option<Plan>> {
         if theirs && g.what.aggs.iter().any(|a| a.expressions().iter().any(|e| uses(e, i))) {
             return Ok(None);
         }
-        let none = || Ok::<_, DataFusionError>(lit(ScalarValue::try_from(p.schema().field(i).data_type())?));
-        let expr = if theirs { none()? } else { e.expr.clone() };
+        // Nothing reads the others. They only keep the place, and a column of this type takes no room.
+        let expr = if theirs { lit(ScalarValue::Null) } else { e.expr.clone() };
         exprs.push(ProjectionExpr { expr, alias: e.alias.clone() });
     }
     let reference = exprs.len();

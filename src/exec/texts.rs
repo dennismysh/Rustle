@@ -15,11 +15,20 @@ const PARTS: usize = 64;
 const LOCAL: usize = if cfg!(test) { 1 << 10 } else { 1 << 16 };
 /// Places for the short texts a thread saw last.
 const QUICK: usize = 1 << 15;
+/// An empty one. No view is all ones.
+const EMPTY: (u128, i64) = (u128::MAX, 0);
 /// Texts up to this long are stored inside their view, which can then be compared as one number.
 const SHORT: usize = 12;
 
 /// Bytes for each text in a `List`, besides a long one's own.
 const ENTRY: usize = 16 + 8 + 6;
+
+/// Where a short text goes among the last ones.
+#[inline]
+fn place(view: u128) -> usize {
+    let mixed = (view as u64 ^ ((view >> 64) as u64).rotate_left(29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (mixed >> (64 - QUICK.ilog2())) as usize
+}
 
 /// Each distinct text once, in the order they appear.
 #[derive(Default)]
@@ -46,12 +55,17 @@ impl<'a> Text<'a> {
     fn new(a: &'a StringViewArray, i: usize, state: &RandomState) -> Text<'a> {
         let view = a.views()[i];
         let len = view as u32 as usize;
-        if len <= SHORT {
-            return Text { view, hash: mix(view as i64 ^ mix((view >> 64) as i64) as i64), long: &[] };
-        }
-        let long = a.value(i).as_bytes();
+        if len <= SHORT { Text::short(view) } else { Text::long(a.value(i).as_bytes(), state) }
+    }
+
+    #[inline]
+    fn short(view: u128) -> Text<'a> {
+        Text { view, hash: mix(view as i64 ^ mix((view >> 64) as i64) as i64), long: &[] }
+    }
+
+    fn long(long: &'a [u8], state: &RandomState) -> Text<'a> {
         let hash = state.hash_one(long);
-        Text { view: (hash as u128) << 64 | len as u128, hash, long }
+        Text { view: (hash as u128) << 64 | long.len() as u128, hash, long }
     }
 }
 
@@ -173,8 +187,7 @@ impl Texts {
                 }
             }
             let new = Int32Array::from(new);
-            let views = cast(&take(texts, &new, None)?, &DataType::Utf8View)?;
-            for (c, n) in new.values().iter().zip(one(self, views.as_string_view(), seen).values()) {
+            for (c, n) in new.values().iter().zip(self.some_codes(texts, &new, seen, one)?.values()) {
                 known[*c as usize] = *n;
             }
             out = find(&known);
@@ -183,14 +196,46 @@ impl Texts {
         Ok(Int64Array::new(out.into(), a.logical_nulls()))
     }
 
+    /// The number of the text behind each of some codes, none of which may be missing.
+    fn some_codes(
+        &self,
+        texts: &ArrayRef,
+        codes: &Int32Array,
+        seen: &mut Seen,
+        one: impl Fn(&Self, &StringViewArray, &mut Seen) -> Int64Array,
+    ) -> Result<Int64Array> {
+        let views = cast(&take(texts, codes, None)?, &DataType::Utf8View)?;
+        Ok(one(self, views.as_string_view(), seen))
+    }
+
+    /// The same, giving new texts a number. Every part of a file spells its texts out again, so this skips copying
+    /// them.
+    pub fn number_codes(&self, texts: &ArrayRef, codes: &Int32Array, seen: &mut Seen) -> Result<Int64Array> {
+        let Some(texts) = texts.as_string_opt::<i32>() else {
+            return self.some_codes(texts, codes, seen, Self::number);
+        };
+        seen.quick.resize(QUICK, EMPTY);
+        let one = |c: &i32| {
+            let text = texts.value(*c as usize).as_bytes();
+            if text.len() > SHORT {
+                return self.number_one(Text::long(text, &self.state), seen);
+            }
+            let view = make_view(text, 0, 0);
+            let at = place(view);
+            if seen.quick[at].0 != view {
+                seen.quick[at] = (view, self.number_one(Text::short(view), seen));
+            }
+            seen.quick[at].1
+        };
+        Ok(codes.values().iter().map(one).collect())
+    }
+
     #[inline]
     fn each(&self, a: &StringViewArray, seen: &mut Seen, one: impl Fn(&Self, Text, &mut Seen) -> i64) -> Int64Array {
-        // No view is all ones, so that marks an empty place.
-        seen.quick.resize(QUICK, (u128::MAX, 0));
+        seen.quick.resize(QUICK, EMPTY);
         let mut out = Vec::with_capacity(a.len());
         for (i, view) in a.views().iter().enumerate() {
-            let at = ((*view as u64 ^ ((view >> 64) as u64).rotate_left(29)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                >> (64 - QUICK.ilog2())) as usize;
+            let at = place(*view);
             let (known, n) = seen.quick[at];
             if known == *view {
                 out.push(n);
