@@ -16,6 +16,8 @@ pub mod keys;
 pub mod only;
 pub mod reading;
 mod same;
+#[cfg(not(target_family = "wasm"))]
+mod share;
 mod texts;
 pub mod total;
 pub mod vector;
@@ -144,6 +146,8 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
         #[cfg(not(target_family = "wasm"))]
         rules.push(Arc::new(codes::UseCodes { files: env.cache_manager.get_file_metadata_cache(), eager: o.eager }));
     }
+    #[cfg(not(target_family = "wasm"))]
+    rules.push(Arc::new(share::ShareFiles::new(o.eager)));
     Ok(SessionStateBuilder::new()
         .with_config(config)
         .with_runtime_env(env)

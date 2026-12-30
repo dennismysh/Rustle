@@ -25,6 +25,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Bits to spend on a range of keys, whatever their number. This is two megabytes.
 const BITS: u64 = 1 << 24;
+/// Bits to spend on each key, up to this many in all, which is 16 megabytes. Rows are often in the order of their keys,
+/// and then even a large set is fast to go through, where hashing jumps around.
+const EACH: u64 = 1 << 10;
+const MOST: u64 = 1 << 27;
 
 /// How many keys to check one by one against each part of a file.
 pub const FEW: usize = 200;
@@ -40,14 +44,16 @@ impl Numbers {
     fn new(keys: &[i64]) -> Numbers {
         let (from, to) = (keys.iter().min().copied().unwrap_or(0), keys.iter().max().copied().unwrap_or(0));
         let range = to.wrapping_sub(from) as u64;
-        if range >= BITS.max(keys.len() as u64 * 64) {
+        let n = keys.len() as u64;
+        if range >= BITS.max(n * 64).max((n * EACH).min(MOST)) {
             let mut t = HashTable::with_capacity(keys.len());
             keys.iter().for_each(|k| {
                 t.entry(mix(*k), |x| x == k, |x| mix(*x)).or_insert(*k);
             });
             return Numbers::Far(t);
         }
-        let mut bits = vec![0; range as usize / 64 + 1];
+        // The last word stays empty, and answers for every key past the end.
+        let mut bits = vec![0; range as usize / 64 + 2];
         for k in keys {
             let at = k.wrapping_sub(from) as usize;
             bits[at / 64] |= 1 << (at % 64);
@@ -64,10 +70,18 @@ impl Numbers {
 
     fn has(&self, keys: &[i64]) -> BooleanBuffer {
         match self {
-            Numbers::Near { from, bits } => BooleanBuffer::collect_bool(keys.len(), |i| {
-                let at = keys[i].wrapping_sub(*from) as u64;
-                usize::try_from(at / 64).ok().and_then(|i| bits.get(i)).is_some_and(|b| b >> (at % 64) & 1 == 1)
-            }),
+            Numbers::Near { from, bits } => {
+                let last = bits.len() as u64 - 1;
+                // A whole word of answers at a time, and nothing for the processor to guess.
+                let word = |keys: &[i64]| {
+                    keys.iter().enumerate().fold(0u64, |word, (i, k)| {
+                        let at = k.wrapping_sub(*from) as u64;
+                        word | (bits[(at / 64).min(last) as usize] >> (at % 64) & 1) << i
+                    })
+                };
+                let words: Vec<u64> = keys.chunks(64).map(word).collect();
+                BooleanBuffer::new(words.into(), 0, keys.len())
+            }
             Numbers::Far(t) => {
                 BooleanBuffer::collect_bool(keys.len(), |i| t.find(mix(keys[i]), |x| *x == keys[i]).is_some())
             }

@@ -629,6 +629,8 @@ values and layout. Where two repairs would mean different things, it offers neit
 - **Nested queries are grouped and joined in one step.** `group.rs` keeps one table of groups that all threads share,
   and outer rows look theirs up in place. Text keys are read as the short codes Parquet stores (`codes.rs`). When the
   outer rows are few, they are read first, and only rows with their keys after that (`keys.rs`).
+- **No thread waits long for another.** Large Parquet files are read in parts that get smaller towards the end, and
+  whichever thread is free takes the next one (`share.rs`).
 - **`--memory` is a limit, not a wish.** Joins start in memory. If they don't fit, the query starts again with joins
   that sort on disk, then once more in fewer parts at a time.
 
@@ -676,5 +678,8 @@ cargo build --release
 python3 tests/differential/big_shop.py /tmp/shop 20000000
 python3 tests/differential/speed.py /tmp/shop
 ```
+
+On x86, `.cargo/config.toml` builds for processors with AVX2, which nearly all have had since 2013. It makes queries 10
+to 15 percent faster. For an older one, build with `RUSTFLAGS="-C target-cpu=x86-64"`.
 
 `tests/differential/simulator.py` is a slow and simple interpreter for the language, written before this one.

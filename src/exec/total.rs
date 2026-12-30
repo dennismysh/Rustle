@@ -76,7 +76,15 @@ impl TotalFn {
     fn totals(&self, a: &AccumulatorArgs) -> Totals {
         let scale = if let DataType::Decimal128(_, s) = a.expr_fields[0].data_type() { *s } else { 0 };
         let count = self.average.then(Vec::new);
-        Totals { scale, out: a.return_field.data_type().clone(), low: vec![], wraps: vec![], count }
+        Totals {
+            scale,
+            out: a.return_field.data_type().clone(),
+            low: vec![],
+            wraps: vec![],
+            count,
+            small: vec![],
+            reach: 0,
+        }
     }
 }
 
@@ -91,12 +99,20 @@ struct Totals {
     wraps: Vec<i64>,
     /// For averages.
     count: Option<Vec<i64>>,
+    /// What has yet to be added to `low`. While numbers are small, 64 bits have room for a great many of them, and a
+    /// few thousand totals then fit in the processor's nearest cache.
+    small: Vec<i64>,
+    /// What the largest of `small` can be at most, going by the size of the numbers that went in.
+    reach: u64,
 }
+
+/// Numbers from here on go straight to `low`.
+const LARGE: u128 = 1 << 40;
 
 impl Totals {
     fn empty(&self) -> Totals {
         let count = self.count.as_ref().map(|_| vec![]);
-        Totals { scale: self.scale, out: self.out.clone(), low: vec![], wraps: vec![], count }
+        Totals { scale: self.scale, out: self.out.clone(), low: vec![], wraps: vec![], count, small: vec![], reach: 0 }
     }
 
     fn resize(&mut self, n: usize) {
@@ -122,18 +138,65 @@ impl Totals {
         }
     }
 
+    /// Brings `low` up to date.
+    fn settle(&mut self) {
+        for (g, x) in std::mem::take(&mut self.small).into_iter().enumerate() {
+            self.plus(g, x.into());
+        }
+        self.reach = 0;
+    }
+
+    /// Adds numbers to `small`, or does nothing and gives `false` if they are too large for that.
+    fn add_small<T: ArrowPrimitiveType>(&mut self, a: &[T::Native], group: impl Fn(usize) -> usize) -> bool
+    where
+        T::Native: Into<i128>,
+    {
+        let bits = a.iter().fold(0, |bits, x| {
+            let x: i128 = (*x).into();
+            bits | (x ^ (x >> 127)) as u128
+        });
+        // One more, because a negative number's bits are those of the number after it.
+        let reach = (bits < LARGE).then(|| (bits as u64 + 1).checked_mul(a.len() as u64)).flatten();
+        let Some(reach) = reach.filter(|r| *r <= i64::MAX as u64) else { return false };
+        if self.reach + reach > i64::MAX as u64 {
+            self.settle();
+        }
+        self.reach += reach;
+        self.small.resize(self.low.len(), 0);
+        let small = &mut self.small[..];
+        for (i, x) in a.iter().enumerate() {
+            let x: i128 = (*x).into();
+            small[group(i)] += x as i64;
+        }
+        true
+    }
+
     fn add<T: ArrowPrimitiveType>(&mut self, a: &PrimitiveArray<T>, group: impl Fn(usize) -> usize)
     where
         T::Native: Into<i128>,
     {
-        if a.null_count() == 0 {
-            let far = self.low.len() * 4 > FAR;
+        let far = self.low.len() * 4 > FAR;
+        if far && !self.small.is_empty() {
+            self.settle();
+        }
+        if a.null_count() == 0 && !far && self.add_small::<T>(a.values(), &group) {
+            // That was all.
+        } else if a.null_count() == 0 {
+            // Noted for later, because this loop is fastest when nothing in it can touch `self`.
+            let mut over: Vec<(usize, i64)> = vec![];
+            let low = &mut self.low[..];
             for (i, x) in a.values().iter().enumerate() {
                 if far && i + 16 < a.len() {
-                    fetch_soon(&self.low, group(i + 16));
+                    fetch_soon(low, group(i + 16));
                 }
-                self.plus(group(i), (*x).into());
+                let (g, x) = (group(i), (*x).into());
+                let (sum, o) = low[g].overflowing_add(x);
+                low[g] = sum;
+                if o {
+                    over.push((g, if x > 0 { 1 } else { -1 }));
+                }
             }
+            over.into_iter().for_each(|(g, by)| self.wrap(g, by));
         } else {
             for (i, x) in a.iter().enumerate() {
                 match x {
@@ -169,6 +232,7 @@ impl Totals {
     }
 
     fn state_of(&mut self, to: EmitTo) -> Vec<ArrayRef> {
+        self.settle();
         self.wraps.resize(if self.wraps.is_empty() { 0 } else { self.low.len() }, 0);
         let low = to.take_needed(&mut self.low);
         let wraps = if self.wraps.is_empty() { vec![0; low.len()] } else { to.take_needed(&mut self.wraps) };
@@ -181,6 +245,7 @@ impl Totals {
     }
 
     fn finish(&mut self, to: EmitTo) -> ArrayRef {
+        self.settle();
         self.wraps.resize(if self.wraps.is_empty() { 0 } else { self.low.len() }, 0);
         let low = to.take_needed(&mut self.low);
         let wraps = to.take_needed_or_none(&mut self.wraps);
@@ -211,7 +276,8 @@ impl Totals {
     }
 
     fn bytes(&self) -> usize {
-        self.low.capacity() * 16 + (self.wraps.capacity() + self.count.as_ref().map_or(0, |c| c.capacity())) * 8
+        self.low.capacity() * 16
+            + (self.wraps.capacity() + self.small.capacity() + self.count.as_ref().map_or(0, |c| c.capacity())) * 8
     }
 }
 
@@ -292,7 +358,7 @@ mod tests {
     use super::*;
 
     fn totals(average: bool, out: DataType) -> Totals {
-        Totals { scale: 0, out, low: vec![], wraps: vec![], count: average.then(Vec::new) }
+        Totals { scale: 0, out, low: vec![], wraps: vec![], count: average.then(Vec::new), small: vec![], reach: 0 }
     }
     fn decimals(v: &[i128]) -> Decimal128Array {
         Decimal128Array::from(v.to_vec()).with_data_type(DataType::Decimal128(38, 0))
@@ -327,6 +393,32 @@ mod tests {
         t.resize(1);
         t.add(&decimals(&[big, big, 2 - big, 2 - big]), |_| 0);
         assert_eq!(t.finish(EmitTo::All).as_primitive::<Decimal128Type>().value(0), 10i128.pow(12));
+    }
+
+    #[test]
+    fn small_numbers_add_up_like_any_others() {
+        let large = LARGE as i64;
+        let rows: Vec<i64> = (0..200_000).map(|i| (super::super::group::mix(i) >> 1) as i64).collect();
+        // Within reach of 64 bits, right at the limit for small numbers, past it, and all of these by turns.
+        for sizes in [vec![1000], vec![large], vec![large + 1], vec![i64::MAX], vec![5, i64::MAX, large, large * 2]] {
+            let mut t = totals(false, DataType::Decimal128(38, 0));
+            let mut want = [0i128; 7];
+            for (i, rows) in rows.chunks(20_000).enumerate() {
+                let size = sizes[i % sizes.len()];
+                let rows: Vec<i64> = rows.iter().map(|x| x % size * if x % 3 == 0 { -1 } else { 1 }).collect();
+                rows.iter().enumerate().for_each(|(i, x)| want[i % 7] += *x as i128);
+                t.resize(7);
+                t.add(&Int64Array::from(rows), |i| i % 7);
+            }
+            // The same number over and over uses up the room there is.
+            for x in [large - 1, -large] {
+                for _ in 0..200 {
+                    t.add(&Int64Array::from(vec![x; 70_000]), |_| 3);
+                    want[3] += x as i128 * 70_000;
+                }
+            }
+            assert_eq!(t.finish(EmitTo::All).as_primitive::<Decimal128Type>().values()[..], want);
+        }
     }
 
     #[test]
