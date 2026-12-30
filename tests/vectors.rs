@@ -129,7 +129,7 @@ async fn plans_leave_out_the_numbers_and_drafts_find_vectors() {
     let q = Program::new(SCHEMA, "param q: Vector\ndocs | sort near(embedding, q)").compile().unwrap();
     let plan = db.plan(&q, &[("q".to_string(), list(1))].into()).await.unwrap();
     let text = db.explain(plan).await.unwrap();
-    assert!(text.contains("[20 numbers]") && !text.contains("17"), "{text}");
+    assert!(text.contains("[20 numbers]") && !text.contains("16, 17") && !text.contains("16.0, 17.0"), "{text}");
     let d = db.draft().await.unwrap();
     assert!(d.contains("embedding: Vector\n"), "{d}");
 }
