@@ -71,7 +71,7 @@ impl Store {
         Store { places, budget, ready: vec![], raw: HashMap::new(), ids: HashMap::new() }
     }
 
-    fn find(dir: &Path, t: &Table) -> Option<PathBuf> {
+    pub fn find(dir: &Path, t: &Table) -> Option<PathBuf> {
         if let Some(f) = &t.from {
             return Some(dir.join(f)).filter(|p| p.exists());
         }
@@ -196,7 +196,8 @@ impl Store {
                 None if files => format!("{0}.parquet or {0}.csv", t.name),
                 None => t.name.clone(),
             };
-            return Err(Error::Data(format!("no data for table `{}`: looked for {name} in {places}", t.name)));
+            let hint = if t.asked { "; `rustle ask` makes it, from a model's answers" } else { "" };
+            return Err(Error::Data(format!("no data for table `{}`: looked for {name} in {places}{hint}", t.name)));
         };
         let widths = if text { decimal_widths(e, t, &raw).await? } else { HashMap::new() };
         let (mut cols, mut tests, mut broken) = (vec![], vec![], vec![]);

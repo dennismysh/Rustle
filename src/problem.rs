@@ -77,6 +77,11 @@ impl Program {
                 let m = "a query can't say who is asking or which rows are visible; the schema does";
                 return Err(Error::Type(pos, m.into()).into());
             }
+            if let Some(a) = own.asks.first() {
+                let m =
+                    "a query can't have a model asked about rows; the schema says what to ask, and `rustle ask` asks";
+                return Err(Error::Type(a.pos, m.into()).into());
+            }
             // Nor may it become the end of a rule.
             let rules = |text: &str| syntax::parse(text).map(|p| format!("{:?}", p.rules));
             let whole = rules(&format!("{}{}", self.schema, self.query));

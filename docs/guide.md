@@ -197,6 +197,13 @@ exact words as well, sort by `near(embedding, question) - mentions(title, "retur
 counts how many of the words stand in the text. If the field is a `Vector?`, begin with `flatten embedding as e` and use
 `e`, which leaves out rows without one. Vectors can't be compared or grouped.
 
+## Answers from a model
+
+`ask moods "How does the writer feel?" = reviews | select { review: id, text }` in a schema means that the rows of
+`moods` are an AI model's answers, one for each review. Query `moods` like any other table. Only `rustle ask` asks the
+model; a query can't. A row may have no answer yet; `reviews | where !({ review: id } in (moods | select { review }))`
+finds those.
+
 ## Parameters and names
 
 A parameter has a type and is used by its plain name. An id is only comparable with an id of the same table, so to look

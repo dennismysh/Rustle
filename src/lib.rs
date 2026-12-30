@@ -3,6 +3,7 @@
 //! Text becomes a syntax tree (`syntax`), then a checked core form (`check`, `core`), then a
 //! DataFusion plan (`plan`), which `exec` runs over the files that `store` opened.
 //! Only `plan`, `exec` and `store` know about DataFusion.
+pub mod ask;
 pub mod check;
 pub mod core;
 pub mod error;
@@ -23,6 +24,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use syntax::ast::Lit;
 
+pub use ask::{Asked, Model};
 pub use exec::{Limits, Options};
 pub use problem::{Problem, Program};
 pub use why::Why;
@@ -89,7 +91,7 @@ impl Database {
     /// Plans a query, opening the tables it needs. Parameters are given as text.
     pub async fn plan(&self, q: &Checked, params: &HashMap<String, String>) -> Result<LogicalPlan> {
         let given = self.given(q, params)?;
-        self.engine.budget.keep(self.planned(q, &given, (&q.main, &q.ty, &[]), self.check)).await
+        self.engine.budget.keep(self.planned(q, &given, (&q.main, &q.ty, &[]), self.check, None)).await
     }
 
     /// Values for everything a query leaves open.
@@ -139,12 +141,14 @@ impl Database {
     }
 
     /// Plans `main` with the tables of `q`: a query, its type, and where in its rows the fields to give are.
+    /// It fails if it needs the table `never`.
     async fn planned(
         &self,
         q: &Checked,
         given: &HashMap<String, Core>,
         (main, ty, inner): (&Core, &Ty, &[String]),
         check: bool,
+        never: Option<&str>,
     ) -> Result<LogicalPlan> {
         let mut store = store::Store::new(self.places.clone(), self.engine.budget.clone());
         // Tables as they are stored, and what the rules leave of them. A query only ever gets the second.
@@ -158,6 +162,10 @@ impl Database {
                     return Ok(p);
                 }
                 Err(plan::Failure::Error(e)) => return Err(e),
+                Err(plan::Failure::Open(t)) if never == Some(&t) => {
+                    let m = format!("what to ask for `{t}` depends on `{t}` itself, so the answers could never settle");
+                    return Err(Error::Data(m));
+                }
                 Err(plan::Failure::Open(t)) => {
                     let s = loop {
                         match plan::visible(&q.schema, &q.rules, &open, given, &t) {
@@ -249,32 +257,42 @@ pub fn write_json(b: &RecordBatch, out: &mut impl std::io::Write) -> Result<()> 
 
 /// Asks the command for the vector of a text.
 fn embed(command: &str, text: &str) -> Result<String> {
+    let vector = pipe(command, text).map_err(|m| Error::Usage(format!("the `--embed` command {m}")))?;
+    if exec::vector::parse(&vector).is_none() {
+        let m = format!("has to print a list of numbers like [0.1, 0.2], not `{}`", short(&vector));
+        return Err(Error::Usage(format!("the `--embed` command {m}")));
+    }
+    Ok(vector)
+}
+
+/// The start of what a command said, for a message.
+fn short(said: &str) -> String {
+    said.trim().chars().take(300).collect()
+}
+
+/// Runs a command with this text on its standard input, and returns what it prints. The error says what it did wrong,
+/// to follow a name for the command.
+fn pipe(command: &str, text: &str) -> std::result::Result<String, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
-    let bad = |m: String| Error::Usage(format!("the `--embed` command {m}"));
     let mut run = Command::new(shell)
         .args([flag, command])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| bad(format!("can't be started: {e}")))?;
+        .map_err(|e| format!("can't be started: {e}"))?;
     // Writing from another thread, because the command may print before it has read everything. One that never reads
     // closes its end, which is no fault.
     let (mut to, text) = (run.stdin.take().unwrap(), text.to_string());
     let writer = std::thread::spawn(move || _ = to.write_all(text.as_bytes()));
-    let out = run.wait_with_output().map_err(|e| bad(format!("failed: {e}")))?;
+    let out = run.wait_with_output().map_err(|e| format!("failed: {e}"))?;
     _ = writer.join();
-    let said = |b: &[u8]| String::from_utf8_lossy(b).trim().chars().take(300).collect::<String>();
     if !out.status.success() {
-        return Err(bad(format!("failed: {}", said(&out.stderr))));
+        return Err(format!("failed: {}", short(&String::from_utf8_lossy(&out.stderr))));
     }
-    let vector = String::from_utf8_lossy(&out.stdout).into_owned();
-    if exec::vector::parse(&vector).is_none() {
-        return Err(bad(format!("has to print a list of numbers like [0.1, 0.2], not `{}`", said(&out.stdout))));
-    }
-    Ok(vector)
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn parameter(schema: &Schema, name: &str, ty: &Ty, text: &str) -> Result<Core> {

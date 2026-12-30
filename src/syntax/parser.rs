@@ -165,6 +165,17 @@ impl Parser {
                 let about = text.then(|| self.next().text.trim_matches('"').to_string());
                 self.need("=")?;
                 d.metrics.push(Metric { pos, name, about, body: self.pipe()? });
+            } else if self.at("ask") && word && self.peek(2).kind == Kind::Str {
+                self.next();
+                let pos = self.pos();
+                let table = self.ident()?;
+                if d.asks.iter().any(|a| a.table == table) {
+                    let m = format!("`{table}` already has a question; ask for all its fields in one");
+                    return Err(Error::Parse(pos, m));
+                }
+                let question = self.next().text.trim_matches('"').to_string();
+                self.need("=")?;
+                d.asks.push(Ask { pos, table, question, rows: self.pipe()? });
             } else if self.at("asking") && word && self.peek(2).is("{") {
                 self.next();
                 let pos = self.pos();

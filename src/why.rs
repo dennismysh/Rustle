@@ -529,7 +529,7 @@ impl Database {
         let (c, inner) = main_of(values);
         let rows_type = |list| if list { Ty::set(Ty::Bool, []) } else { Ty::Bool };
         let listed = !levels.is_empty();
-        let p = self.planned(q, &given, (&c, &rows_type(listed), &inner), self.check).await?;
+        let p = self.planned(q, &given, (&c, &rows_type(listed), &inner), self.check, None).await?;
         let p = plain(p)?;
         let mut got = vec![];
         self.engine
@@ -585,7 +585,7 @@ impl Database {
                 Core::Get(get(c, &std::mem::take(&mut inner)).into(), "#rows".into())
             };
             // The data was checked a moment ago.
-            let p = self.planned(q, &given, (&c, &rows_type(true), &inner), false).await?;
+            let p = self.planned(q, &given, (&c, &rows_type(true), &inner), false, None).await?;
             let p = ranked(p, part.total, most)?;
             let mut out = vec![];
             self.engine.run(p, |b| write_json(&b, &mut out)).await?;

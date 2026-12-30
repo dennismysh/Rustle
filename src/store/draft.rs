@@ -343,6 +343,7 @@ fn stored(name: &str, from: Option<String>, d: &[Field]) -> Table {
         many: vec![],
         from,
         columns: d.iter().map(|f| (f.name.clone(), f.stored.clone())).collect(),
+        asked: false,
     }
 }
 

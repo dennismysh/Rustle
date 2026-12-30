@@ -143,13 +143,51 @@ counts how many different words of the second text stand in the first.
 rustle run search.rustle --schema docs.rustle --embed ./embed.sh --question "how do I send something back?"
 ```
 
-- **Rustle has no model of its own.** `--embed` names a command that gets the text on standard input and prints its
+- **Rustle makes no vectors of its own.** `--embed` names a command that gets the text on standard input and prints its
   vector, such as `[0.1, 0.2]`. It has to use the model that made the stored vectors. Without it, give the numbers.
 - **The answer is exact.** Every row that passes the filters is measured, with no index that might miss one. That takes
   a while on many millions of rows, and with a database those vectors are all fetched first.
 - Stored as a list of numbers in Parquet, as text like `[0.1, 0.2]` in CSV, SQLite and MySQL, and in Postgres as a `vector`
   of pgvector or an array of floats. `rustle init` finds them.
 - Vectors are kept as 32-bit numbers, as models give them, and distances have 7 digits after the point.
+
+## Ask an AI model about each row
+
+A schema can say what a model should answer about each row, and which table holds the answers:
+
+```
+enum Mood { happy, angry, neither }
+table reviews { key id: Id  title: Text  text: Text }
+table moods { key review: reviews  mood: Mood  refund: Bool  product: Text? }
+
+ask moods "How does the writer feel, do they want their money back, and which product is this about?" =
+  reviews | select { review: id, title, text }
+```
+
+```
+rustle ask reviews.rustle                                            # counts what there is to ask, and asks nothing
+rustle ask reviews.rustle --model "python3 examples/ask_claude.py"   # asks, and saves moods.csv
+```
+
+A model can answer the same question in two ways, so a query never asks one. `rustle ask` does, and saves the answers.
+From then on `moods` is a table like any other, and the same query gives the same result:
+
+```
+moods | where mood == angry | select { review.title, refund, product } | sort title
+```
+
+- **Nothing is asked twice.** Every answer is kept in `moods.asked.jsonl` as it arrives, under a fingerprint of what the
+  model was sent. Only new rows, changed rows and a changed question are asked again. A run that is cut off goes on where
+  it stopped, and going back to an earlier question is free. To ask everything again, move that file and `moods.csv` away.
+- **Answers have to fit.** One that isn't a `Mood` gets a second try, and is then reported and left out of the table.
+- **It doesn't get expensive by accident.** More than 1,000 questions need `--at-most N`; a small N tries out a question.
+  After 10 failures in a row the run stops. An AI assistant that uses `rustle mcp` can read the answers, but not ask.
+- **Rustle has no model of its own.** `--model` names a command that gets `{"question", "row", "answer"}` as JSON on
+  standard input, where `answer` is a JSON Schema, and prints the answer as JSON. `examples/ask_claude.py` does this with
+  Claude. The model sees the fields in `select`, but not the key.
+- Everything is asked about, whatever rules say about who sees which rows. An answer is hidden along with its row, and a
+  schema where it wouldn't be is refused.
+- `moods.csv` is written anew each time, so keep corrections by hand in a table of their own.
 
 ## See where a number comes from
 
@@ -296,7 +334,7 @@ values and layout. Where two repairs would mean different things, it offers neit
 
 `matches`, `date` with a time zone, tables from `.json` files, sets as parameters, `scan` beyond a running total,
 `union`, `minus` and `intersect` on rows that hold other sets, choosing between two sets with `if` or `match`,
-and references to a table whose key has several fields. Each one stops with a message that says so.
+answers from a model of type `Instant` or `Json`, and references to a table whose key has several fields. Each one stops with a message that says so.
 
 ## Tests
 
@@ -311,6 +349,7 @@ python3 tests/differential/metrics.py           # metrics against their definiti
 python3 tests/differential/why.py               # the rows behind a number against the simulator
 python3 tests/differential/json_values.py 2000 1   # random JSON documents against Python's own parser
 python3 tests/differential/vectors.py 300 1        # nearest rows against the same worked out in Python
+python3 tests/differential/ask.py 50 1             # a stand-in model that slips up, with runs killed halfway
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables

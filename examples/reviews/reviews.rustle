@@ -1,0 +1,6 @@
+enum Mood { happy, angry, neither }
+table reviews { key id: Id  title: Text  text: Text }
+table moods { key review: reviews  mood: Mood  refund: Bool  product: Text? }
+
+ask moods "How does the writer feel, do they want their money back, and which product is this about?" =
+  reviews | select { review: id, title, text }
