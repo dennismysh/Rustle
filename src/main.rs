@@ -11,6 +11,9 @@ Rustle: a typed relational query language
   rustle run QUERY.rustle [options]      run a query, printing one JSON object per row
   rustle check QUERY.rustle [options]    print the type of the result without reading data
   rustle explain QUERY.rustle [options]  print the plan DataFusion would run
+  rustle why QUERY.rustle [FIELD] [NAME=VALUE ...] [options]
+                                         show the rows behind a number in the result: which field it is in, and
+                                         values that pick its row, as in `why sales.rustle total month=2026-01-01`
   rustle init --data PLACE               draft a schema for the tables there, to save as a .rustle file
   rustle metrics --schema FILE           list the metrics a schema defines, one JSON object each
   rustle guide                           print a short guide to the language, for people and AI assistants
@@ -27,13 +30,15 @@ Rustle: a typed relational query language
   --max-read SIZE   stop before reading more than this, such as 10GB
   --max-rows N      stop after this many rows of the result
                       `mcp` starts with 30s, 10GB and 4GB of memory for each query; `none` lifts a limit
+  --show N          for `why`: how many rows to show of each total (default: 20)
+  --json            for `why`: print one JSON object
   --json-errors     print a mistake as JSON, with its place and a suggested fix
   --no-check        skip checking keys, references and missing values
   --user.NAME VALUE say who is asking, for a schema with `asking user { … }` and rules about which rows they see
   --NAME VALUE      set the parameter NAME; min_total can be written --min-total";
 
 fn usage(m: impl std::fmt::Display) -> Error {
-    Error::Data(format!("{m}; run `rustle --help` for the options"))
+    Error::Usage(format!("{m}; run `rustle --help` for the options"))
 }
 
 /// Joins and grouping allocate a lot from several threads at once, which the system's allocator is slow at.
@@ -115,12 +120,14 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
         print!("{GUIDE}");
         return Ok(());
     }
-    if !matches!(command.as_str(), "run" | "check" | "explain" | "init" | "mcp" | "metrics") {
+    if !matches!(command.as_str(), "run" | "check" | "explain" | "init" | "mcp" | "metrics" | "why") {
         return Err(usage(format!("unknown command `{command}`")).into());
     }
     let (mut query, mut schema, mut data): (Option<PathBuf>, Option<PathBuf>, Vec<PathBuf>) = (None, None, vec![]);
     let (mut options, mut check) = (Options::default(), true);
     let (mut params, mut asking) = (HashMap::new(), HashMap::new());
+    let why = command == "why";
+    let (mut field, mut at, mut show, mut as_json) = (None, vec![], 20, false);
     if command == "mcp" {
         options.memory = Some(4 << 30);
         options.limits.time = Some(Duration::from_secs(30));
@@ -128,6 +135,14 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     }
     while let Some(a) = args.next() {
         let Some(name) = a.strip_prefix("--") else {
+            if why && query.is_some() {
+                if let Some((n, v)) = a.split_once('=') {
+                    at.push((n.to_string(), v.to_string()));
+                } else if field.replace(a).is_some() {
+                    return Err(usage("ask about one field at a time").into());
+                }
+                continue;
+            }
             if query.replace(a.into()).is_some() {
                 return Err(usage("give one query file").into());
             }
@@ -135,6 +150,10 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
         };
         if name == "json-errors" {
             continue; // `main` prints them
+        }
+        if why && name == "json" {
+            as_json = true;
+            continue;
         }
         if name == "no-check" {
             check = false;
@@ -158,6 +177,7 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
                 let n = v.parse().ok().filter(|n| *n > 0);
                 options.threads = Some(n.ok_or_else(|| usage("`--threads` needs a number above zero"))?);
             }
+            "show" if why => show = v.parse().map_err(|_| usage("`--show` needs a whole number"))?,
             who if who.contains('.') => {
                 asking.insert(name.replace('-', "_"), v);
             }
@@ -215,6 +235,15 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     db.check = check;
     db.asking = asking;
     watch(&db);
+    if why {
+        let answer = db.why(&checked, &params, field.as_deref(), &at, show).await?;
+        if as_json {
+            println!("{}", answer.json());
+        } else {
+            println!("{answer}");
+        }
+        return Ok(());
+    }
     let plan = db.plan(&checked, &params).await?;
     if command == "explain" {
         print!("{}", db.explain(plan).await?);

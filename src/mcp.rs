@@ -104,7 +104,36 @@ fn tools() -> Vec<Tool> {
             "Checks and runs a query. Gives the first rows as JSON; `more` says whether there are others.",
             json!({ "query": query, "params": params, "limit": limit }),
         ),
+        tool(
+            "why",
+            "Shows the rows behind one number in a query's result: each total it is made of, how many rows that looked \
+             at, and the rows that gave it most. Use it to check a surprising number or to say where one comes from.",
+            json!({
+                "query": query, "params": params, "limit": limit,
+                "field": {
+                    "type": "string",
+                    "description": "The field with the number, such as \"sales\", or \"months.sales\" inside a nested \
+                                    result. Can be left out if only one field is worked out from other rows."
+                },
+                "at": {
+                    "type": "object",
+                    "description": "Which row of the result, as values of its fields, such as {\"month\": \"2026-01-01\"}. \
+                                    Can be left out if the result has one row.",
+                    "additionalProperties": { "type": ["string", "number", "boolean", "null"] }
+                }
+            }),
+        ),
     ]
+}
+
+/// The values in an object, by name, as text.
+fn values(args: &JsonObject, name: &str) -> Result<Vec<(String, String)>> {
+    let text = |v: &Value| if let Value::String(s) = v { s.clone() } else { v.to_string() };
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::Object(given)) => Ok(given.iter().map(|(n, v)| (n.clone(), text(v))).collect()),
+        Some(_) => Err(Error::Usage(format!("`{name}` must be an object"))),
+    }
 }
 
 impl Shared {
@@ -114,7 +143,7 @@ impl Shared {
             "schema" => return Ok(self.schema.clone()),
             _ => {}
         }
-        let wrong = |m: &str| Box::<Problem>::from(Error::Data(m.into()));
+        let wrong = |m: &str| Box::<Problem>::from(Error::Usage(m.into()));
         let query = args.get("query").and_then(Value::as_str).ok_or_else(|| wrong("`query` must be text"))?;
         if query.len() > LONGEST_QUERY {
             return Err(wrong("this query is too long"));
@@ -124,20 +153,7 @@ impl Shared {
         if tool == "check" {
             return Ok(json!({ "ok": true, "type": ty }).to_string());
         }
-        let mut params = HashMap::new();
-        match args.get("params") {
-            None | Some(Value::Null) => {}
-            Some(Value::Object(given)) => {
-                for (n, v) in given {
-                    match v {
-                        Value::Null => continue,
-                        Value::String(s) => params.insert(n.clone(), s.clone()),
-                        v => params.insert(n.clone(), v.to_string()),
-                    };
-                }
-            }
-            Some(_) => return Err(wrong("`params` must be an object")),
-        }
+        let params: HashMap<_, _> = values(args, "params")?.into_iter().filter(|p| p.1 != "null").collect();
         let limit = match args.get("limit") {
             None | Some(Value::Null) => ROWS,
             Some(n) => match n.as_u64() {
@@ -147,6 +163,16 @@ impl Shared {
         };
         // The limits start again for each query.
         let db = self.db.again()?;
+        if tool == "why" {
+            let field = args.get("field").filter(|f| !f.is_null());
+            let field = field.map(|f| f.as_str().ok_or_else(|| wrong("`field` must be text"))).transpose()?;
+            // In a result, a value that is missing is `null`.
+            let none = |(n, v): (String, String)| (n, if v == "null" { "none".into() } else { v });
+            let at: Vec<_> = values(args, "at")?.into_iter().map(none).collect();
+            let mut why = db.why(&checked, &params, field, &at, limit).await?;
+            why.shorten(BYTES);
+            return Ok(why.json());
+        }
         let plan = db.plan(&checked, &params).await?;
         if tool == "explain" {
             return Ok(db.explain(plan).await?);

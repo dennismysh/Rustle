@@ -12,6 +12,7 @@ pub mod plan;
 pub mod problem;
 pub mod store;
 pub mod syntax;
+pub mod why;
 
 use check::{Checked, Schema, Ty};
 use core::Core;
@@ -24,6 +25,7 @@ use syntax::ast::Lit;
 
 pub use exec::{Limits, Options};
 pub use problem::{Problem, Program};
+pub use why::Why;
 
 /// A short guide to the language, for people and for AI assistants.
 pub const GUIDE: &str = include_str!("../docs/guide.md");
@@ -81,6 +83,12 @@ impl Database {
 
     /// Plans a query, opening the tables it needs. Parameters are given as text.
     pub async fn plan(&self, q: &Checked, params: &HashMap<String, String>) -> Result<LogicalPlan> {
+        let given = self.given(q, params)?;
+        self.engine.budget.keep(self.planned(q, &given, (&q.main, &q.ty, &[]), self.check)).await
+    }
+
+    /// Values for everything a query leaves open.
+    fn given(&self, q: &Checked, params: &HashMap<String, String>) -> Result<HashMap<String, Core>> {
         let mut given = self.who(q)?;
         for (n, ty, default) in &q.params {
             match (params.get(n), default) {
@@ -88,14 +96,14 @@ impl Database {
                 (None, Some(c)) => given.insert(n.clone(), c.clone()),
                 (None, None) if matches!(ty, Ty::Option(_)) => given.insert(n.clone(), Core::None),
                 (None, None) => {
-                    return Err(Error::Data(format!("the parameter `{n}` needs a value")));
+                    return Err(Error::Usage(format!("the parameter `{n}` needs a value")));
                 }
             };
         }
         if let Some(n) = params.keys().find(|n| !q.params.iter().any(|p| p.0 == **n)) {
-            return Err(Error::Data(format!("this query has no parameter `{n}`")));
+            return Err(Error::Usage(format!("this query has no parameter `{n}`")));
         }
-        self.engine.budget.keep(self.planned(q, &given)).await
+        Ok(given)
     }
 
     /// The values that say who is asking, as the schema wants them.
@@ -107,25 +115,32 @@ impl Database {
                 None if matches!(ty, Ty::Option(_)) => Core::None,
                 None => {
                     let m = format!("the schema has to know who is asking: give `{n}` a value, as in `--{n} VALUE`");
-                    return Err(Error::Data(m));
+                    return Err(Error::Usage(m));
                 }
             };
             given.insert(n.clone(), v);
         }
         if let Some(n) = self.asking.keys().find(|n| !given.contains_key(*n)) {
-            return Err(Error::Data(format!("the schema doesn't ask for `{n}`")));
+            return Err(Error::Usage(format!("the schema doesn't ask for `{n}`")));
         }
         Ok(given)
     }
 
-    async fn planned(&self, q: &Checked, given: &HashMap<String, Core>) -> Result<LogicalPlan> {
+    /// Plans `main` with the tables of `q`: a query, its type, and where in its rows the fields to give are.
+    async fn planned(
+        &self,
+        q: &Checked,
+        given: &HashMap<String, Core>,
+        (main, ty, inner): (&Core, &Ty, &[String]),
+        check: bool,
+    ) -> Result<LogicalPlan> {
         let mut store = store::Store::new(self.places.clone(), self.engine.budget.clone());
         // Tables as they are stored, and what the rules leave of them. A query only ever gets the second.
         let (mut open, mut seen) = (HashMap::new(), HashMap::new());
         loop {
-            match plan::plan(&q.schema, &seen, given, &q.main, &q.ty) {
+            match plan::plan(&q.schema, &seen, given, main, ty, inner) {
                 Ok(p) => {
-                    if self.check {
+                    if check {
                         store.check_references(&self.engine, &q.schema, &open).await?;
                     }
                     return Ok(p);
@@ -137,7 +152,7 @@ impl Database {
                             Ok(s) => break s,
                             Err(plan::Failure::Error(e)) => return Err(e),
                             Err(plan::Failure::Open(raw)) => {
-                                let s = store.open(&self.engine, &q.schema, &raw, self.check).await?;
+                                let s = store.open(&self.engine, &q.schema, &raw, check).await?;
                                 open.insert(raw, s);
                             }
                         }
@@ -200,7 +215,7 @@ pub fn write_json(b: &RecordBatch, out: &mut impl std::io::Write) -> Result<()> 
 
 fn parameter(schema: &Schema, name: &str, ty: &Ty, text: &str) -> Result<Core> {
     use syntax::literal::*;
-    let bad = || Error::Data(format!("the parameter `{name}` must be a `{ty}`, not `{text}`"));
+    let bad = || Error::Usage(format!("the parameter `{name}` must be a `{ty}`, not `{text}`"));
     let int = || text.parse::<i64>().ok().filter(|n| n.to_string() == text);
     let l = match ty {
         Ty::Option(t) => return Ok(Core::Some(parameter(schema, name, t, text)?.into())),

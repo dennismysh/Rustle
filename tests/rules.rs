@@ -97,6 +97,16 @@ async fn every_way_to_reach_a_row_follows_the_rule() {
     }
 }
 
+#[tokio::test]
+async fn why_shows_only_what_can_be_seen() {
+    let q = Program::new(&format!("{TABLES}{REGION}"), "{ n: notes | count }").compile_guarded().unwrap();
+    let mut db = Database::open(data("why"), Options::default()).unwrap();
+    db.asking = HashMap::from([("user.region".into(), "E".into())]);
+    let w = db.why(&q, &HashMap::new(), None, &[], 100).await.unwrap();
+    assert_eq!((w.value.as_str(), w.parts[0].rows.len()), ("2", 2), "{w}");
+    assert!(w.parts[0].rows[0].contains("\"checked\":null"), "{w}");
+}
+
 /// A sum over rows that are hidden would overflow, and saying so would give them away.
 #[tokio::test]
 async fn an_error_does_not_give_hidden_rows_away() {

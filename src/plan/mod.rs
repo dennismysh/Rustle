@@ -185,13 +185,15 @@ impl<'a> Planner<'a> {
     }
 }
 
-/// Plans a whole query. The output has a column per field, or one called `value`.
+/// Plans a whole query. The output has a column per field, or one called `value`. With `inner`, the
+/// fields are those of a record inside each row.
 pub fn plan(
     schema: &Schema,
     sources: &HashMap<String, Source>,
     params: &HashMap<String, Core>,
     main: &Core,
     ty: &Ty,
+    inner: &[String],
 ) -> R<LogicalPlan> {
     let mut p = Planner::new(schema, sources, params)?;
     let (row, order) = if matches!(ty, Ty::Coll(_)) {
@@ -204,6 +206,8 @@ pub fn plan(
     } else {
         (p.ev(main)?, None)
     };
+    let row =
+        inner.iter().try_fold(row, |r, f| r.field(f).cloned().ok_or_else(|| Error::Engine(format!("no `{f}`"))))?;
     let mut cols = vec![];
     match &row {
         Val::Rec(fs) => {

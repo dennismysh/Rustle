@@ -97,6 +97,28 @@ It only measures whole rows of its table, each once. After a `flatten` that repe
 and so is a bare `revenue` beside other fields, which would be the same total in every row. The text in quotes is
 optional. `rustle metrics --schema FILE` lists them, and an AI assistant is told to use them.
 
+## See where a number comes from
+
+```
+$ rustle why months.rustle sales month=2025-12-01 --schema shop.rustle
+`sales` is 20.00, in the row with month: "2025-12-01", orders: 6
+
+`sum` looked at 2 rows and gave 20.00:
+{"id":17,"customer":9,"placed":"2025-12-11","status":"Paid","value":20.00}
+{"id":13,"customer":null,"placed":"2025-12-30","status":"Paid","value":0.00}
+```
+
+Name the field, then enough values to pick one row of the result. Leave out what isn't needed: a result with one number
+or one row speaks for itself, and an error lists the choices. A field inside a nested result has dots, as in
+`why customers.rustle months.sales id=4 months.month=2025-12-01`. `none` stands for a missing value.
+
+- **It shows the rows that the total really counted,** after every filter, reference and [rule](#decide-who-sees-which-rows).
+  `value` is what a row gave the total. The rows that mattered most come first: the largest for a `sum`, the winner for `max`.
+- **A number can have several parts.** `divide(revenue, orders | count, 2)` shows the rows of the sum and of the count.
+- `--show 100` shows more than 20 rows of each, and `--json` prints one JSON object.
+
+It can't look through `distinct`, `union`, `minus` and `intersect` yet, nor at a running total. It says so.
+
 ## Decide who sees which rows
 
 ```
@@ -165,7 +187,8 @@ clients take a configuration like this:
 }
 ```
 
-The assistant gets five tools: `guide` (how to write Rustle), `schema`, `check`, `explain` and `run`. Without `--schema`,
+The assistant gets six tools: `guide` (how to write Rustle), `schema`, `check`, `explain`, `run` and `why`, which gives
+the [rows behind a number](#see-where-a-number-comes-from). Without `--schema`,
 the server drafts one when it starts. It only reads, only from the tables in the schema, and gives at most 1,000 rows at
 a time. Each query has [limits](#limit-what-a-run-may-use). Rows that the assistant reads go to whoever runs its model, so leave out
 of the schema what it shouldn't see, or hide some rows with [rules](#decide-who-sees-which-rows). The assistant can't change
@@ -196,6 +219,7 @@ values and layout. Where two repairs would mean different things, it offers neit
 | `src/plan` | Core to a DataFusion plan. Nested queries become grouped joins |
 | `src/exec` | Checked arithmetic, grouping and joining in one step, `expand`, and running within a memory limit |
 | `src/problem.rs` | Errors as data, and finding a repair that works |
+| `src/why.rs` | The rows behind a number, by rewriting the checked query to carry them along |
 | `src/mcp.rs` | The server for AI assistants |
 | `src/store` | Opening files and database tables, checking the data, and drafting schemas |
 
@@ -230,6 +254,7 @@ python3 tests/differential/random_queries.py    # random queries against the sim
 python3 tests/differential/draft.py             # reads tables back through schemas from `rustle init`
 python3 tests/differential/expand.py            # recursion on random graphs, some with cycles
 python3 tests/differential/metrics.py           # metrics against their definitions written out
+python3 tests/differential/why.py               # the rows behind a number against the simulator
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables

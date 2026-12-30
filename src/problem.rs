@@ -159,6 +159,7 @@ impl Problem {
             Error::Type(..) => "type",
             Error::Unsupported(_) => "unsupported",
             Error::Data(_) => "data",
+            Error::Usage(_) => "usage",
             Error::Overflow(_) => "overflow",
             Error::Limit(_) => "limit",
             Error::Engine(_) => "engine",
@@ -213,7 +214,12 @@ fn position(e: &Error) -> Option<Pos> {
 fn message(e: &Error) -> &str {
     match e {
         Error::Parse(_, m) | Error::Type(_, m) => m,
-        Error::Unsupported(m) | Error::Data(m) | Error::Overflow(m) | Error::Limit(m) | Error::Engine(m) => m,
+        Error::Unsupported(m)
+        | Error::Data(m)
+        | Error::Usage(m)
+        | Error::Overflow(m)
+        | Error::Limit(m)
+        | Error::Engine(m) => m,
     }
 }
 

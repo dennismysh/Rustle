@@ -17,6 +17,8 @@ pub enum Error {
     Unsupported(String),
     /// The data doesn't match the schema.
     Data(String),
+    /// What was asked for beside the query, such as a parameter or an option, is missing or wrong.
+    Usage(String),
     /// A whole number or decimal left its range.
     Overflow(String),
     /// A limit on the run was passed.
@@ -35,6 +37,7 @@ impl fmt::Display for Error {
             Error::Type(p, m) => write!(f, "type error at {}:{}: {m}", p.line, p.col),
             Error::Unsupported(m) => write!(f, "not supported yet: {m}"),
             Error::Data(m) => write!(f, "bad data: {m}"),
+            Error::Usage(m) => write!(f, "{m}"),
             Error::Overflow(m) => write!(f, "overflow: {m}"),
             Error::Limit(m) => write!(f, "stopped: {m}"),
             Error::Engine(m) => write!(f, "engine error: {m}"),

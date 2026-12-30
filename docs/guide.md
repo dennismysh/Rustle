@@ -122,6 +122,12 @@ A schema can hide rows, as in `orders visible where region == user.region`. Ever
 don't repeat it. Totals then count only what can be seen. `user`, or whichever name follows `asking` in the schema, holds
 what is known about who is asking, and a query can read it: `orders | where region == user.region`.
 
+## Where a number comes from
+
+`rustle why QUERY.rustle sales month=2026-01-01` shows the rows behind one number of the result, and what each gave it.
+For an assistant it is the tool `why`. It needs a result whose rows can be told apart, so keep a key such as `id` in the
+last `select`.
+
 ## Missing values
 
 There is no NULL. A value that may be missing has a type ending in `?`, and is `none` or `some(x)`.
