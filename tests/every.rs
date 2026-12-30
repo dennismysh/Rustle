@@ -45,10 +45,10 @@ async fn days_without_orders_are_zero() {
 async fn every_day_of_every_shop() {
     let q = "(shops as s | flatten every 1.day from s.opened to s.closed as d) as r
         | select { r.name, day: r.d.start, n: r.orders | where placed == r.d.start | count } | sort name, day";
-    let want = r#"{"day":"2026-01-30","n":1,"name":"Oslo"}
-{"day":"2026-01-31","n":0,"name":"Oslo"}
-{"day":"2026-02-01","n":1,"name":"Oslo"}
-{"day":"2026-02-02","n":0,"name":"Oslo"}
+    let want = r#"{"name":"Oslo","day":"2026-01-30","n":1}
+{"name":"Oslo","day":"2026-01-31","n":0}
+{"name":"Oslo","day":"2026-02-01","n":1}
+{"name":"Oslo","day":"2026-02-02","n":0}
 "#;
     assert_eq!(run("grid", q).await.unwrap(), want);
 }

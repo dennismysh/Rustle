@@ -1,4 +1,5 @@
 //! Running plans on DataFusion, including what to do when memory runs out.
+pub mod arrange;
 mod budget;
 mod checked;
 #[cfg(not(target_family = "wasm"))]

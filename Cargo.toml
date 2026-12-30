@@ -34,6 +34,8 @@ mimalloc = "0.1"
 sqlparser = { version = "0.63", features = ["visitor"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "mysql", "mysql-rsa", "sqlite"] }
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
+terminal_size = "0.4.4"
+unicode-width = "0.2.3"
 
 # For the playground, where size counts: people download it.
 [profile.web]

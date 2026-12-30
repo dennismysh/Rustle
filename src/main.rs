@@ -1,17 +1,19 @@
 use rustle_lang::check::Checked;
 use rustle_lang::error::{Error, Result};
+use rustle_lang::output::{Format, Room};
 use rustle_lang::sql::{self, Flavour};
 use rustle_lang::types::Language;
-use rustle_lang::{Database, GUIDE, Limits, Model, Options, Problem, Program, lsp, mcp, syntax, write_json};
+use rustle_lang::{Database, GUIDE, Limits, Model, Options, Problem, Program, lsp, mcp, syntax};
 use std::collections::HashMap;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 const HELP: &str = "\
 Rustle: a typed relational query language
 
-  rustle run QUERY.rustle [options]      run a query, printing one JSON object per row
+  rustle run QUERY.rustle [options]      run a query: a table in a terminal, and otherwise one JSON object per row
   rustle check QUERY.rustle [options]    print the type of the result without reading data
   rustle explain QUERY.rustle [options]  print the plan DataFusion would run
   rustle why QUERY.rustle [FIELD] [NAME=VALUE ...] [options]
@@ -46,7 +48,10 @@ Rustle: a typed relational query language
   --max-read SIZE   stop before reading more than this, such as 10GB
   --max-rows N      stop after this many rows of the result
                       `mcp` starts with 30s, 10GB and 4GB of memory for each query; `none` lifts a limit
-  --show N          for `why`: how many rows to show of each total (default: 20)
+  --format FORMAT   for `run`: table, json, csv or parquet
+  --out FILE        for `run`: write the result to a file; its ending says the format, as in sales.csv
+  --show N          for `run`: how many rows of a table to show, or `all` (default: 100)
+                    for `why`: how many rows to show of each total (default: 20)
   --json            for `why`: print one JSON object
   --model COMMAND   for `ask`: what asks the model; it gets a question, a row and the JSON Schema of the answer as JSON
                     on standard input, and prints the answer as JSON
@@ -123,6 +128,7 @@ fn watch(db: &Database) {
 }
 
 fn fail(p: &Problem) -> ! {
+    clean();
     if std::env::args().any(|a| a == "--json-errors") {
         eprintln!("{}", p.json());
     } else {
@@ -306,6 +312,7 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     let (mut params, mut asking) = (HashMap::new(), HashMap::new());
     let (why, ask) = (command == "why", command == "ask");
     let (mut table, mut model, mut at_most, mut at_once) = (None, None, None, 4);
+    let (run, mut format, mut out, mut rows) = (command == "run", None, None, None);
     let (mut field, mut at, mut show, mut as_json) = (None, vec![], 20, false);
     if command == "types" {
         let to = |name: &str, v: &str| match (name, Language::named(v)) {
@@ -389,6 +396,9 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
                 at_once = n.ok_or_else(|| usage("`--at-once` needs a number above zero"))?;
             }
             "show" if why => show = v.parse().map_err(|_| usage("`--show` needs a whole number"))?,
+            "format" if run => format = Some(v),
+            "out" if run => out = Some(v),
+            "show" if run => rows = Some(v),
             who if who.contains('.') => {
                 asking.insert(name.replace('-', "_"), v);
             }
@@ -469,14 +479,110 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
         }
         return Ok(());
     }
-    let plan = db.plan(&checked, &params).await?;
-    if command == "explain" {
-        print!("{}", db.explain(plan).await?);
-        return Ok(());
+    // A query may have a parameter by one of these names, and then that's what is meant.
+    for (name, v) in [("format", &mut format), ("out", &mut out), ("show", &mut rows)] {
+        if checked.params.iter().any(|p| p.0 == name) {
+            params.extend(v.take().map(|v| (name.to_string(), v)));
+        }
     }
-    let mut out = BufWriter::new(std::io::stdout().lock());
-    db.run(plan, |b| write_json(&b, &mut out)).await?;
-    Ok(out.flush().map_err(|e| Error::Engine(e.to_string()))?)
+    if run {
+        let show = match rows.as_deref() {
+            Some("all") => None,
+            Some(n) => Some(n.parse().map_err(|_| usage("`--show` needs a whole number, or `all`"))?),
+            None if out.is_none() => Some(100),
+            None => None,
+        };
+        let format = match (format, &out) {
+            (Some(f), _) => Some(
+                Format::named(&f)
+                    .ok_or_else(|| usage(format!("`--format` takes table, json, csv or parquet, not `{f}`")))?,
+            ),
+            (None, Some(f)) => Some(Format::of(Path::new(f)).ok_or_else(|| {
+                usage(format!("which format is `{f}`? End its name in .csv, .parquet or .json, or give `--format`"))
+            })?),
+            (None, None) => None,
+        };
+        return Ok(write(&db, &checked, &params, format, out.map(PathBuf::from), show).await?);
+    }
+    let plan = db.plan(&checked, &params).await?;
+    print!("{}", db.explain(plan).await?);
+    Ok(())
+}
+
+/// A file that isn't whole yet, to remove if the program ends early.
+static UNFINISHED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn clean() {
+    if let Some(p) = UNFINISHED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        std::fs::remove_file(p).ok();
+    }
+}
+
+/// Standard output, for a program that may stop reading, as `head` does. There is nothing left to do then.
+struct Screen(std::io::Stdout);
+
+impl Screen {
+    fn heard<T>(r: std::io::Result<T>) -> std::io::Result<T> {
+        if r.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
+            std::process::exit(0);
+        }
+        r
+    }
+}
+
+impl std::io::Write for Screen {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        Screen::heard(self.0.write(b))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Screen::heard(self.0.flush())
+    }
+}
+
+/// Runs a query and writes what it gives, to a file or to standard output.
+async fn write(
+    db: &Database,
+    q: &Checked,
+    params: &HashMap<String, String>,
+    format: Option<Format>,
+    file: Option<PathBuf>,
+    show: Option<usize>,
+) -> Result<()> {
+    let terminal = file.is_none() && std::io::stdout().is_terminal();
+    let format = format.unwrap_or(if terminal { Format::Table } else { Format::Json });
+    format.holds(&q.schema, &q.ty)?;
+    if terminal && format == Format::Parquet {
+        return Err(usage("Parquet isn't for reading in a terminal; give a file with `--out`"));
+    }
+    let width = terminal.then(|| terminal_size::terminal_size().map(|(w, _)| w.0 as usize)).flatten();
+    let room = Room { rows: show, width };
+    let Some(file) = file else {
+        let out = BufWriter::new(Screen(std::io::stdout()));
+        return db.write(q, params, format, out, room).await.map(drop);
+    };
+    let wrong = |e: std::io::Error| Error::Data(format!("can't write {}: {e}", file.display()));
+    // A link stays one, and what it leads to is written.
+    let to = file.canonicalize().unwrap_or(file.clone());
+    if let Some(t) = db.stored(&q.schema, &to) {
+        return Err(Error::Usage(format!("{} holds the table `{t}`; write to another file", file.display())));
+    }
+    let old = std::fs::metadata(&to).ok();
+    if old.as_ref().is_some_and(|m| !m.is_file()) {
+        let out = std::fs::OpenOptions::new().write(true).open(&to).map_err(wrong)?;
+        return db.write(q, params, format, BufWriter::new(out), room).await.map(drop);
+    }
+    // Under another name until it is whole, so a query that fails halfway doesn't leave half a file, or replace one.
+    let name = to.file_name().ok_or_else(|| usage("`--out` needs the name of a file"))?;
+    let part = to.with_file_name(format!("{}.{}.part", name.to_string_lossy(), std::process::id()));
+    let out = std::fs::File::create(&part).map_err(wrong)?;
+    *UNFINISHED.lock().unwrap() = Some(part.clone());
+    drop(db.write(q, params, format, BufWriter::new(out), room).await?);
+    if let Some(m) = old {
+        std::fs::set_permissions(&part, m.permissions()).ok();
+    }
+    std::fs::rename(&part, &to).map_err(wrong)?;
+    UNFINISHED.lock().unwrap().take();
+    Ok(())
 }
 
 fn main() {
@@ -489,6 +595,9 @@ fn main() {
     match result {
         Ok(Ok(())) => {}
         Ok(Err(e)) => fail(&e),
-        Err(_) => std::process::exit(2),
+        Err(_) => {
+            clean();
+            std::process::exit(2)
+        }
     }
 }
