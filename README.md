@@ -631,6 +631,9 @@ values and layout. Where two repairs would mean different things, it offers neit
   outer rows are few, they are read first, and only rows with their keys after that (`keys.rs`).
 - **No thread waits long for another.** Large Parquet files are read in parts that get smaller towards the end, and
   whichever thread is free takes the next one (`share.rs`).
+- **A file is checked once.** The first query that uses a file checks its keys, references and required values, and later
+  ones trust that until the file changes in size, time or place on the disk (`passed.rs`). What passed is kept in
+  `~/.cache/rustle/checked`, as hashes; delete that folder to check everything again. Databases are checked every time.
 - **`--memory` is a limit, not a wish.** Joins start in memory. If they don't fit, the query starts again with joins
   that sort on disk, then once more in fewer parts at a time.
 
