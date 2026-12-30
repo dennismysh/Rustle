@@ -60,8 +60,8 @@ def write_database(folder, data, columns):
     name, strict = f'test_{os.path.basename(folder)}', os.path.basename(folder)[-1] in '02468'
     mysql, pg = to.startswith('mysql'), to.startswith('postgres')
     q = '`' if mysql else '"'
-    types = dict(placed='date', price='decimal(12, 2)', amount='decimal(12, 2)' if strict or mysql else 'numeric')
-    kind = lambda c: types.get(c) or ('bigint' if c in ('order', 'customer', 'line', 'qty', 'id', 'manager', 'mentor') else 'varchar(40)')
+    types = dict(placed='date', day='date', a='date', b='date', at='timestamptz', c='timestamptz', d='timestamptz', price='decimal(12, 2)', amount='decimal(12, 2)' if strict or mysql else 'numeric')
+    kind = lambda c: types.get(c) or ('bigint' if c in ('order', 'customer', 'line', 'qty', 'id', 'manager', 'mentor', 'k') else 'varchar(40)')
     value = lambda x: 'NULL' if x is None else str(x) if isinstance(x, (int, D)) else f"'{x}'"
     keys = dict(order_items='order line'.split(), products=['sku'])
     points = dict(orders=dict(customer='customers'), order_items=dict(order='orders', product='products'), payments=dict(order='orders'))
@@ -95,9 +95,10 @@ def write_database(folder, data, columns):
 def write_parquet(folder, data, columns):
     """Many tiny row groups, so that queries cross from one to the next all the time."""
     import pyarrow as pa, pyarrow.parquet as pq
-    types = dict(placed=pa.date32(), price=pa.decimal128(12, 2), amount=pa.decimal128(12, 2))
+    INSTANT = pa.timestamp('us', 'UTC')
+    types = dict(placed=pa.date32(), day=pa.date32(), a=pa.date32(), b=pa.date32(), at=INSTANT, c=INSTANT, d=INSTANT, price=pa.decimal128(12, 2), amount=pa.decimal128(12, 2))
     for t, rows in data.items():
-        kind = lambda c: types.get(c) or (pa.int64() if c in ('order', 'customer', 'line', 'qty', 'id', 'manager', 'mentor') else pa.string())
+        kind = lambda c: types.get(c) or (pa.int64() if c in ('order', 'customer', 'line', 'qty', 'id', 'manager', 'mentor', 'k') else pa.string())
         cols = {c: pa.array([x[c] for x in rows], kind(c)) for c in columns[t].split()}
         pq.write_table(pa.table(cols), f'{folder}/{t}.parquet', row_group_size=7)
 

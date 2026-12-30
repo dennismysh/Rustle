@@ -521,7 +521,7 @@ impl fmt::Debug for Groups {
 }
 
 /// Reads all rows of a plan, keeping its partitions apart.
-async fn read_all(plan: &Plan, mem: &MemoryReservation, ctx: &Arc<TaskContext>) -> Result<Vec<Vec<RecordBatch>>> {
+pub async fn read_all(plan: &Plan, mem: &MemoryReservation, ctx: &Arc<TaskContext>) -> Result<Vec<Vec<RecordBatch>>> {
     let mut tasks = JoinSet::new();
     for p in 0..plan.output_partitioning().partition_count() {
         let rows = plan.execute(p, ctx.clone())?;

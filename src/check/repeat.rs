@@ -131,6 +131,7 @@ impl<'a> Finder<'a> {
                     _ => (self.source(none).plus(some.0), None),
                 };
             }
+            Core::Every(_, _, a, b) => self.source(a).times(self.source(b)),
             Core::If(_, a, b) => self.source(a).plus(self.source(b)),
             Core::CaseEnum(_, arms) => arms.iter().fold(Fixed, |s, a| s.plus(self.source(&a.1))),
             Core::Bin(Op::Add | Op::Sub, a, b) => self.source(a).plus(self.source(b)),

@@ -2,6 +2,7 @@
 mod budget;
 mod checked;
 mod codes;
+pub mod every;
 mod expand;
 pub mod functions;
 mod group;
@@ -12,6 +13,7 @@ mod same;
 mod texts;
 pub mod total;
 pub mod vector;
+mod within;
 
 pub use budget::{Budget, Limits};
 pub use checked::Checked;
@@ -123,6 +125,7 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
     let mut rules = PhysicalOptimizer::new().rules;
     if mode == Mode::Hash {
         rules.insert(1, Arc::new(group::UseGroupExec { eager: o.eager }));
+        rules.insert(2, Arc::new(within::UseWithinExec));
         rules.push(Arc::new(codes::UseCodes { files: env.cache_manager.get_file_metadata_cache(), eager: o.eager }));
     }
     Ok(SessionStateBuilder::new()
@@ -283,6 +286,42 @@ mod tests {
     use super::*;
     use crate::{Database, compile, write_json};
     use std::fmt::Write;
+
+    /// `WithinExec` against DataFusion comparing everything, where ranges overlap, hold each other, and end early.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ranges_agree_with_datafusion() {
+        let mut rows = String::from("id,x,low,high\n");
+        for i in 0..900i64 {
+            let r = (group::mix(i) >> 1) as i64;
+            let some = |x: i64| if (r + x) % 11 == 0 { String::new() } else { x.to_string() };
+            let low = r / 1000 % 300;
+            writeln!(rows, "{i},{},{},{}", some(r % 300), some(low), some(low + r / 7 % 40 - 5)).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("rustle-{}-within", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t.csv"), rows).unwrap();
+        let mut db = Database::open(&dir, Options { threads: Some(4), ..Options::default() }).unwrap();
+        db.check = false;
+        let ranges = "(t | flatten low as a | flatten high as b | select { id, a, b }) as r";
+        for (low, high, more) in [(">=", "<", ""), (">", "<=", ""), (">=", "<=", " && id != r.id"), (">", "<", "")] {
+            let inner = format!("t | flatten x as v | where v {low} r.a && v {high} r.b{more}");
+            let q = format!(
+                "table t {{ key id: Int  x: Int?  low: Int?  high: Int? }}\n{ranges} | flatten ({inner} | select {{ i: id }}) as o | select {{ r.id, o.i }}"
+            );
+            let plan = db.plan(&compile(&q).unwrap(), &Default::default()).await.unwrap();
+            assert!(db.explain(plan.clone()).await.unwrap().contains("WithinExec"), "{q}");
+            let mut answers = vec![];
+            for mode in [Mode::Hash, Mode::Sort] {
+                let mut out = vec![];
+                let r = db.engine.attempt(&plan, mode, &mut false, &mut |b| write_json(&b, &mut out)).await;
+                assert!(r.is_ok(), "{q}: {mode:?}");
+                let mut lines: Vec<String> = String::from_utf8(out).unwrap().lines().map(String::from).collect();
+                lines.sort_unstable();
+                answers.push(lines);
+            }
+            assert!(answers[0].len() > 10_000 && answers[0] == answers[1], "{q}");
+        }
+    }
 
     /// `GroupExec` against DataFusion's own grouping and joins, on enough rows for threads to share its table and
     /// for keys of every kind: in order, shuffled, far apart, below zero, missing, and short and long texts.

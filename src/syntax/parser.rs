@@ -569,6 +569,34 @@ impl Parser {
                     self.need("else")?;
                     ExprKind::If(c.into(), a.into(), self.or()?.into())
                 }
+                "every" if self.tok().kind == Kind::Num => {
+                    let n = self.next();
+                    let Some(count) = n.text.parse().ok().filter(|n| *n > 0) else {
+                        return Err(Error::Parse(
+                            n.pos,
+                            "`every` needs a whole number above zero, as in `7.days`".into(),
+                        ));
+                    };
+                    self.need(".")?;
+                    let (at, unit) = (self.pos(), self.ident()?);
+                    let unit = match unit.strip_suffix('s').unwrap_or(&unit) {
+                        "minute" => Unit::Minute,
+                        "hour" => Unit::Hour,
+                        "day" => Unit::Day,
+                        "week" => Unit::Week,
+                        "month" => Unit::Month,
+                        "year" => Unit::Year,
+                        _ => {
+                            let m =
+                                format!("`every` counts minutes, hours, days, weeks, months or years, not `{unit}`");
+                            return Err(Error::Parse(at, m));
+                        }
+                    };
+                    self.need("from")?;
+                    let from = self.or()?;
+                    self.need("to")?;
+                    ExprKind::Every(count, unit, from.into(), self.or()?.into())
+                }
                 "match" => {
                     let e = self.or()?;
                     self.need("{")?;

@@ -300,7 +300,8 @@ const FUNCTIONS: [&str; 12] = [
 const TYPES: [&str; 9] = ["Vector", "Json", "Id", "Int", "Decimal", "Text", "Bool", "Date", "Instant"];
 
 /// Words from SQL and other languages, and what Rustle calls them.
-const WORDS: [(&str, &str); 31] = [
+const WORDS: [(&str, &str); 32] = [
+    ("generate_series", "every"),
     ("cosine_distance", "near"),
     ("embedding", "Vector"),
     ("jsonb", "Json"),
