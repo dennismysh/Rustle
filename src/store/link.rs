@@ -40,7 +40,7 @@ macro_rules! rows {
     }};
 }
 
-/// Postgres and MySQL send what the query casts to: a 64-bit number, or text.
+/// Postgres and MySQL send what the query casts to: a whole number, or text.
 macro_rules! typed_cell {
     ($row:ty, $int:expr) => {
         |row: &$row, i: usize| -> std::result::Result<Cell, sqlx::Error> {
@@ -113,6 +113,14 @@ impl Link {
         })
     }
 
+    /// Runs a statement that only Postgres needs: after a failure it answers nothing until the transaction goes back.
+    pub async fn postgres(&mut self, sql: &'static str) -> std::result::Result<(), Fault> {
+        if let Link::Postgres(c) = self {
+            sqlx::raw_sql(sql).execute(c).await?;
+        }
+        Ok(())
+    }
+
     pub async fn read(
         &mut self,
         sql: String,
@@ -125,7 +133,9 @@ impl Link {
                 rows!(c, sql, binds, 8, cell, each)
             }
             Link::MySql(c) => {
-                let cell = typed_cell!(sqlx::mysql::MySqlRow, |t: &str| t.starts_with("BIGINT"));
+                // MariaDB casts to the smallest type of whole numbers that fits, and MySQL to a BIGINT.
+                let whole = |t: &str| t.trim_end_matches(" UNSIGNED").ends_with("INT") || t == "BOOLEAN";
+                let cell = typed_cell!(sqlx::mysql::MySqlRow, whole);
                 rows!(c, sql, binds, 8, cell, each)
             }
             Link::Sqlite(c) => {
@@ -139,7 +149,8 @@ impl Link {
                     Ok(match ty.as_str() {
                         "INTEGER" => Cell::Int(row.try_get_unchecked(i)?),
                         "REAL" => Cell::Real(row.try_get_unchecked(i)?),
-                        "TEXT" => Cell::Text(row.try_get_unchecked(i)?),
+                        "TEXT" => String::from_utf8(row.try_get_unchecked(i)?)
+                            .map_or_else(|e| Cell::Broken(String::from_utf8_lossy(e.as_bytes()).into()), Cell::Text),
                         _ => return Err(sqlx::Error::Protocol("a value stored as raw bytes".into())),
                     })
                 };

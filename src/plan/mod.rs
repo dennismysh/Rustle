@@ -20,6 +20,7 @@ use crate::exec::{arrange, every, json, vector};
 use crate::syntax::ast::{Agg, Lit, Op, SetOp};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::metadata::FieldMetadata;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, JoinType, NullEquality, NullHandling, ScalarValue, UnnestOptions};
 use datafusion::functions::expr_fn as sf;
 use datafusion::functions_aggregate::expr_fn as af;
@@ -77,6 +78,8 @@ pub struct Planner<'a> {
     names: usize,
     /// Overflow checks placed so far.
     checks: usize,
+    /// How long the columns from `once` are when written out.
+    written: HashMap<String, usize>,
 }
 
 /// Whether a plan is the single row that a program starts from.
@@ -173,6 +176,7 @@ impl<'a> Planner<'a> {
             done: HashMap::new(),
             names: 0,
             checks: 0,
+            written: HashMap::new(),
         };
         let unit = LogicalPlanBuilder::empty(true).build()?;
         p.push(
@@ -609,6 +613,45 @@ impl Planner<'_> {
             *plan = LogicalPlanBuilder::from(plan.clone()).project(all)?.build()?;
         }
         Ok(out)
+    }
+
+    /// Makes a long calculation a column of its own. Written out at each use, a few names in a row that each use the
+    /// one before twice would fill all memory.
+    fn once(&mut self, v: Val) -> R<Val> {
+        const LONG: usize = 64;
+        /// DataFusion writes such columns out again to move a filter or a sort below them. Past this it mustn't.
+        const TOO_LONG: usize = 1_000;
+        if self.frames.is_empty() {
+            return Ok(v);
+        }
+        Ok(match v {
+            Val::S(s) => {
+                let (mut own, mut all) = (0, 0);
+                s.e.apply(|e| {
+                    own += 1;
+                    all += if let Expr::Column(c) = e { *self.written.get(&c.name).unwrap_or(&1) } else { 1 };
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+                if own <= LONG && all <= TOO_LONG || s.e.is_volatile() {
+                    return Ok(Val::S(s));
+                }
+                let mut plan = self.top().rel.plan.clone();
+                let e = self.extend(&mut plan, std::slice::from_ref(&s.e))?.remove(0);
+                if all > TOO_LONG {
+                    plan = Checked::plan(plan, lit(true));
+                } else if let Expr::Column(c) = &e {
+                    self.written.insert(c.name.clone(), all);
+                }
+                self.top().rel.plan = plan;
+                Val::S(s.with(e))
+            }
+            Val::Opt(is, v) => {
+                let v = self.once(*v)?;
+                let Val::S(is) = self.once(Val::S(Scalar::new(is, DataType::Boolean)))? else { return not_scalar() };
+                Val::Opt(is.e, v.into())
+            }
+            v => v,
+        })
     }
 
     /// Joins two plans on pairs of values, where NULL equals NULL.
@@ -1339,6 +1382,7 @@ impl Planner<'_> {
             }
             Core::Let(s, v, body) => {
                 let v = self.ev(v)?;
+                let v = self.once(v)?;
                 self.env.insert(*s, (self.frames.len() - 1, v));
                 self.ev(body)?
             }
@@ -1590,6 +1634,7 @@ impl Planner<'_> {
                 let from = self.coll(src)?;
                 self.enter(from, *slot);
                 let val = self.ev(e)?;
+                let val = self.once(val)?;
                 let Val::Rec(fs) = &mut self.top().rel.row else { return not_scalar() };
                 fs.push(Field { name: n.clone(), val, virt: false });
                 Ok(self.pop())

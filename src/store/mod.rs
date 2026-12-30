@@ -12,6 +12,7 @@ use crate::exec::{Budget, Engine, json, vector};
 use crate::plan::Source;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema as ArrowSchema, TimeUnit};
+use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::functions::expr_fn as sf;
 use datafusion::functions_aggregate::expr_fn as af;
@@ -97,6 +98,21 @@ impl Store {
         ENDINGS.iter().map(|x| dir.join(format!("{}.{x}", t.name))).chain([dir.join(&t.name)]).find(|p| p.exists())
     }
 
+    /// The same table as a CSV and as Parquet can hold different rows, so neither is picked.
+    fn twice(dir: &Path, t: &Table) -> Result<()> {
+        let all: Vec<_> = ENDINGS.iter().map(|x| dir.join(format!("{}.{x}", t.name))).filter(|p| p.exists()).collect();
+        match &all[..] {
+            [a, b, ..] if t.from.is_none() => Err(Error::Data(format!(
+                "table `{}` is in two places: {} and {}; remove one, or say `table {} from \"FILE\"`",
+                t.name,
+                a.display(),
+                b.display(),
+                t.name
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// The places, for a message.
     fn shown(&self, e: &Engine) -> Vec<String> {
         let given = e.given().map(|_| "the files given".to_string());
@@ -145,7 +161,10 @@ impl Store {
                     }
                 }
                 Place::Folder(dir) => match Self::find(dir, t) {
-                    Some(p) => (Self::file(e, t, &p).await?, p.display().to_string()),
+                    Some(p) => {
+                        Self::twice(dir, t)?;
+                        (Self::file(e, t, &p).await?, p.display().to_string())
+                    }
                     None => continue,
                 },
                 Place::Database(r) => match r.table(t).await? {
@@ -260,6 +279,19 @@ impl Store {
                 c = if *ty == Ty::Text && !opt { sf::coalesce(vec![c, empty]) } else { sf::nullif(c, empty) };
             }
             let from = col(n).get_type(raw.schema())?;
+            if remote.is_none() {
+                let to = match ty {
+                    Ty::Id(to) | Ty::Loose(to) => self.id_type(e, schema, to).await?,
+                    _ => None,
+                };
+                match misfit(ty, to.as_ref(), &from, &c) {
+                    Fit::Sure => {}
+                    Fit::Never => {
+                        return Err(Error::Data(format!("`{table}.{n}` is stored as {from}, which can't be a `{ty}`")));
+                    }
+                    Fit::Unless(odd, what) => broken.push((odd, what.into(), n, None)),
+                }
+            }
             let x = match ty {
                 Ty::Enum(name) => {
                     let mut k = case(cast(c.clone(), DataType::Utf8));
@@ -367,10 +399,23 @@ impl Store {
                     .await?;
                 (0..tests.len()).map(|i| number(&b, i)).collect()
             };
-            for (k, (_, what, n, _)) in counts.into_iter().zip(&tests) {
+            for (k, (odd, what, n, _)) in counts.into_iter().zip(&tests) {
                 if k > 0 {
                     let rows = if k == 1 { "1 row has".into() } else { format!("{k} rows have") };
-                    return Err(Error::Data(format!("`{table}.{n}`: {rows} {what}")));
+                    let c = col(n.as_str());
+                    let one = if text && what.starts_with("a value") {
+                        let first = LogicalPlanBuilder::from(raw.clone())
+                            .filter(odd.clone())?
+                            .project(vec![sf::left(cast(c, DataType::Utf8), lit(60i64))])?
+                            .limit(0, Some(1))?
+                            .build()?;
+                        let b = e.collect(first).await?;
+                        let v = b.first().map(|b| array_value_to_string(b.column(0), 0).unwrap_or_default());
+                        v.map(|v| format!(", such as {v:?}")).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    return Err(Error::Data(format!("`{table}.{n}`: {rows} {what}{one}")));
                 }
             }
         }
@@ -401,11 +446,8 @@ impl Store {
                 .limit(0, Some(1))?
                 .build()?;
             if let Some(b) = e.collect(twice).await?.first() {
-                let k: Vec<String> = (0..t.key.len())
-                    .map(|i| {
-                        datafusion::arrow::util::display::array_value_to_string(b.column(i), 0).unwrap_or_default()
-                    })
-                    .collect();
+                let k: Vec<String> =
+                    (0..t.key.len()).map(|i| array_value_to_string(b.column(i), 0).unwrap_or_default()).collect();
                 return Err(Error::Data(format!("`{table}`: more than one row has the key {}", k.join(", "))));
             }
         }
@@ -442,7 +484,7 @@ impl Store {
                     .limit(0, Some(1))?
                     .build()?;
                 if let Some(b) = e.collect(lost).await?.first() {
-                    let v = datafusion::arrow::util::display::array_value_to_string(b.column(0), 0).unwrap_or_default();
+                    let v = array_value_to_string(b.column(0), 0).unwrap_or_default();
                     return Err(Error::Data(format!(
                         "`{name}.{n}` refers to {v}, which isn't in `{to}`; declare it `loose {to}` if rows may be missing"
                     )));
@@ -450,6 +492,64 @@ impl Store {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether what a file holds can be read as a type without changing it.
+enum Fit {
+    Sure,
+    Never,
+    /// The rows where it can't, and what is wrong with them.
+    Unless(Expr, &'static str),
+}
+
+fn misfit(ty: &Ty, id: Option<&DataType>, from: &DataType, c: &Expr) -> Fit {
+    let from = if let DataType::Dictionary(_, t) = from { t } else { from };
+    let odd = |odd: Expr, what| Fit::Unless(c.clone().is_not_null().and(odd), what);
+    let unread = |to: DataType, what| odd(try_cast(c.clone(), to).is_null(), what);
+    let micros = || DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+    let whole = "a value that isn't a whole number that fits in 64 bits";
+    let int = || match from {
+        t if t.is_string() => unread(DataType::Int64, whole),
+        t if t.is_integer() => Fit::Sure,
+        // Pandas stores a column of whole numbers this way if some are missing.
+        t if t.is_floating() || t.is_decimal() => {
+            let again = cast(try_cast(c.clone(), DataType::Int64), t.clone());
+            odd(binary_expr(again, Operator::IsDistinctFrom, c.clone()), whole)
+        }
+        _ => Fit::Never,
+    };
+    match ty {
+        Ty::Id(_) | Ty::Loose(_) if id == Some(&DataType::Int64) => int(),
+        Ty::Duration if matches!(from, DataType::Duration(_)) => Fit::Sure,
+        Ty::Int | Ty::Duration => int(),
+        Ty::Bool => match from {
+            DataType::Boolean => Fit::Sure,
+            t if t.is_string() => unread(DataType::Boolean, "a value that isn't true or false"),
+            t if t.is_integer() => {
+                odd(c.clone().in_list(vec![lit(0i64), lit(1i64)], true), "a value that isn't true or false")
+            }
+            _ => Fit::Never,
+        },
+        Ty::Date => match from {
+            DataType::Date32 => Fit::Sure,
+            t if t.is_string() || matches!(t, DataType::Timestamp(..) | DataType::Date64) => {
+                let at = try_cast(c.clone(), micros());
+                let day = cast(cast(at.clone(), DataType::Date32), micros());
+                odd(
+                    at.clone().is_null().or(at.not_eq(day)),
+                    "a value that isn't a day like 2026-01-31, or that has a time of day too",
+                )
+            }
+            _ => Fit::Never,
+        },
+        Ty::Instant => match from {
+            DataType::Timestamp(..) | DataType::Date32 | DataType::Date64 => Fit::Sure,
+            t if t.is_string() => unread(micros(), "a value that isn't a moment like 2026-01-31T09:30:00Z"),
+            _ => Fit::Never,
+        },
+        Ty::Text | Ty::Enum(_) if from.is_nested() => Fit::Never,
+        _ => Fit::Sure,
     }
 }
 

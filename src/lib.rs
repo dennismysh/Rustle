@@ -27,7 +27,9 @@ pub mod why;
 
 use check::{Checked, Schema, Ty};
 use core::Core;
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{Array, AsArray, RecordBatch};
+use datafusion::arrow::compute::{max, min};
+use datafusion::arrow::datatypes::{DataType, Date32Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use error::{Error, Result};
 use std::collections::HashMap;
@@ -211,6 +213,7 @@ impl Database {
     pub async fn run(&self, plan: LogicalPlan, mut each: impl FnMut(RecordBatch) -> Result<()>) -> Result<()> {
         let mut left = self.engine.budget.limits.rows.unwrap_or(usize::MAX);
         let counted = |b: RecordBatch| {
+            b.columns().iter().try_for_each(|c| days_fit(c))?;
             let n = b.num_rows().min(left);
             left -= n;
             if n == b.num_rows() {
@@ -306,6 +309,29 @@ fn shorten(plan: &str) -> String {
         }
     }
     out + rest
+}
+
+/// Days and moments a calendar can show. Written out, others would be a text about an error.
+fn days_fit(a: &dyn Array) -> Result<()> {
+    // The years -262,000 to 262,000.
+    const LAST: u64 = 262_000 * 365;
+    let last = match a.data_type() {
+        DataType::Date32 => {
+            let a = a.as_primitive::<Date32Type>();
+            min(a).into_iter().chain(max(a)).map(|d| d.unsigned_abs() as u64).max()
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            let a = a.as_primitive::<TimestampMicrosecondType>();
+            min(a).into_iter().chain(max(a)).map(|t| t.unsigned_abs() / 86_400_000_000).max()
+        }
+        DataType::Struct(_) => return a.as_struct().columns().iter().try_for_each(|c| days_fit(c)),
+        DataType::List(_) => return days_fit(a.as_list::<i32>().values()),
+        _ => return Ok(()),
+    };
+    match last {
+        Some(d) if d > LAST => Err(Error::Overflow("a date in this query is too far away to represent".into())),
+        _ => Ok(()),
+    }
 }
 
 pub fn write_json(b: &RecordBatch, out: &mut impl std::io::Write) -> Result<()> {

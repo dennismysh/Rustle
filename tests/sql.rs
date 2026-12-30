@@ -90,6 +90,16 @@ fn a_sum_of_nothing() {
     assert_eq!(plain(&sql), "orders | select { id, paid: this.payments | sum(amount) }");
     let sql = "SELECT id FROM orders o WHERE (SELECT SUM(amount) FROM payments p WHERE p.order_id = o.id) < 5";
     assert!(plain(sql).contains("where !(this.payments | empty) && (this.payments | sum(amount)) < 5"));
+    // What is worked out from the sum is NULL too.
+    let half = sql.replace("SUM(amount)", "0.5 * SUM(amount)");
+    assert!(plain(&half).contains("where !(this.payments | empty) && 0.5 * (this.payments | sum(amount)) < 5"));
+    let none = "SELECT id FROM orders o WHERE (SELECT 1 + SUM(amount) FROM payments p WHERE p.order_id = o.id) IS NULL";
+    assert_eq!(plain(none), "orders | where (this.payments | empty) | select { id }");
+    // One more than nothing isn't 0.
+    let sql =
+        "SELECT id, COALESCE((SELECT 1 + SUM(amount) FROM payments p WHERE p.order_id = o.id), 0) AS n FROM orders o";
+    let more = "if !(this.payments | empty) then 1 + (this.payments | sum(amount)) else 0";
+    assert_eq!(plain(sql), format!("orders | select {{ id, n: {more} }}"));
 }
 
 #[test]
@@ -170,4 +180,27 @@ fn counts_after_a_later_left_join() {
         text.contains("rows as row | flatten (db.orders | where customer is some && customer == row.customer?.id)"),
         "{text}"
     );
+}
+
+#[test]
+fn what_real_queries_brought_up() {
+    // What every side of an OR says joins tables too.
+    let sql = "SELECT COUNT(*) FROM order_items i, products p WHERE (p.sku = i.product AND i.qty > 5) \
+               OR (p.sku = i.product AND p.category = 'Toys')";
+    assert_eq!(plain(sql), "{ count: order_items | where qty > 5 || product.category == \"Toys\" | count }");
+    // Months are worked out where the day is written.
+    let sql = "SELECT id FROM orders WHERE placed < DATE '2024-01-31' + INTERVAL '1' MONTH";
+    assert_eq!(plain(sql), "orders | where placed < @2024-02-29 | select { id }");
+    let sql = "SELECT id FROM orders WHERE placed + INTERVAL '1' MONTH < DATE '2024-01-31'";
+    assert!(refused(sql).contains("not months or years"));
+    // SQLite takes texts in double quotes.
+    let sql = "SELECT id FROM customers WHERE name LIKE \"%nn%\"";
+    assert!(to(Flavour::Sqlite, sql).0.contains("contains(lower(name), \"nn\")"));
+    assert!(refused(sql).contains("a pattern has to be written out"));
+    // A union in brackets has each row once.
+    let sql = "SELECT COUNT(*) FROM (SELECT city FROM customers UNION SELECT name FROM customers) t";
+    let text = to(Flavour::Any, sql).0;
+    assert!(text.contains("| distinct"), "{text}");
+    let sql = "SELECT id FROM orders UNION SELECT qty FROM order_items";
+    assert!(refused(sql).contains("those don't mix"));
 }

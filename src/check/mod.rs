@@ -62,11 +62,16 @@ enum Scope {
     Var(String, Ty, Slot, bool),
 }
 
+/// How many expressions the functions and lets of a query may come to, all written out.
+const GROWN: usize = 100_000;
+
 struct Checker<'a> {
     d: &'a Program,
     schema: Schema,
     params: Vec<(String, Ty)>,
     slots: Slot,
+    /// How many expressions came from functions and lets.
+    grown: usize,
     /// Functions and lets being expanded, to catch definitions that use themselves.
     stack: Vec<String>,
     metrics: Vec<Metric>,
@@ -128,6 +133,7 @@ impl<'a> Checker<'a> {
             schema,
             params: vec![],
             slots: 0,
+            grown: 0,
             stack: vec![],
             metrics: vec![],
             asking,
@@ -396,6 +402,11 @@ impl Checker<'_> {
 
     fn typed(&mut self, e: &Expr, sc: &[Scope]) -> Result<(Ty, Core, Path)> {
         let pos = e.pos;
+        // Each use of a name is written out, so a few that use each other twice would never end.
+        self.grown += !self.stack.is_empty() as usize;
+        if self.grown > GROWN {
+            return err(pos, "this uses functions and `let` inside each other so often that it gets too long to run");
+        }
         let plain = |t, c| Ok((t, c, None));
         match &e.kind {
             ExprKind::Lit(l) => {
@@ -1027,6 +1038,11 @@ impl Checker<'_> {
                 must_be_set()?;
                 need_rec()?;
                 let (u, x, _) = self.expr(e, &inner)?;
+                // A loose reference gives the row it finds, or nothing.
+                let (u, x) = match u {
+                    Ty::Loose(t) => (Ty::Row(t.clone()).opt(), Core::DerefLoose(x.into(), t)),
+                    u => (u, x),
+                };
                 let core = |x: Core, opt| Core::Flatten(src, row, x.into(), n.clone(), opt);
                 match u {
                     Ty::Option(u) => {

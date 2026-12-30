@@ -12,7 +12,7 @@ mod value;
 use crate::check::{Schema, Ty};
 use crate::error::{Error, Result};
 use crate::problem::Program;
-use sqlparser::ast::{Expr, Ident, Query, Select, SelectItem, Statement, Visit, Visitor};
+use sqlparser::ast::{BinaryOperator, Expr, Ident, Query, Select, SelectItem, Statement, Visit, Visitor};
 use sqlparser::dialect::{Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
 use std::collections::{BTreeSet, HashMap};
@@ -176,8 +176,26 @@ struct Value {
     ty: Ty,
     tight: u8,
     open: Open,
-    /// The rows of a `sum`, which is NULL in SQL if there are none, and 0 here.
-    rows: Option<String>,
+    /// The rows of the sums in it: in SQL it is NULL if there are none, and here such a sum is 0.
+    rows: Option<Rows>,
+}
+
+#[derive(Clone, Debug)]
+struct Rows {
+    of: Vec<String>,
+    /// Whether the value is 0 here if there are none.
+    zero: bool,
+}
+
+impl Rows {
+    /// Whether one of the sums has no rows.
+    fn empty(&self) -> Value {
+        let empty = |r: &String| Value::new(format!("{r} | empty"), Ty::Bool, tight::LOOSE);
+        match &self.of[..] {
+            [one] => empty(one),
+            all => value::or(all.iter().map(empty).collect()),
+        }
+    }
 }
 
 impl Value {
@@ -304,6 +322,13 @@ struct Like {
     optional: Vec<bool>,
     /// Which are a Decimal there.
     decimal: Vec<bool>,
+    /// Which are an ordinary value there, and not a reference.
+    bare: Vec<bool>,
+}
+
+/// The type of a value if it's there.
+fn plain(ty: &Ty) -> &Ty {
+    if let Ty::Option(t) = ty { t } else { ty }
 }
 
 impl Like {
@@ -311,6 +336,7 @@ impl Like {
         Like {
             names: o.columns.iter().map(|c| c.0.clone()).collect(),
             optional: o.columns.iter().map(|c| matches!(c.1, Ty::Option(_))).collect(),
+            bare: o.columns.iter().map(|c| !matches!(plain(&c.1), Ty::Id(_) | Ty::Loose(_))).collect(),
             decimal: o.columns.iter().map(|c| c.1 == Ty::Decimal || c.1 == Ty::Decimal.opt()).collect(),
         }
     }
@@ -509,14 +535,51 @@ fn same_name(a: &str, b: &Ident) -> bool {
     a.eq_ignore_ascii_case(&b.value)
 }
 
+fn all_of(e: &Expr) -> Vec<Expr> {
+    let mut all = vec![];
+    split(e, &mut all);
+    all
+}
+
+/// The conditions of which one has to hold.
+fn either(e: &Expr, out: &mut Vec<Expr>) {
+    match e {
+        Expr::Nested(e) => either(e, out),
+        Expr::BinaryOp { left, op: BinaryOperator::Or, right } => {
+            either(left, out);
+            either(right, out);
+        }
+        e => out.push(e.clone()),
+    }
+}
+
 /// The conditions that all have to hold.
 fn split(e: &Expr, out: &mut Vec<Expr>) {
-    use sqlparser::ast::BinaryOperator::And;
+    use BinaryOperator::{And, Or};
     match e {
         Expr::Nested(e) => split(e, out),
         Expr::BinaryOp { left, op: And, right } => {
             split(left, out);
             split(right, out);
+        }
+        Expr::BinaryOp { op: Or, .. } => {
+            // `a and b or a and c` always needs `a`, which can be what joins two tables.
+            let mut ways = vec![];
+            either(e, &mut ways);
+            let mut ways: Vec<Vec<Expr>> = ways.iter().map(all_of).collect();
+            let shared: Vec<Expr> = ways[0].iter().filter(|x| ways.iter().all(|w| w.contains(x))).cloned().collect();
+            if shared.is_empty() {
+                out.push(e.clone());
+                return;
+            }
+            ways.iter_mut().for_each(|w| w.retain(|x| !shared.contains(x)));
+            out.extend(shared);
+            if ways.iter().all(|w| !w.is_empty()) {
+                let join =
+                    |a: Expr, op: BinaryOperator, b: Expr| Expr::BinaryOp { left: a.into(), op, right: b.into() };
+                let and = |w: Vec<Expr>| w.into_iter().map(|x| Expr::Nested(x.into())).reduce(|a, b| join(a, And, b));
+                out.extend(ways.into_iter().filter_map(and).reduce(|a, b| join(a, Or, b)));
+            }
         }
         e => out.push(e.clone()),
     }

@@ -238,9 +238,11 @@ impl Engine {
                 Err(Failure::Engine(e)) if out_of_memory(&e) => {
                     if mode == Mode::TwoParts || sent {
                         let m = self.options.memory.unwrap_or(0) >> 20;
+                        let why = e.strip_backtrace();
+                        // What follows is about the settings of DataFusion, which aren't those of Rustle.
+                        let why = why.split(" Consider ").next().unwrap();
                         return Err(Error::Engine(format!(
-                            "this query needs more than the {m} MB it was given: {}",
-                            e.strip_backtrace()
+                            "this query needs more than the {m} MB it was given: {why}"
                         )));
                     }
                 }

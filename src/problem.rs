@@ -117,6 +117,10 @@ impl Program {
 
         let help = help(&text, offset(&text, pos), start, message(&error));
         let (mut fix, mut corrected, mut tries) = (None, None, TRIES);
+        // Nobody wrote such a query by hand, and each try would take long.
+        if message(&error).contains("inside each other") {
+            tries = 0;
+        }
         let (mut now, mut why) = (text, error.clone());
         while let Some((edit, next, rest)) = repair(&now, &why, &mine, &mut tries) {
             fix.get_or_insert_with(|| Fix {
