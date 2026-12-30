@@ -225,6 +225,40 @@ pub struct Ask {
     pub rows: Expr,
 }
 
+/// `given orders = [ … ]`: the rows of a table, or the value of a parameter.
+#[derive(Clone, Debug)]
+pub struct Given {
+    pub pos: Pos,
+    pub name: String,
+    pub value: Value,
+}
+
+/// `test "guests count too" { given …  expect … }`
+#[derive(Clone, Debug)]
+pub struct Test {
+    pub pos: Pos,
+    pub name: String,
+    pub given: Vec<Given>,
+    pub expect: Value,
+}
+
+/// A value written out in a test, where nothing is worked out.
+#[derive(Clone, Debug)]
+pub struct Value {
+    pub pos: Pos,
+    pub kind: ValueKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum ValueKind {
+    None,
+    Lit(Lit),
+    /// The case of an enum.
+    Word(String),
+    Record(Vec<(Pos, String, Value)>),
+    List(Vec<Value>),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub enums: Vec<(String, Vec<String>)>,
@@ -236,6 +270,9 @@ pub struct Program {
     pub asking: Option<Asking>,
     pub rules: Vec<Rule>,
     pub asks: Vec<Ask>,
+    /// What every test is given.
+    pub given: Vec<Given>,
+    pub tests: Vec<Test>,
     pub main: Option<Expr>,
 }
 

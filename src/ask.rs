@@ -163,6 +163,7 @@ impl Database {
             // The answers are for everyone, and hidden along with the rows they are about.
             rules: Rules::default(),
             asks: vec![],
+            tests: vec![],
         };
         let given = HashMap::new();
         let plan = self.planned(&every, &given, (&every.main, &every.ty, &[]), self.check, Some(&a.table));

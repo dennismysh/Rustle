@@ -84,7 +84,7 @@ fn tools() -> Vec<Tool> {
         Tool::new(name, about, schema).with_annotations(hints)
     };
     vec![
-        tool("guide", "How to write Rustle, in about 2,100 words. Read it once before writing a query.", json!({})),
+        tool("guide", "How to write Rustle, in about 2,200 words. Read it once before writing a query.", json!({})),
         tool(
             "schema",
             "The tables, with their fields, keys and references, and the metrics with what they mean.",
