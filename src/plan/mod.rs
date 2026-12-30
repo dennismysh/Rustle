@@ -16,7 +16,7 @@ use crate::exec::functions::{self as f, Math};
 use crate::exec::only::UNIQUE;
 use crate::exec::total;
 use crate::exec::{Checked, Expand as ExpandNode};
-use crate::exec::{every, json, vector};
+use crate::exec::{arrange, every, json, vector};
 use crate::syntax::ast::{Agg, Lit, Op, SetOp};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::metadata::FieldMetadata;
@@ -217,14 +217,36 @@ pub fn plan(
     };
     let row =
         inner.iter().try_fold(row, |r, f| r.field(f).cloned().ok_or_else(|| Error::Engine(format!("no `{f}`"))))?;
+    // The fields go in the order of the type, which the stages before this may have lost.
+    let ty = match ty {
+        Ty::Coll(c) => &c.elem,
+        t => t,
+    };
+    let ty = inner.iter().try_fold(ty.clone(), |t, f| arrange::field(schema, &t, f));
     let mut cols = vec![];
     match &row {
         Val::Rec(fs) => {
-            for x in fs.iter().filter(|x| !x.virt) {
-                cols.push(p.output(&x.val, lit(true))?.alias(x.name.as_str()));
+            let mut fs: Vec<&Field> = fs.iter().filter(|x| !x.virt).collect();
+            if let Some(t) = &ty {
+                fs.sort_by_key(|x| arrange::place(schema, t, &x.name));
+            }
+            for x in fs {
+                let mut e = p.output(&x.val, lit(true))?;
+                if let Some(t) = ty.as_ref().and_then(|t| arrange::field(schema, t, &x.name)) {
+                    let dt = e.get_type(p.top().rel.plan.schema())?;
+                    e = arrange::arrange(schema, e, &dt, &t);
+                }
+                cols.push(e.alias(x.name.as_str()));
             }
         }
-        v => cols.push(p.output(v, lit(true))?.alias("value")),
+        v => {
+            let mut e = p.output(v, lit(true))?;
+            if let Some(t) = &ty {
+                let dt = e.get_type(p.top().rel.plan.schema())?;
+                e = arrange::arrange(schema, e, &dt, t);
+            }
+            cols.push(e.alias("value"));
+        }
     }
     let mut b = LogicalPlanBuilder::from(p.frames.pop().unwrap().rel.plan);
     if let Some(o) = order {

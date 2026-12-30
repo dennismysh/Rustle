@@ -23,8 +23,39 @@ This is an early prototype.
 cargo run -- run tests/queries/16.rustle --schema examples/shop/schema.rustle --data examples/shop
 ```
 
-`--data` is a folder with a `TABLE.csv` or `TABLE.parquet` for each table, or a database (below). The result is one JSON object per row.
+`--data` is a folder with a `TABLE.csv` or `TABLE.parquet` for each table, or a database (below). The result is a
+table in a terminal, and otherwise one JSON object per row; [Get results out](#get-results-out) has the other forms.
 `rustle check` prints the type of a query without reading data, and `rustle explain` prints the plan.
+
+## Get results out
+
+```
+$ rustle run recent.rustle --schema examples/shop/schema.rustle --data examples/shop --format table
+name  city    orders.status  orders.spent
+────  ──────  ─────────────  ────────────
+Bo    none    Paid                   0
+              Cancelled             19.98
+────  ──────  ─────────────  ────────────
+Ann   Durham  Cancelled             32.99
+              Shipped                7.5
+
+2 rows
+```
+
+```
+rustle run sales.rustle --out sales.csv        # or .parquet, .json; the ending says the format
+rustle run sales.rustle --format csv | less    # table, json, csv or parquet, to standard output
+```
+
+- **Fields** stand in the order the query gives them, in every format and at every depth.
+- **A table** is what a terminal gets. The rows of a set inside a row take a line each beside it. It shows the first 100 rows
+  unless `--show 500` or `--show all` says otherwise. Text too long for the window ends in `…`, but a number is never cut.
+- **CSV** spreads a record over columns such as `address.city`. It has no place for a set inside a row, so a query that
+  gives one is refused before it runs. A missing value is an empty cell, and an empty text is `""`. Many readers, Rustle's
+  own included, can't tell the two apart.
+- **Parquet** keeps types, nested rows and all digits. `Json` is stored as text, and a `Duration` as microseconds.
+- **A file** appears once it is whole: a query that fails leaves the old one as it was. `--out` replaces an existing file,
+  but never one that holds a table of the schema.
 
 ## Try it in a browser
 
@@ -500,6 +531,7 @@ values and layout. Where two repairs would mean different things, it offers neit
 | `src/why.rs` | The rows behind a number, by rewriting the checked query to carry them along |
 | `src/test.rs` | Tests beside a query |
 | `src/sql` | Writing SQL queries as Rustle |
+| `src/output.rs` | Results as CSV, Parquet and tables |
 | `src/types.rs` | Types for other languages |
 | `src/mcp.rs` | The server for AI assistants |
 | `src/editor`, `src/lsp.rs` | Help while a query is being written, and the server that gives it to editors |
@@ -547,6 +579,7 @@ python3 tests/differential/beside.py 400 1         # `rustle test` on right answ
 python3 tests/differential/languages.py 200 1      # `rustle types` and real rows, past tsc, mypy and cargo
 python3 tests/differential/editor.py 100 1         # `rustle lsp` at every kind of name in random queries
 python3 tests/differential/from_sql.py 1000 1      # `rustle from-sql`: random SQL against its translation; SERVER= asks Postgres or MySQL
+python3 tests/differential/formats.py 1000 1       # CSV, Parquet and tables against the JSON of the same query (needs pyarrow)
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables

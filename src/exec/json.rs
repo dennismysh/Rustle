@@ -541,20 +541,32 @@ struct RawEncoder<'a>(&'a BinaryArray);
 
 impl Encoder for RawEncoder<'_> {
     fn encode(&mut self, i: usize, out: &mut Vec<u8>) {
-        let s = self.0.value(i);
-        if !std::str::from_utf8(s).is_ok_and(is_json) {
-            // Only without checking the data. As a text it can't break the line it stands in.
-            return serde_json::to_writer(out, &String::from_utf8_lossy(s)).expect("writing to memory");
-        }
-        let (mut quoted, mut escaped) = (false, false);
-        for &c in s {
-            if quoted || !c.is_ascii_whitespace() {
-                out.push(c);
-            }
-            quoted ^= c == b'"' && !escaped;
-            escaped = c == b'\\' && !escaped;
-        }
+        write(self.0.value(i), out);
     }
+}
+
+/// Adds JSON without the spaces between its parts.
+fn write(s: &[u8], out: &mut Vec<u8>) {
+    if !std::str::from_utf8(s).is_ok_and(is_json) {
+        // Only without checking the data. As a text it can't break the line it stands in.
+        return serde_json::to_writer(out, &String::from_utf8_lossy(s)).expect("writing to memory");
+    }
+    let (mut quoted, mut escaped) = (false, false);
+    for &c in s {
+        if quoted || !c.is_ascii_whitespace() {
+            out.push(c);
+        }
+        quoted ^= c == b'"' && !escaped;
+        escaped = c == b'\\' && !escaped;
+    }
+}
+
+/// The same JSON on one line.
+#[cfg(not(target_family = "wasm"))]
+pub fn compact(s: &[u8]) -> String {
+    let mut out = vec![];
+    write(s, &mut out);
+    String::from_utf8(out).expect("JSON is valid text")
 }
 
 impl EncoderFactory for Raw {

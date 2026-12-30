@@ -13,6 +13,8 @@ pub mod exec;
 pub mod lsp;
 #[cfg(not(target_family = "wasm"))]
 pub mod mcp;
+#[cfg(not(target_family = "wasm"))]
+pub mod output;
 pub mod plan;
 pub mod problem;
 #[cfg(not(target_family = "wasm"))]
@@ -219,6 +221,45 @@ impl Database {
             Err(Error::Limit(format!("this query gives more than {max} rows, the most it may; these are the first")))
         };
         self.engine.budget.keep(self.engine.run(plan, counted)).await
+    }
+
+    /// Runs a query and writes what it gives.
+    #[cfg(not(target_family = "wasm"))]
+    pub async fn write<W: std::io::Write + Send>(
+        &self,
+        q: &Checked,
+        params: &HashMap<String, String>,
+        format: output::Format,
+        out: W,
+        room: output::Room,
+    ) -> Result<W> {
+        format.holds(&q.schema, &q.ty)?;
+        let mut plan = self.plan(q, params).await?;
+        // One more than fits, to know if there are more.
+        if let (output::Format::Table, Some(n)) = (format, room.rows) {
+            plan = LogicalPlanBuilder::from(plan).limit(0, Some(n.saturating_add(1)))?.build()?;
+        }
+        let mut w = output::Writer::new(format, plan.schema().as_arrow(), out, room)?;
+        let ran = self.run(plan, |b| w.write(&b)).await;
+        // The rows before the limit are worth seeing. A file with only those would look whole.
+        if matches!(ran, Ok(()) | Err(Error::Limit(_))) {
+            let out = w.finish()?;
+            return ran.map(|()| out);
+        }
+        Err(ran.unwrap_err())
+    }
+
+    /// The table that is stored in this file, if it's one of this schema.
+    pub fn stored(&self, schema: &Schema, file: &std::path::Path) -> Option<String> {
+        let place = |p: &PathBuf| p.canonicalize().ok();
+        let folder = place(&file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(".".as_ref()).into())?;
+        if !["csv", "parquet"].contains(&file.extension()?.to_str()?)
+            || !self.places.iter().any(|p| place(p).as_ref() == Some(&folder))
+        {
+            return None;
+        }
+        let name = file.file_stem()?.to_str()?;
+        schema.tables.iter().find(|t| t.name == name).map(|t| t.name.clone())
     }
 
     /// Runs a plan and returns its rows as one JSON object per line.

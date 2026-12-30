@@ -60,7 +60,7 @@ async fn answers_become_a_table() {
     assert_eq!((done.asked, done.failed, done.answered, done.open), (3, 0, 4, 0));
     let got =
         run(&dir, SCHEMA, "moods | where mood == happy | select { review.text, score, why } | sort text | take 1");
-    let want = "{\"score\":3,\"text\":\"Broken\",\"why\":\"so \\\"good\\\", really\"}\n";
+    let want = "{\"text\":\"Broken\",\"score\":3,\"why\":\"so \\\"good\\\", really\"}\n";
     assert_eq!(got.await.unwrap(), want);
 
     // Nothing is asked twice, so a command that fails is never run.
