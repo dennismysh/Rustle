@@ -432,6 +432,9 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
             }
         }
     }
+    if options.memory.is_some() {
+        free_soon();
+    }
     if command == "init" {
         if query.is_some() || schema.is_some() || !params.is_empty() || !asking.is_empty() {
             return Err(usage("`init` only takes `--data`, `--memory` and `--threads`").into());
@@ -607,7 +610,7 @@ async fn write(
         return Err(usage("Parquet isn't for reading in a terminal; give a file with `--out`"));
     }
     let width = terminal.then(|| terminal_size::terminal_size().map(|(w, _)| w.0 as usize)).flatten();
-    let room = Room { rows: show, width };
+    let room = Room { rows: show, width, memory: db.memory() };
     let Some(file) = file else {
         let out = BufWriter::new(Screen(std::io::stdout()));
         return db.write(q, params, format, out, room).await.map(drop);
@@ -646,6 +649,15 @@ fn big_pages(yes: bool) {
     unsafe {
         libc::prctl(libc::PR_SET_THP_DISABLE, !yes as libc::c_ulong, 0, 0, 0);
     }
+}
+
+/// Gives freed memory back to the system after 10 ms rather than a second. A query that doesn't fit starts again in
+/// another way, and would need the memory of both attempts.
+fn free_soon() {
+    /// `mi_option_purge_delay`, which the crate has no name for.
+    const DELAY: libmimalloc_sys::mi_option_t = 15;
+    // SAFETY: this only sets a number that the allocator reads.
+    unsafe { libmimalloc_sys::mi_option_set(DELAY, 10) }
 }
 
 /// How much memory the program uses, apart from files. `None` if the system doesn't say.

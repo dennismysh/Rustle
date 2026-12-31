@@ -15,6 +15,7 @@ pub mod lsp;
 pub mod mcp;
 #[cfg(not(target_family = "wasm"))]
 pub mod output;
+mod pieces;
 pub mod plan;
 pub mod problem;
 #[cfg(not(target_family = "wasm"))]
@@ -342,6 +343,11 @@ impl Database {
         None
     }
 
+    /// The bytes that a query may use.
+    pub fn memory(&self) -> Option<usize> {
+        self.engine.memory_limit()
+    }
+
     /// Runs a plan and returns its rows as one JSON object per line.
     pub async fn json(&self, plan: LogicalPlan) -> Result<String> {
         let mut out = vec![];
@@ -352,7 +358,14 @@ impl Database {
     /// Runs a plan for its first rows, as JSON, stopping at `rows` of them or `bytes` of text.
     /// Also says whether there are more.
     pub async fn first(&self, plan: LogicalPlan, rows: usize, bytes: usize) -> Result<(Vec<String>, bool)> {
-        let text = self.json(LogicalPlanBuilder::from(plan).limit(0, Some(rows + 1))?.build()?).await?;
+        let plan = LogicalPlanBuilder::from(plan).limit(0, Some(rows + 1))?.build()?;
+        // One row can be longer than all there is room for, so the text ends once it is too long.
+        let mut start = Start { text: vec![], most: bytes + rows + 1 };
+        let done = self.run(plan, |b| write_json(&b, &mut start)).await;
+        if start.text.len() <= start.most {
+            done?;
+        }
+        let text = String::from_utf8(start.text).expect("JSON is valid text");
         let (mut out, mut size) = (vec![], 0);
         for line in text.lines() {
             size += line.len();
@@ -366,6 +379,25 @@ impl Database {
 
     pub async fn explain(&self, plan: LogicalPlan) -> Result<String> {
         Ok(shorten(&self.engine.budget.keep(self.engine.explain(plan)).await?))
+    }
+}
+
+/// The start of a text. It takes no more once there are more than `most` bytes.
+struct Start {
+    text: Vec<u8>,
+    most: usize,
+}
+
+impl std::io::Write for Start {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.text.len() > self.most {
+            return Err(std::io::Error::other("there is enough text"));
+        }
+        self.text.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -413,6 +445,9 @@ fn days_fit(a: &dyn Array) -> Result<()> {
 
 pub fn write_json(b: &RecordBatch, out: &mut impl std::io::Write) -> Result<()> {
     use datafusion::arrow::json::{WriterBuilder, writer::LineDelimited};
+    if pieces::large(b) {
+        return pieces::write(b, out).map_err(|e| Error::Engine(e.to_string()));
+    }
     let mut w = WriterBuilder::new()
         .with_explicit_nulls(true)
         .with_encoder_factory(std::sync::Arc::new(exec::json::Raw))

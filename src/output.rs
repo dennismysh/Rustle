@@ -97,6 +97,8 @@ pub struct Room {
     pub rows: Option<usize>,
     /// How many characters fit on a line. Longer text is cut then, but never a number.
     pub width: Option<usize>,
+    /// The bytes that the query may use. A table is put together in memory, so a quarter of this is the most it takes.
+    pub memory: Option<usize>,
 }
 
 /// Writes the rows of a result as they come.
@@ -310,6 +312,8 @@ struct Table {
     rows: Vec<usize>,
     more: bool,
     room: Room,
+    /// About how much memory the lines take.
+    bytes: usize,
 }
 
 fn leaves(f: &Field, at: &str, out: &mut Vec<Column>) {
@@ -383,7 +387,7 @@ impl Table {
         for f in schema.fields() {
             leaves(f, "", &mut columns);
         }
-        Table { columns, lines: vec![], rows: vec![], more: false, room }
+        Table { columns, lines: vec![], rows: vec![], more: false, room, bytes: 0 }
     }
 
     fn add(&mut self, b: &RecordBatch) -> Result<()> {
@@ -394,7 +398,7 @@ impl Table {
             }
             let top = self.lines.len();
             self.rows.push(top);
-            self.lines.push(vec![String::new(); self.columns.len()]);
+            self.line();
             let mut col = 0;
             for c in b.columns() {
                 self.put(c, i, top, col)?;
@@ -404,10 +408,24 @@ impl Table {
         Ok(())
     }
 
+    fn line(&mut self) {
+        self.lines.push(vec![String::new(); self.columns.len()]);
+        self.bytes += (self.columns.len() + 1) * size_of::<String>();
+    }
+
     /// Writes a value at a line and column, and returns how many lines it takes.
     fn put(&mut self, a: &ArrayRef, i: usize, line: usize, col: usize) -> Result<usize> {
         while self.lines.len() <= line {
-            self.lines.push(vec![String::new(); self.columns.len()]);
+            self.line();
+        }
+        if let Some(m) = self.room.memory
+            && self.bytes > m / 4
+        {
+            let (m, lines) = (m >> 20, self.lines.len());
+            return Err(Error::Engine(format!(
+                "a table with more than {lines} lines doesn't fit in the {m} MB this query was given; `--format json` \
+                 writes it a piece at a time"
+            )));
         }
         let t = a.data_type();
         if a.is_null(i) {
@@ -437,7 +455,9 @@ impl Table {
                     Some(d) => s = span(d.value(i)),
                     None => _ = Text::new(a)?.put(i, &mut s)?,
                 }
-                self.lines[line][col] = tame(s);
+                let s = tame(s);
+                self.bytes += s.capacity();
+                self.lines[line][col] = s;
                 Ok(1)
             }
         }

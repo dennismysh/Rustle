@@ -13,7 +13,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::interleave;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Result, internal_err, resources_err};
+use datafusion::common::{Result, internal_err};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
@@ -434,11 +434,6 @@ impl Steps {
         };
         let left = &weights[done..];
         let n = left.iter().take_while(fits).count().max(1).min(left.len());
-        if let (Some(m), Some(first)) = (self.memory, left.first())
-            && *first > m / 4
-        {
-            return resources_err!("the sets of one row take {} MB", first >> 20);
-        }
         let part = rows.slice(done, n);
         if n < left.len() {
             self.rest = Some((rows, weights, done + n));
@@ -472,6 +467,11 @@ impl Steps {
 impl Store {
     fn get(&self, numbers: &Int64Array) -> Result<ArrayRef> {
         let batches = self.batches.lock().unwrap().clone();
+        // A single set stays where it is, so a very large one isn't copied.
+        if numbers.len() == 1 && numbers.is_valid(0) {
+            let (batch, at) = place(numbers.value(0));
+            return Ok(batches[batch].slice(at, 1));
+        }
         // A row without a set takes the one of this last batch, which is none.
         let none = new_null_array(&self.sets, 1);
         let from: Vec<&dyn Array> = batches.iter().map(|b| b.as_ref()).chain([none.as_ref()]).collect();

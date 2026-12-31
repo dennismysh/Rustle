@@ -234,3 +234,16 @@ async fn shared_sets_take_their_room_once() {
         with(&d, &format!("{few}{{ all: few as x | where a < 700 | select {{ x.a, z: few }} }}"), small()).await;
     assert!(r.is_err(), "{r:?}");
 }
+
+/// A set of everything is counted before its pieces are put together, so a run stops before it takes too much.
+#[tokio::test]
+async fn one_large_row_is_counted_whole() {
+    let d = folder("whole");
+    let q = "{ all: n | select { id, a, t, b: a + 1, c: a + 2, d: a + 3 } }";
+    let of = |memory| Options { memory: Some(memory), threads: Some(4), ..Options::default() };
+    // The row takes about 2 MB, and as much again while its pieces are put together.
+    let (rows, r) = with(&d, q, of(7_000_000)).await;
+    assert!(r.is_ok() && rows == 1, "{rows} {r:?}");
+    let (_, r) = with(&d, q, of(4_500_000)).await;
+    assert!(matches!(&r, Err(Error::Engine(m)) if m.contains("needs more than")), "{r:?}");
+}
