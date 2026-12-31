@@ -84,7 +84,12 @@ impl ObjectStore for Counted {
     async fn get_ranges(&self, at: &Path, ranges: &[Range<u64>]) -> os::Result<Vec<bytes::Bytes>> {
         self.count(ranges.iter().map(|r| r.end - r.start).sum())?;
         match at_hand(&self.files.path_to_filesystem(at)?, ranges) {
-            Some(parts) => Ok(parts),
+            Some(parts) => {
+                // Another task may be waiting for this very thread, which others can't take from it. So it goes first,
+                // and a thread that has nothing to do can go on with this one.
+                tokio::task::yield_now().await;
+                Ok(parts)
+            }
             None => self.files.get_ranges(at, ranges).await,
         }
     }
