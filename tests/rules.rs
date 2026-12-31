@@ -242,7 +242,7 @@ async fn the_new_words_are_still_names() {
 /// the optimizer would like to put them.
 #[tokio::test]
 async fn a_function_never_stops_at_a_hidden_row() {
-    let schema = "table people { key id: Id  open: Bool }\n\
+    let schema = "table people { key id: Id  open: Bool  notes: many notes via by }\n\
         table notes { key id: Id  by: people  at: Date  v: Vector }\npeople visible where open\nparam q: Vector\n";
     let dir = data("functions");
     std::fs::write(dir.join("people.csv"), "id,open\n1,true\n2,false\n").unwrap();

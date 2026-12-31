@@ -104,8 +104,17 @@ async fn time_runs_out() {
 }
 
 /// Short queries that would fill any memory in one step.
-#[tokio::test(flavor = "multi_thread")]
-async fn one_step_cannot_take_all_memory() {
+#[test]
+fn one_step_cannot_take_all_memory() {
+    // Like the program itself, which has room for deep queries.
+    let rt = || {
+        let mut b = tokio::runtime::Builder::new_multi_thread();
+        b.enable_all().thread_stack_size(256 << 20).build().unwrap().block_on(big_steps())
+    };
+    std::thread::Builder::new().stack_size(256 << 20).spawn(rt).unwrap().join().unwrap();
+}
+
+async fn big_steps() {
     let d = folder("memory");
     let doubled = |x: &str, last: &str| {
         let more: String = (0..30).map(|i| format!(" | with x{} = x{i} + x{i}", i + 1)).collect();
@@ -156,4 +165,20 @@ async fn a_slow_command_runs_out_of_time_too() {
     let (r, took) = tokio::join!(db.plan(&q, &given), other);
     assert!(stopped(&r.map(drop), "the longest it may"));
     assert!(took < Duration::from_millis(280) && start.elapsed() < Duration::from_secs(5), "{took:?}");
+}
+
+/// Rows matched with all others: the join has to stop now and then, or the clock never gets its turn on this one thread.
+#[tokio::test]
+async fn time_runs_out_in_a_join_that_never_ends() {
+    let d = folder("turns");
+    let limits = Limits { time: Some(Duration::from_millis(500)), ..Limits::default() };
+    let start = Instant::now();
+    for q in [
+        "n as x | flatten n as y | flatten n as z | flatten n as w | count",
+        "n as x | flatten n as y | flatten n as z | where x.a + y.a > z.a + 99999999 && x.t != z.t | count",
+    ] {
+        let (_, r) = run(&d, q, limits).await;
+        assert!(stopped(&r, "the longest it may"), "{r:?}");
+    }
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
 }

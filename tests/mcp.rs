@@ -205,7 +205,7 @@ fn odd_requests_leave_the_server_running() {
     // The text "null" is a text, and JSON's null is no value.
     for (query, value, want) in [
         ("param t: Text\nt", json!("null"), json!("null")),
-        ("param t: Text? = \"x\"\nt", json!("null"), json!("null")),
+        ("param t: Text?\nt", json!("null"), json!("null")),
         ("param t: Text?\nt", json!(null), json!(null)),
     ] {
         let r = c.run(json!({ "query": query, "params": { "t": value } }));

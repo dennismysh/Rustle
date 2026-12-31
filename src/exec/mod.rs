@@ -37,6 +37,7 @@ mod share;
 mod tell;
 mod texts;
 pub mod total;
+mod turns;
 pub mod vector;
 mod within;
 
@@ -191,6 +192,7 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
             eager: o.eager,
         }));
     }
+    rules.push(Arc::new(turns::TakeTurns));
     let mut steps = Optimizer::new().rules;
     steps.retain(|r| !NEVER.contains(&r.name()));
     Ok(SessionStateBuilder::new()

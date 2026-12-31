@@ -759,8 +759,8 @@ async fn months_and_years_of_far_dates() {
     let q = "table days { key id: Id  d: Date  at: Instant }\n\
         days | select { m: month(d), y: year(d), am: month(at), ay: year(at) }";
     let want = [
-        r#"{"m":"9999-12-01","y":"9999-01-01","am":"1969-12-01","ay":"1969-01-01"}"#,
         r#"{"m":"0001-01-01","y":"0001-01-01","am":"1969-01-01","ay":"1969-01-01"}"#,
+        r#"{"m":"9999-12-01","y":"9999-01-01","am":"1969-12-01","ay":"1969-01-01"}"#,
     ];
     assert_eq!(run(&d, q).await.unwrap(), want);
 }
