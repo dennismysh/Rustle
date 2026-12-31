@@ -5,16 +5,18 @@
 //! the country of each customer is found once, and not again for each order. If only some countries count, then only
 //! their customers are looked up at all.
 use super::group::{
-    First, GroupExec, LEAST, MANY, Outer, Phys, Plan, What, column, down, lookup, table, with_children,
+    First, GroupExec, LEAST, MANY, Outer, Phys, Plan, Round, What, column, down, lookup, only_key, table, with_children,
 };
 use super::keys::{Wanted, read_wanted};
-use super::odds;
+use super::only::is_unique;
+use super::{odds, same};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{JoinType, Result};
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use std::sync::Arc;
@@ -25,19 +27,26 @@ const STORE: f64 = 3.0;
 const COPY: f64 = 0.3;
 
 /// One reference to follow.
-struct Step {
-    key: Phys,
-    nulls: bool,
-    inner: bool,
-    rows: Plan,
-    what: What,
+pub struct Step {
+    pub key: Phys,
+    pub nulls: bool,
+    pub inner: bool,
+    pub rows: Plan,
+    pub what: What,
     /// The column that `rows` are found by, if they are found as they are.
-    unique: Option<usize>,
+    pub unique: Option<usize>,
     /// Where the columns that this step adds were at first.
-    cols: Vec<usize>,
+    pub cols: Vec<usize>,
 }
 
 impl Step {
+    /// Whether every row has a key. The key of a table is never missing, even if the file doesn't say so.
+    fn has_all_keys(&self) -> Result<bool> {
+        let rows = self.rows.schema();
+        let known = column(&self.what.key).is_some_and(|k| is_unique(rows.field(k)));
+        Ok(known || !self.what.key.nullable(&rows)?)
+    }
+
     /// The share of rows that are left.
     fn share(&self, files: &FileMetadataCache) -> f64 {
         if self.inner { odds::share(&self.rows, files).unwrap_or(1.0) } else { 1.0 }
@@ -59,6 +68,9 @@ impl Order<'_> {
         };
         let Chain { from, steps, fields, out } = flat(top)?;
         if steps.is_empty() {
+            if let Some(told) = self.told(&plan)? {
+                return with_children(plan, told.into_iter().map(|c| self.rewrite(c)).collect::<Result<_>>()?);
+            }
             let children = plan.children().into_iter().cloned().map(|c| self.rewrite(c)).collect::<Result<Vec<_>>>()?;
             return if children.is_empty() { Ok(plan) } else { with_children(plan, children) };
         }
@@ -84,6 +96,60 @@ impl Order<'_> {
         Ok(Arc::new(ProjectionExec::try_new(exprs, plan)?))
     }
 
+    /// Where two tables are joined by a reference that both have, and only some of them count on one side, drops the
+    /// others on the other side too: suppliers and customers from the same country are both from Asia if one is. Gives
+    /// the new sides if that is likely to drop many rows.
+    fn told(&self, plan: &Plan) -> Result<Option<[Plan; 2]>> {
+        let Some(j) = down::<HashJoinExec>(plan).filter(|j| *j.join_type() == JoinType::Inner) else {
+            return Ok(None);
+        };
+        let mut sides = [j.left().clone(), j.right().clone()];
+        // The country of a supplier says more once its region is known.
+        let chain = |side| -> Result<Chain> {
+            let c = flat(side)?;
+            Ok(Chain { steps: self.nest(&c.from, c.steps, &c.fields)?, ..c })
+        };
+        let chains = [chain(j.left())?, chain(j.right())?];
+        let mut any = false;
+        for (from, to) in [(0, 1), (1, 0)] {
+            for (l, r) in j.on() {
+                let (from_key, to_key) = if from == 0 { (l, r) } else { (r, l) };
+                let (Some(from_key), Some(to_key)) = (column(from_key), column(to_key)) else { continue };
+                // What each side already looks up by its key.
+                let of = |side: usize, key: usize| {
+                    let Chain { steps, out, .. } = &chains[side];
+                    let key = out[key];
+                    steps.iter().filter(move |s| s.inner && column(&s.key) == Some(key))
+                };
+                for s in of(from, from_key) {
+                    if of(to, to_key).any(|t| same::rows(&t.rows) == same::rows(&s.rows)) || !self.tells(s, &sides[to])
+                    {
+                        continue;
+                    }
+                    let plan = sides[to].clone();
+                    let full = plan.schema();
+                    let key = Arc::new(Column::new(full.field(to_key).name(), to_key));
+                    let outer = Outer { plan, key, nulls: s.nulls, inner: true, first: None, tell: None };
+                    let what = only_key(&s.what)?;
+                    // A scan gives its rows only once, however often it is in the plan.
+                    let rows = reset_plan_states(s.rows.clone())?;
+                    sides[to] = Arc::new(GroupExec::new(Some(outer), rows, what, full, None)?);
+                    any = true;
+                }
+            }
+        }
+        Ok(any.then_some(sides))
+    }
+
+    /// Whether what a step finds is worth looking up again to drop some of these rows.
+    fn tells(&self, s: &Step, to: &Plan) -> bool {
+        if s.what.round != Round::Only || !same::is_short(&s.rows) || !same::is_short(to) {
+            return false;
+        }
+        let (there, here) = (odds::rows(&s.rows, self.files), odds::rows(to, self.files));
+        self.eager || s.share(self.files) < 0.5 && there.zip(here).is_some_and(|(t, h)| t * 100.0 < h)
+    }
+
     /// Follows references from the table they are in, where that takes less work.
     fn nest(&self, from: &Plan, mut steps: Vec<Step>, fields: &[FieldRef]) -> Result<Vec<Step>> {
         for i in (1..steps.len()).rev() {
@@ -94,7 +160,7 @@ impl Order<'_> {
             let Some(unique) = steps[s].unique else { continue };
             // A row that wasn't found has no reference either, which mustn't find anything.
             let missing = steps[i].nulls && !steps[s].inner;
-            if missing && steps[i].what.key.nullable(&steps[i].rows.schema())? || !self.worth_it(from, &steps, s, i) {
+            if missing && !steps[i].has_all_keys()? || !self.worth_it(from, &steps, s, i) {
                 continue;
             }
             let new = steps.remove(i);
@@ -121,9 +187,15 @@ impl Order<'_> {
         };
         let others = steps.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, s)| s.share(self.files));
         let here = rows * others.product::<f64>();
+        // Rows there are stored, or only those with the keys of the rows here if few of those are left by then.
+        let share = steps[s].share(self.files);
+        let before =
+            |t: &&Step| t.share(self.files) < share && column(&t.key).is_some_and(|k| !steps[s].cols.contains(&k));
+        let left = rows * steps.iter().filter(before).map(|t| t.share(self.files)).product::<f64>();
+        let stored = if few(left, there) { left } else { there };
         // What is found has to be stored with the rows there, too.
         let more = COPY * steps[i].cols.len() as f64;
-        there + (STORE + more) * there * steps[i].share(self.files) < STORE * there + here
+        there + (STORE + more) * there * steps[i].share(self.files) < STORE * stored + here
     }
 
     /// Where two tables were joined and steps follow references of one of them, follows those before joining if that
@@ -187,8 +259,13 @@ impl Order<'_> {
     /// with their keys.
     fn first(&self, rows: Option<f64>, key: &Phys, plan: &Plan, s: &Step) -> Result<(Plan, Option<First>)> {
         let there = odds::rows(&s.rows, self.files);
-        let few = rows.zip(there).is_some_and(|(r, t)| t > LEAST as f64 && r * (MANY as f64) < t);
-        if (few || self.eager)
+        // Groups are all made before the first one comes, so they can just as well go first if they aren't many.
+        let groups = down::<GroupExec>(plan).filter(|g| g.outer.is_none());
+        let some = match groups.map(|g| odds::rows(&g.rows, self.files)) {
+            Some(most) => most.zip(there).is_some_and(|(r, t)| t > LEAST as f64 && r < t),
+            None => rows.zip(there).is_some_and(|(r, t)| few(r, t)),
+        };
+        if (some || self.eager)
             && key.data_type(&plan.schema())? == DataType::Int64
             && let Some(c) = column(&s.what.key)
         {
@@ -196,6 +273,7 @@ impl Order<'_> {
             if let Some(from) = read_wanted(&s.rows, c, &wanted)? {
                 // Tests take both ways: some of their tables have more rows than this, and some don't.
                 let most = there.map_or(usize::MAX, |t| (t as usize / MANY).max(LEAST));
+                let most = if groups.is_some() { usize::MAX } else { most };
                 let most = if self.eager { 5 } else { most };
                 return Ok((from, Some(First { wanted, most })));
             }
@@ -235,22 +313,27 @@ impl Order<'_> {
     }
 }
 
+/// Whether there are so few rows that they had better go first, and only what they refer to is read from the others.
+fn few(rows: f64, there: f64) -> bool {
+    there > LEAST as f64 && rows * (MANY as f64) < there
+}
+
 /// An expression with its columns replaced.
-fn moved(e: Phys, to: impl Fn(usize) -> Phys) -> Result<Phys> {
+pub fn moved(e: Phys, to: impl Fn(usize) -> Phys) -> Result<Phys> {
     Ok(e.transform(|e| Ok(column(&e).map_or(Transformed::no(e), |i| Transformed::yes(to(i)))))?.data)
 }
 
 /// References that are followed one after the other.
-struct Chain {
-    from: Plan,
-    steps: Vec<Step>,
+pub struct Chain {
+    pub from: Plan,
+    pub steps: Vec<Step>,
     /// The columns of `from`, and then those that each step adds.
-    fields: Vec<FieldRef>,
+    pub fields: Vec<FieldRef>,
     /// Which of them the plan gives.
-    out: Vec<usize>,
+    pub out: Vec<usize>,
 }
 
-fn flat(plan: &Plan) -> Result<Chain> {
+pub fn flat(plan: &Plan) -> Result<Chain> {
     if let Some(p) = down::<ProjectionExec>(plan)
         && let Some(only) = p.expr().iter().map(|e| column(&e.expr)).collect::<Option<Vec<_>>>()
     {

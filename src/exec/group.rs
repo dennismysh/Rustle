@@ -410,6 +410,17 @@ pub struct What {
 }
 
 impl What {
+    #[cfg(not(target_family = "wasm"))]
+    pub fn new(
+        key: Phys,
+        aggs: Vec<Arc<AggregateFunctionExpr>>,
+        round: Round,
+        schema: SchemaRef,
+        out: Vec<Phys>,
+    ) -> What {
+        What { key, aggs, round, schema, out }
+    }
+
     /// The columns each total is worked out from. `constants` are those that came up before, to use again.
     fn values(&self, b: &RecordBatch, constants: &mut Constants) -> Result<Vec<Vec<ArrayRef>>> {
         let n = b.num_rows();
@@ -623,7 +634,7 @@ fn numbers(a: &ArrayRef, texts: impl FnOnce(&ArrayRef) -> Option<Result<Int64Arr
         _ => cast(a, &DataType::Int64)?.as_primitive::<Int64Type>().clone(),
     })
 }
-fn is_key(t: &DataType) -> bool {
+pub fn is_key(t: &DataType) -> bool {
     t.is_string() || matches!(t, DataType::Int64 | DataType::Int32 | DataType::Date32)
 }
 
@@ -1145,7 +1156,7 @@ impl fmt::Debug for UseGroupExec {
 
 impl PhysicalOptimizerRule for UseGroupExec {
     fn optimize(&self, plan: Plan, _: &ConfigOptions) -> Result<Plan> {
-        let plan = share_groups(total_before_following(rewrite(plan, self)?, self.eager)?)?;
+        let plan = share_groups(total_before_following(rewrite(plan, self)?, self)?)?;
         #[cfg(not(target_family = "wasm"))]
         let plan = super::order::Order { files: &*self.files, eager: self.eager }.rewrite(plan)?;
         Ok(plan)
@@ -1499,6 +1510,9 @@ fn group(last: &AggregateExec, how: &UseGroupExec) -> Result<Option<Plan>> {
     }
     #[cfg(not(target_family = "wasm"))]
     if by.expr().len() > 1 {
+        if let Some(new) = super::after::by_key(last, first)? {
+            return Ok(Some(new));
+        }
         return by_texts(last, first, how);
     }
     #[cfg(target_family = "wasm")]
@@ -1616,15 +1630,15 @@ fn keeps_columns(p: &Plan) -> Option<&Plan> {
 
 /// When rows are grouped by a field of the row they refer to, totals them by the reference first. That leaves only a
 /// row for each reference to follow. Sales by category become sales by product, then by the product's category.
-fn total_before_following(plan: Plan, eager: bool) -> Result<Plan> {
+fn total_before_following(plan: Plan, how: &UseGroupExec) -> Result<Plan> {
     let children =
-        plan.children().into_iter().cloned().map(|c| total_before_following(c, eager)).collect::<Result<Vec<_>>>()?;
+        plan.children().into_iter().cloned().map(|c| total_before_following(c, how)).collect::<Result<Vec<_>>>()?;
     let plan = if children.is_empty() { plan } else { with_children(plan, children)? };
     let Some(g) = down::<GroupExec>(&plan).filter(|g| g.what.round == Round::Only) else { return Ok(plan) };
-    Ok(two_rounds(g, eager)?.unwrap_or(plan))
+    Ok(two_rounds(g, how)?.unwrap_or(plan))
 }
 
-fn two_rounds(g: &GroupExec, eager: bool) -> Result<Option<Plan>> {
+fn two_rounds(g: &GroupExec, how: &UseGroupExec) -> Result<Option<Plan>> {
     let Some(p) = down::<ProjectionExec>(&g.rows) else { return Ok(None) };
     let Some(f) = down::<GroupExec>(p.input()).filter(|f| f.projection.is_none()) else { return Ok(None) };
     let Some(o) = f.outer.as_ref().filter(|o| o.first.is_none()) else { return Ok(None) };
@@ -1632,7 +1646,10 @@ fn two_rounds(g: &GroupExec, eager: bool) -> Result<Option<Plan>> {
     let from = |i: usize| p.expr()[i].expr.downcast_ref::<Column>().map(|c| c.index());
     let Some(key) = column(&g.what.key).and_then(from).filter(|i| *i >= split) else { return Ok(None) };
     let few = matches!((row_count(&f.rows)?, row_count(&o.plan)?), (Some(a), Some(b)) if a.saturating_mul(20) < b);
-    if !few && !eager {
+    // A reference that drops many rows had better do that before they are totalled.
+    #[cfg(not(target_family = "wasm"))]
+    let few = few && !(o.inner && super::odds::share(&f.rows, &*how.files).is_some_and(|s| s < 0.5));
+    if !few && !how.eager {
         return Ok(None);
     }
     // The rows as they were, without what comes from following the reference, and then the reference itself.
@@ -1865,6 +1882,13 @@ pub fn table(schema: &SchemaRef, c: usize) -> Result<What> {
     let out = (0..order.len()).map(|i| Arc::new(Column::new(name(i), at(i))) as Phys).collect();
     let key = Arc::new(Column::new(name(c), c));
     Ok(What { key, aggs, round: Round::Only, schema: Arc::new(schema.project(&order)?), out })
+}
+
+/// The same groups, to see only whether a row has one.
+#[cfg(not(target_family = "wasm"))]
+pub fn only_key(what: &What) -> Result<What> {
+    let schema = Arc::new(what.schema.project(&[0])?);
+    Ok(What { key: what.key.clone(), aggs: vec![], round: what.round, schema, out: vec![] })
 }
 
 #[cfg(test)]
