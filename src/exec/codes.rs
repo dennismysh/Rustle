@@ -4,15 +4,16 @@
 //! only to group by it costs more than the grouping, so this asks for the numbers instead, wherever a text column
 //! goes nowhere but into a [`GroupExec`]'s key.
 use super::group::{GroupExec, Outer, Phys, Plan, column, down, uses, with_children};
+use super::odds::known;
 use super::pairs::together;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
-use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
 use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
+use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -48,7 +49,7 @@ pub fn codes() -> DataType {
     DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
 }
 
-fn retyped(s: &Schema, i: usize) -> Schema {
+pub fn retyped(s: &Schema, i: usize) -> Schema {
     let change = |(j, f): (usize, &Arc<Field>)| {
         if i == j { Arc::new(f.as_ref().clone().with_data_type(codes())) } else { f.clone() }
     };
@@ -197,22 +198,27 @@ impl UseCodes {
         Ok(Some(DataSourceExec::from_data_source(config)))
     }
 
-    /// Whether every file keeps this column as codes throughout. Files switch to plain text when there are too many
-    /// distinct ones, and turning that into codes would be slow.
     fn is_coded(&self, c: &FileScanConfig, name: &str) -> bool {
-        let mut files = c.file_groups.iter().flat_map(|g| g.iter());
-        files.all(|f| {
-            let Some(known) = self.files.get(&f.object_meta.location) else { return false };
-            let Some(m) = known.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>() else { return false };
-            m.parquet_metadata().row_groups().iter().all(|g| {
-                let col = g.columns().iter().find(|c| c.column_path().parts() == [name]);
-                // Plain text takes at least four bytes each, for its length.
-                col.is_some_and(|c| {
-                    let codes =
-                        c.uncompressed_size() - c.dictionary_page_offset().map_or(0, |d| c.data_page_offset() - d);
-                    c.dictionary_page_offset().is_some() && (self.eager || codes < c.num_values() * 4)
-                })
-            })
-        })
+        known(&*self.files, &c.file_groups).is_some_and(|files| is_coded(&files, name, self.eager))
     }
+}
+
+/// Whether every file keeps this column as codes throughout. Files switch to plain text when there are too many distinct
+/// ones, and turning that into codes would be slow. With `eager`, any codes are good enough.
+pub fn is_coded(files: &[Arc<ParquetMetaData>], name: &str, eager: bool) -> bool {
+    let mut last = None;
+    files.iter().all(|m| {
+        // Parts of the same file say the same.
+        if last.replace(Arc::as_ptr(m)) == Some(Arc::as_ptr(m)) {
+            return true;
+        }
+        let columns = m.file_metadata().schema_descr().columns();
+        let Some(at) = columns.iter().position(|c| c.path().parts() == [name]) else { return false };
+        m.row_groups().iter().all(|g| {
+            let c = g.column(at);
+            // Plain text takes at least four bytes each, for its length.
+            let codes = c.uncompressed_size() - c.dictionary_page_offset().map_or(0, |d| c.data_page_offset() - d);
+            c.dictionary_page_offset().is_some() && (eager || codes < c.num_values() * 4)
+        })
+    })
 }

@@ -180,6 +180,15 @@ fn root(c: &Core) -> Option<Slot> {
     }
 }
 
+/// A whole number or a day that was written down.
+fn written(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Literal(ScalarValue::Int64(n), _) => *n,
+        Expr::Literal(ScalarValue::Date32(n), _) => n.map(i64::from),
+        _ => None,
+    }
+}
+
 /// Whether working out a condition can't stop the query, though it may still be unknown.
 fn harmless(c: &Core) -> bool {
     match c {
@@ -1804,6 +1813,23 @@ impl Planner<'_> {
         let risky = a.risky || b.risky;
         let day = 86_400_000_000i64;
         let i64s = |e: Expr| cast(e, DataType::Int64);
+        // Written numbers are worked out right here, so that tests with them can be moved to where rows are read.
+        if let (Some(x), Some(y)) = (written(&a.e), written(&b.e)) {
+            let days = a.dt == DataType::Date32;
+            let y = if days { y / day } else { y };
+            let done = match op {
+                Op::Add => x.checked_add(y),
+                Op::Sub => x.checked_sub(y),
+                _ => x.checked_mul(y),
+            };
+            match (&a.dt, &b.dt, done) {
+                (DataType::Int64, DataType::Int64, Some(n)) => return Ok(Scalar { e: lit(n), risky, ..a }),
+                (DataType::Date32, DataType::Int64, Some(n)) if i32::try_from(n).is_ok() => {
+                    return Ok(Scalar { e: lit(ScalarValue::Date32(Some(n as i32))), risky, ..a });
+                }
+                _ => {}
+            }
+        }
         let s = match (&a.dt, &b.dt) {
             (DataType::Date32, DataType::Date32) => {
                 let days = i64s(cast(a.e, DataType::Int32)) - i64s(cast(b.e, DataType::Int32));

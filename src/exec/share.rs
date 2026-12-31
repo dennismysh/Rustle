@@ -4,72 +4,48 @@
 //! finishes well after the others, which have nothing left to do. A thread that is done does take the next part that
 //! nobody has started, so all that's missing is more parts. They start large and get smaller towards the end, because
 //! only the last ones decide how long threads wait for each other.
-use super::group::{GroupExec, Phys, Plan, down, with_children};
+use super::group::{GroupExec, Phys, Plan, down};
 use super::keys::IsWanted;
-use datafusion::common::Result;
-use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 
 /// The smallest part worth opening a file for, in bytes.
-const LEAST: u64 = 1 << 20;
+pub const LEAST: u64 = 1 << 20;
 /// No part has to be smaller than one in this many.
 const MOST: u64 = 256;
 
-#[derive(Debug)]
-pub struct ShareFiles {
-    pub least: u64,
+/// The same scan with its files cut into more parts. `best` says that a step above looks for the best few rows.
+pub fn share(s: &DataSourceExec, best: bool, least: u64) -> Option<Plan> {
+    let any: &dyn std::any::Any = s.data_source().as_ref();
+    let c = any.downcast_ref::<FileScanConfig>()?;
+    let source: &dyn std::any::Any = c.file_source().as_ref();
+    // Threads take parts from each other only where the order of rows doesn't matter.
+    if !source.is::<ParquetSource>()
+        || c.file_groups.len() < 2
+        || c.preserve_order
+        || !c.output_ordering.is_empty()
+        || c.output_partitioning.is_some()
+        || c.limit.is_some()
+        || best && c.file_source().filter().is_some_and(|f| learns(&f))
+    {
+        return None;
+    }
+    let files: Vec<&PartitionedFile> = c.file_groups.iter().flat_map(|g| g.iter()).collect();
+    let parts = cut(&files.iter().map(|f| f.range()).collect::<Vec<_>>(), c.file_groups.len(), least);
+    // All parts end up in one queue, in this order, whichever group they are in.
+    let parts = parts.into_iter().map(|(i, from, to)| files[i].clone().with_range(from as i64, to as i64));
+    let parts: Vec<_> = parts.collect();
+    let each = parts.len().div_ceil(c.file_groups.len());
+    let mut groups: Vec<_> = parts.chunks(each.max(1)).map(|p| FileGroup::new(p.to_vec())).collect();
+    groups.resize_with(c.file_groups.len(), || FileGroup::new(vec![]));
+    let config = FileScanConfigBuilder::from(c.clone()).with_file_groups(groups).build();
+    Some(DataSourceExec::from_data_source(config))
 }
-
-impl ShareFiles {
-    /// With `eager`, small files are cut up too.
-    pub fn new(eager: bool) -> ShareFiles {
-        ShareFiles { least: if eager { 1 } else { LEAST } }
-    }
-
-    fn rewrite(&self, plan: Plan, best: bool) -> Result<Plan> {
-        let below = plan.children().into_iter().cloned().zip(best_asked(&plan, best));
-        let children = below.map(|(c, best)| self.rewrite(c, best)).collect::<Result<Vec<_>>>()?;
-        if !children.is_empty() {
-            return with_children(plan, children);
-        }
-        Ok(down::<DataSourceExec>(&plan).and_then(|s| self.share(s, best)).unwrap_or(plan))
-    }
-
-    fn share(&self, s: &DataSourceExec, best: bool) -> Option<Plan> {
-        let any: &dyn std::any::Any = s.data_source().as_ref();
-        let c = any.downcast_ref::<FileScanConfig>()?;
-        let source: &dyn std::any::Any = c.file_source().as_ref();
-        // Threads take parts from each other only where the order of rows doesn't matter.
-        if !source.is::<ParquetSource>()
-            || c.file_groups.len() < 2
-            || c.preserve_order
-            || !c.output_ordering.is_empty()
-            || c.output_partitioning.is_some()
-            || c.limit.is_some()
-            || best && c.file_source().filter().is_some_and(|f| learns(&f))
-        {
-            return None;
-        }
-        let files: Vec<&PartitionedFile> = c.file_groups.iter().flat_map(|g| g.iter()).collect();
-        let parts = cut(&files.iter().map(|f| f.range()).collect::<Vec<_>>(), c.file_groups.len(), self.least);
-        // All parts end up in one queue, in this order, whichever group they are in.
-        let parts = parts.into_iter().map(|(i, from, to)| files[i].clone().with_range(from as i64, to as i64));
-        let parts: Vec<_> = parts.collect();
-        let each = parts.len().div_ceil(c.file_groups.len());
-        let mut groups: Vec<_> = parts.chunks(each.max(1)).map(|p| FileGroup::new(p.to_vec())).collect();
-        groups.resize_with(c.file_groups.len(), || FileGroup::new(vec![]));
-        let config = FileScanConfigBuilder::from(c.clone()).with_file_groups(groups).build();
-        Some(DataSourceExec::from_data_source(config))
-    }
-}
-
 /// Whether a filter gets stricter while rows are read, as it does when looking for the best few. Equal parts then find
 /// good rows sooner, because one of them starts near the end of the file, and rows are often in some order.
 pub fn learns(filter: &Phys) -> bool {
@@ -106,18 +82,6 @@ fn cut(ranges: &[(u64, u64)], threads: usize, least: u64) -> Vec<(usize, u64, u6
         }
     }
     parts
-}
-
-impl PhysicalOptimizerRule for ShareFiles {
-    fn optimize(&self, plan: Plan, _: &ConfigOptions) -> Result<Plan> {
-        self.rewrite(plan, false)
-    }
-    fn name(&self) -> &str {
-        "share_files"
-    }
-    fn schema_check(&self) -> bool {
-        true
-    }
 }
 
 #[cfg(test)]

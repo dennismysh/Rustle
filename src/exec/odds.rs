@@ -17,7 +17,7 @@ use datafusion::physical_expr::{ScalarFunctionExpr, split_conjunction};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Of one column.
@@ -47,15 +47,35 @@ const RANGE: f64 = 0.3;
 const EITHER: f64 = 0.5;
 
 impl Facts {
-    pub fn new(table: &Schema, stats: &Statistics, files: &[Arc<ParquetMetaData>]) -> Facts {
+    /// Finds out about the columns in `needed` only.
+    pub fn new(table: &Schema, stats: &Statistics, files: &[Arc<ParquetMetaData>], needed: &HashSet<usize>) -> Facts {
+        // A file that is read in parts is listed for each of them.
+        let mut different: Vec<&Arc<ParquetMetaData>> = vec![];
+        for f in files {
+            if different.last().is_none_or(|d| !Arc::ptr_eq(d, f)) {
+                different.push(f);
+            }
+        }
+        // Where each file has the parts of a column. It's the same place throughout a file.
+        let places = |name: &str| -> Vec<(&ParquetMetaData, Vec<usize>)> {
+            let at = |f: &&'_ Arc<ParquetMetaData>| {
+                let all = f.file_metadata().schema_descr().columns();
+                (0..all.len()).filter(|i| all[*i].path().parts()[0] == name).collect()
+            };
+            different.iter().map(|f| (f.as_ref(), at(f))).collect()
+        };
         let one = |i: usize| {
-            let (mut fact, mut rows, mut bytes) = (Fact::default(), 0, 0);
+            let (mut fact, mut rows, mut bytes) = (Fact { distinct: 1.0, ..Fact::default() }, 0, 0);
+            if !needed.contains(&i) {
+                return fact;
+            }
             if let Some(s) = stats.column_statistics.get(i) {
                 fact.ends = s.min_value.get_value().and_then(number).zip(s.max_value.get_value().and_then(number));
             }
-            for g in files.iter().flat_map(|m| m.row_groups()) {
+            let places = places(table.field(i).name());
+            for (g, at) in places.iter().flat_map(|(f, at)| f.row_groups().iter().map(move |g| (g, at))) {
                 rows += g.num_rows();
-                for c in g.columns().iter().filter(|c| c.column_path().parts()[0] == *table.field(i).name()) {
+                for c in at.iter().map(|i| g.column(*i)) {
                     bytes += c.uncompressed_size();
                     let width = match c.column_type() {
                         Type::INT32 | Type::FLOAT => 4,
@@ -95,7 +115,7 @@ impl Facts {
     /// takes longer than reading everything at once, unless there is much that needn't be read.
     pub fn look_first<'a>(&self, test: &Phys, out: impl Iterator<Item = &'a Phys>) -> bool {
         let seen = collect_columns(test);
-        let rest: std::collections::HashSet<_> = out.flat_map(collect_columns).filter(|c| !seen.contains(c)).collect();
+        let rest: HashSet<_> = out.flat_map(collect_columns).filter(|c| !seen.contains(c)).collect();
         let rest: f64 = rest.iter().map(|c| self.0[c.index()].bytes).sum();
         let odds = self.odds(test);
         odds < 0.001 || odds < 0.05 && rest > 32.0
@@ -162,6 +182,11 @@ impl Facts {
     }
 }
 
+/// The columns that some expressions read.
+pub fn needed<'a>(exprs: impl Iterator<Item = &'a Phys>) -> HashSet<usize> {
+    exprs.flat_map(collect_columns).map(|c| c.index()).collect()
+}
+
 /// What files say about themselves, if that was read before.
 pub fn known(files: &FileMetadataCache, groups: &[FileGroup]) -> Option<Vec<Arc<ParquetMetaData>>> {
     let one = |f: &PartitionedFile| {
@@ -202,10 +227,12 @@ fn guess(p: &Plan, files: &FileMetadataCache) -> Option<Guess> {
         let any: &dyn std::any::Any = c.file_source().as_ref();
         let source = any.downcast_ref::<ParquetSource>()?;
         let known = known(files, &c.file_groups)?;
-        let facts = Facts::new(source.table_schema().table_schema(), &c.statistics(), &known);
+        let (test, cols) = (source.filter(), source.projection()?);
+        let needed = needed(test.iter().chain(cols.iter().map(|e| &e.expr)));
+        let facts = Facts::new(source.table_schema().table_schema(), &c.statistics(), &known, &needed);
         let rows: i64 = known.iter().map(|m| m.file_metadata().num_rows()).sum();
-        let odds = source.filter().map_or(1.0, |f| facts.odds(&f));
-        let facts = facts.of(source.projection()?.iter().map(|e| &e.expr));
+        let odds = test.map_or(1.0, |f| facts.odds(&f));
+        let facts = facts.of(cols.iter().map(|e| &e.expr));
         return Some(Guess { rows: rows as f64 * odds, all: rows as f64, facts });
     }
     if let Some(f) = down::<FilterExec>(p) {
