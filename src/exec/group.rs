@@ -17,7 +17,7 @@ use super::texts::{Seen, Texts};
 use super::total;
 use crate::store::scan::RemoteExec;
 use datafusion::arrow::array::*;
-use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
+use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{cast, concat, interleave, take};
 use datafusion::arrow::datatypes::*;
 use datafusion::common::config::ConfigOptions;
@@ -526,7 +526,7 @@ impl Shared {
             which.push(p as u8);
         }
         let slice = |v: &[Vec<ArrayRef>], at: usize, len: usize| -> Vec<Vec<ArrayRef>> {
-            v.iter().map(|v| v.iter().map(|a| a.slice(at, len)).collect()).collect()
+            v.iter().map(|v| v.iter().map(|a| own_items(a.slice(at, len))).collect()).collect()
         };
         let mut todo: Vec<(usize, Int64Array, Vec<Vec<ArrayRef>>)> = vec![];
         if runs.len() <= n / 32 + 1 {
@@ -624,6 +624,20 @@ impl Shared {
     }
 }
 
+/// The same sets without the items of others beside them. A total keeps, and counts, all items that come with a set, and
+/// each part gets some of the same sets: without this, items are counted once for every part.
+fn own_items(a: ArrayRef) -> ArrayRef {
+    let Some(sets) = a.as_list_opt::<i32>() else { return a };
+    let (first, last) = (sets.value_offsets()[0], sets.value_offsets()[sets.len()]);
+    if (last - first) as usize == sets.values().len() {
+        return a;
+    }
+    let DataType::List(item) = sets.data_type() else { unreachable!() };
+    let ends = OffsetBuffer::new(sets.value_offsets().iter().map(|o| o - first).collect());
+    let items = sets.values().slice(first as usize, (last - first) as usize);
+    Arc::new(ListArray::new(item.clone(), ends, items, sets.nulls().cloned()))
+}
+
 /// A key column as whole numbers.
 fn numbers(a: &ArrayRef, texts: impl FnOnce(&ArrayRef) -> Option<Result<Int64Array>>) -> Result<Int64Array> {
     if a.data_type().is_string() || matches!(a.data_type(), DataType::Dictionary(..)) {
@@ -651,6 +665,8 @@ struct Groups {
     /// The outer rows, if they were read first.
     first: Vec<Start>,
     mem: MemoryReservation,
+    /// The room that sets in `cols` take, for each part.
+    sets: Vec<MemoryReservation>,
 }
 
 impl fmt::Debug for Groups {
@@ -752,8 +768,16 @@ async fn build(
     let texts = texts.map(Arc::new);
     for (p, t) in parts.into_iter().enumerate() {
         let (what, wanted, texts) = (what.clone(), wanted.clone(), texts.clone());
+        // Sets are put together from pieces of batches that several parts share. Those stay until all parts are done, so
+        // there has to be room for both.
+        let sets = what.schema.fields().iter().any(|f| f.data_type().is_list());
+        let room = sets.then(|| mem.new_empty());
         tasks.spawn(async move {
             let mut t = t.into_inner().unwrap();
+            let pieces = t.bytes.saturating_sub(t.index.bytes());
+            if let Some(room) = &room {
+                room.try_grow(pieces)?;
+            }
             let rows = t.index.keys.len();
             let keys = t.index.all();
             let keys: ArrayRef = if let Some(t) = texts { Arc::new(t.texts(&keys)) } else { Arc::new(keys) };
@@ -770,8 +794,12 @@ async fn build(
                 cols,
                 &RecordBatchOptions::new().with_row_count(Some(rows)),
             )?;
-            let cols = wanted.iter().map(|i| what.out[*i].evaluate(&b)?.into_array(rows)).collect::<Result<_>>()?;
-            Ok::<_, DataFusionError>((p, t.index, cols, rows))
+            let cols = wanted.iter().map(|i| what.out[*i].evaluate(&b)?.into_array(rows));
+            let cols = cols.collect::<Result<Vec<ArrayRef>>>()?;
+            if let Some(room) = &room {
+                room.try_resize(cols.iter().map(|c| c.get_array_memory_size()).sum())?;
+            }
+            Ok::<_, DataFusionError>((p, t.index, cols, rows, room.map(|r| (r, pieces))))
         });
     }
     let mut done = vec![];
@@ -779,8 +807,12 @@ async fn build(
         done.push(r.map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??);
     }
     done.sort_by_key(|d| d.0);
-    let mut g = Groups { texts, index: vec![], cols: vec![], rows: vec![], texts_of: vec![], first, mem };
-    for (_, i, c, n) in done {
+    let mut g = Groups { texts, index: vec![], cols: vec![], rows: vec![], texts_of: vec![], first, mem, sets: vec![] };
+    for (_, i, c, n, room) in done {
+        if let Some((room, pieces)) = room {
+            g.mem.shrink(pieces);
+            g.sets.push(room);
+        }
         g.index.push(i);
         g.cols.push(c);
         g.rows.push(n);

@@ -44,7 +44,7 @@ use std::task::{Context, Poll};
 type Plan = Arc<dyn ExecutionPlan>;
 type Phys = Arc<dyn PhysicalExpr>;
 
-/// Bytes of sets to write out at a time.
+/// The most bytes of sets to write out at a time.
 const STEP: usize = 64 << 20;
 /// Marks a column that has numbers in place of sets, and says which of the kept ones these are.
 const KEPT: &str = "rustle.set";
@@ -76,7 +76,7 @@ fn place(n: i64) -> (usize, usize) {
 fn is_set(t: &DataType) -> bool {
     matches!(t, DataType::List(x) if !x.data_type().is_primitive())
 }
-fn has_sets(s: &Schema) -> bool {
+pub fn has_sets(s: &Schema) -> bool {
     s.fields().iter().any(|f| is_set(f.data_type()))
 }
 
@@ -91,7 +91,9 @@ pub fn share(plan: Plan, o: &Options) -> Result<Plan> {
         let kept = schema.fields().iter().map(kept).collect();
         // For what comes after, nothing about the rows has changed.
         let properties = p.properties().clone();
-        Ok(Transformed::yes(Arc::new(Unfold { kept, input, properties, memory: o.memory }) as _))
+        // Every partition has a few of these steps on its way, and nobody counts them.
+        let step = o.memory.map_or(STEP, |m| STEP.min(m / 32 / properties.partitioning.partition_count()));
+        Ok(Transformed::yes(Arc::new(Unfold { kept, input, properties, step }) as _))
     })?;
     Ok(changed.data)
 }
@@ -383,14 +385,14 @@ struct Unfold {
     input: Plan,
     kept: Vec<Option<Kept>>,
     properties: Arc<PlanProperties>,
-    memory: Option<usize>,
+    step: usize,
 }
-step!(Unfold, kept, properties, memory);
+step!(Unfold, kept, properties, step);
 
 impl Unfold {
     fn start(&self, input: SendableRecordBatchStream, _: &TaskContext) -> SendableRecordBatchStream {
-        let (kept, schema, memory) = (self.kept.clone(), self.schema(), self.memory);
-        Box::pin(Steps { input, kept, schema, memory, each: HashMap::new(), rest: None })
+        let (kept, schema, step) = (self.kept.clone(), self.schema(), self.step);
+        Box::pin(Steps { input, kept, schema, step, each: HashMap::new(), rest: None })
     }
 }
 
@@ -398,7 +400,8 @@ struct Steps {
     input: SendableRecordBatchStream,
     kept: Vec<Option<Kept>>,
     schema: SchemaRef,
-    memory: Option<usize>,
+    /// The bytes of sets to write out at a time.
+    step: usize,
     /// The bytes that one item of a set takes, by the column and the batch that has the set.
     each: HashMap<(usize, usize), f64>,
     /// Rows to be written out, the bytes that the sets of each one take, and how many are done.
@@ -426,11 +429,10 @@ impl Steps {
 
     fn part(&mut self) -> Result<Option<RecordBatch>> {
         let Some((rows, weights, done)) = self.rest.take() else { return Ok(None) };
-        let step = self.memory.map_or(STEP, |m| STEP.min(m / 32));
         let mut bytes = 0;
         let fits = |w: &&usize| {
             bytes += **w;
-            bytes <= step
+            bytes <= self.step
         };
         let left = &weights[done..];
         let n = left.iter().take_while(fits).count().max(1).min(left.len());

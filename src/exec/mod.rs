@@ -137,7 +137,14 @@ impl datafusion::execution::context::QueryPlanner for Planner {
 }
 
 #[cfg_attr(target_family = "wasm", allow(unused_variables))]
-fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: &Arc<Budget>) -> Result<SessionState> {
+/// `nested` says that rows have sets in them, and may be large.
+fn state(
+    o: &Options,
+    mode: Mode,
+    nested: bool,
+    memory: &Option<Arc<dyn MemoryPool>>,
+    budget: &Arc<Budget>,
+) -> Result<SessionState> {
     let mut config = SessionConfig::new().with_batch_size(BATCH);
     if let Some(n) = o.threads {
         config = config.with_target_partitions(n);
@@ -159,7 +166,9 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
         let share = m / (config.target_partitions() * 16);
         config = config.with_sort_spill_reservation_bytes(share.clamp(64 << 10, 10 << 20));
         if mode != Mode::Hash {
-            config = config.with_batch_size((m >> 14).clamp(512, 8192));
+            // A sorted join writes out the sets of a whole batch at once, which nobody counts.
+            let rows = if nested { (m >> 18).clamp(64, 1024) } else { (m >> 14).clamp(512, 8192) };
+            config = config.with_batch_size(rows);
         }
     }
     let disk = DiskManagerBuilder::default().with_mode(DiskManagerMode::OsTmpDirectory);
@@ -242,6 +251,11 @@ fn sort_everything(plan: Arc<dyn ExecutionPlan>, mode: Mode) -> datafusion::erro
     Ok(changed.data)
 }
 
+/// Whether any step of a plan has rows with sets in them.
+fn nested(plan: &LogicalPlan) -> bool {
+    plan.exists(|p| Ok(sets::has_sets(p.schema().as_arrow()))).unwrap_or(true)
+}
+
 /// Whether a plan gives its rows in an order that was asked for.
 fn is_sorted(plan: &LogicalPlan) -> bool {
     match plan {
@@ -284,12 +298,12 @@ impl Engine {
 
     fn sharing(options: Options, memory: Option<Arc<dyn MemoryPool>>) -> Result<Engine> {
         let budget = Budget::new(options.limits);
-        let ctx = SessionContext::new_with_state(state(&options, Mode::Hash, &memory, &budget)?);
+        let ctx = SessionContext::new_with_state(state(&options, Mode::Hash, false, &memory, &budget)?);
         let free = Budget::new(Limits::default());
         let files = if options.limits.read.is_none() {
             ctx.clone()
         } else {
-            SessionContext::new_with_state(state(&options, Mode::Hash, &memory, &free)?)
+            SessionContext::new_with_state(state(&options, Mode::Hash, false, &memory, &free)?)
         };
         Ok(Engine { ctx, files, options, memory, budget })
     }
@@ -325,6 +339,24 @@ impl Engine {
         self.options.memory
     }
 
+    /// Waits until the parts of a run that failed have stopped, and gives their memory back to the system. Without this
+    /// the next run would need its memory on top of theirs.
+    async fn start_over(&self) {
+        // Other queries can use the same memory, so it may never be all free.
+        #[cfg(not(target_family = "wasm"))]
+        for _ in 0..50 {
+            if self.memory.as_ref().is_none_or(|m| m.reserved() == 0) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        // SAFETY: this is allowed at any time, and changes nothing that is in use.
+        #[cfg(not(target_family = "wasm"))]
+        unsafe {
+            libmimalloc_sys::mi_collect(true)
+        }
+    }
+
     /// Runs a plan, handing over each batch as it arrives. A run that hits the memory limit before
     /// producing anything starts again in a mode that needs less.
     pub async fn run(&self, plan: LogicalPlan, mut each: impl FnMut(RecordBatch) -> Result<()>) -> Result<()> {
@@ -342,6 +374,7 @@ impl Engine {
                             "this query needs more than the {m} MB it was given: {why}"
                         )));
                     }
+                    self.start_over().await;
                 }
                 Err(Failure::Engine(e)) => return Err(e.into()),
                 Err(Failure::Output(e)) => return Err(e),
@@ -397,7 +430,7 @@ impl Engine {
             self.ctx.clone()
         } else {
             SessionContext::new_with_state(
-                state(&self.options, mode, &self.memory, &self.budget).map_err(Failure::Output)?,
+                state(&self.options, mode, nested(plan), &self.memory, &self.budget).map_err(Failure::Output)?,
             )
         };
         let physical = sort_everything(Engine::physical(&ctx, plan).await?, mode)?;
@@ -527,5 +560,31 @@ mod tests {
             }
             assert!(!answers[0].is_empty() && answers[0] == answers[1], "{q}");
         }
+    }
+
+    /// Threads hand their sets over to 64 parts, and each part once counted the items of all the others.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sets_of_groups_are_counted_once() {
+        let rows: String = (0..60_000).map(|i| format!("{i},{},{i}\n", i / 3)).collect();
+        let dir = std::env::temp_dir().join(format!("rustle-{}-once", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t.csv"), format!("id,ref,x\n{rows}")).unwrap();
+        let options = Options { threads: Some(4), memory: Some(15 << 20), ..Options::default() };
+        let mut db = Database::open(&dir, options).unwrap();
+        db.check = false;
+        let q = "table t { key id: Id  ref: t  x: Int  back: many t via ref }\nt | select { id, b: back | select { id, x } }";
+        let plan = db.plan(&compile(q).unwrap(), &Default::default()).await.unwrap();
+        assert!(db.explain(plan.clone()).await.unwrap().contains("GroupExec"));
+        // The first way to run it, before those that need less.
+        let mut n = 0;
+        let mut count = |b: RecordBatch| {
+            n += b.num_rows();
+            Ok(())
+        };
+        let r = db.engine.attempt(&plan, Mode::Hash, &mut false, &mut count).await;
+        if let Err(Failure::Engine(e)) = r {
+            panic!("{e}");
+        }
+        assert_eq!(n, 60_000);
     }
 }
