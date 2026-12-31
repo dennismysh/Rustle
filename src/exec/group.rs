@@ -9,6 +9,8 @@
 //! distinct text gets a number first.
 use super::keys::{IsWanted, Set, Wanted, read_wanted};
 use super::only::{is_unique, only};
+#[cfg(not(target_family = "wasm"))]
+use super::pairs;
 use super::same;
 use super::texts::{Seen, Texts};
 use super::total;
@@ -425,6 +427,37 @@ impl What {
             b.columns()[at - n..at].to_vec()
         });
         Ok(states.collect())
+    }
+
+    /// The same with averages worked out from sums, where those are wanted too.
+    #[cfg(not(target_family = "wasm"))]
+    fn without_averages(&self, rows: &Schema) -> Result<Option<What>> {
+        let needless = total::averages_from_sums(&self.aggs, rows);
+        if self.round != Round::Only || needless.is_empty() {
+            return Ok(None);
+        }
+        let kept: Vec<usize> = (0..self.aggs.len()).filter(|i| needless.iter().all(|n| n.0 != *i)).collect();
+        // The key comes first in the schema.
+        let columns: Vec<usize> = std::iter::once(0).chain(kept.iter().map(|i| i + 1)).collect();
+        let schema = Arc::new(self.schema.project(&columns)?);
+        let column = |i: usize| -> Phys {
+            let at = columns.iter().position(|c| *c == i).expect("sums and counts are kept");
+            Arc::new(Column::new(schema.field(at).name(), at))
+        };
+        let new = |e: Phys| {
+            let Some(i) = e.downcast_ref::<Column>().map(|c| c.index()) else { return Ok(Transformed::no(e)) };
+            let e = match needless.iter().find(|n| n.0 + 1 == i) {
+                Some((_, sum, count)) => {
+                    let out = self.schema.field(i).data_type().clone();
+                    Arc::new(total::FromSum::new(column(sum + 1), column(count + 1), out))
+                }
+                None => column(i),
+            };
+            Ok(Transformed::new(e, true, TreeNodeRecursion::Jump))
+        };
+        let out = self.out.iter().map(|e| Ok(e.clone().transform_down(new)?.data)).collect::<Result<_>>()?;
+        let aggs = kept.iter().map(|i| self.aggs[*i].clone()).collect();
+        Ok(Some(What { key: self.key.clone(), aggs, round: self.round, out, schema }))
     }
 
     /// Whether `out` is `schema` as it is.
@@ -920,6 +953,18 @@ impl GroupExec {
         Ok(GroupExec { groups, shared: self.shared, ..new })
     }
 
+    /// The same with less to add up, if anything is added up twice.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn slimmer(&self) -> Result<Option<GroupExec>> {
+        // Whoever shares these groups goes by the totals they have.
+        if self.shared {
+            return Ok(None);
+        }
+        let Some(what) = self.what.without_averages(&self.rows.schema())? else { return Ok(None) };
+        let (outer, rows, full) = (self.outer.clone(), self.rows.clone(), self.full.clone());
+        GroupExec::new(outer, rows, what, full, self.projection.clone()).map(Some)
+    }
+
     /// The wanted columns of the outer rows, and of the groups.
     pub fn wanted(&self) -> (Vec<usize>, Vec<usize>) {
         let split = self.outer.as_ref().map_or(0, |o| o.plan.schema().fields().len());
@@ -1189,7 +1234,7 @@ fn rewrite(plan: Plan, how: &UseGroupExec) -> Result<Plan> {
     let children = plan.children().into_iter().cloned().map(|c| rewrite(c, how)).collect::<Result<Vec<_>>>()?;
     let plan = if children.is_empty() { plan } else { with_children(plan, children)? };
     if let Some(a) = down::<AggregateExec>(&plan) {
-        return Ok(group(a)?.unwrap_or(plan));
+        return Ok(group(a, how)?.unwrap_or(plan));
     }
     if let Some(j) = down::<HashJoinExec>(&plan) {
         return Ok(join(j)?.unwrap_or(plan));
@@ -1432,7 +1477,7 @@ fn is_simple(a: &Arc<AggregateFunctionExpr>) -> bool {
     !a.is_distinct() && !a.ignore_nulls() && a.order_bys().is_empty() && a.groups_accumulator_supported()
 }
 
-fn group(last: &AggregateExec) -> Result<Option<Plan>> {
+fn group(last: &AggregateExec, how: &UseGroupExec) -> Result<Option<Plan>> {
     let first = match last.mode() {
         AggregateMode::Final | AggregateMode::FinalPartitioned => match down::<AggregateExec>(last.input()) {
             Some(a) if *a.mode() == AggregateMode::Partial => a,
@@ -1444,13 +1489,21 @@ fn group(last: &AggregateExec) -> Result<Option<Plan>> {
     let by = first.group_expr();
     let plain = first.aggr_expr().iter().all(is_simple);
     if !by.is_single()
-        || by.expr().len() != 1
-        || !is_key(last.schema().field(0).data_type())
+        || by.expr().is_empty()
         || !plain
         || first.filter_expr().iter().any(|f| f.is_some())
         || last.limit_options().is_some()
         || first.limit_options().is_some()
     {
+        return Ok(None);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if by.expr().len() > 1 {
+        return by_texts(last, first, how);
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = how;
+    if by.expr().len() > 1 || !is_key(last.schema().field(0).data_type()) {
         return Ok(None);
     }
     let schema = last.schema();
@@ -1461,6 +1514,36 @@ fn group(last: &AggregateExec) -> Result<Option<Plan>> {
         round: Round::Only,
         schema: schema.clone(),
         out,
+    };
+    Ok(Some(Arc::new(GroupExec::new(None, first.input().clone(), what, schema, None)?)))
+}
+
+/// Groups by several short texts.
+#[cfg(not(target_family = "wasm"))]
+fn by_texts(last: &AggregateExec, first: &AggregateExec, how: &UseGroupExec) -> Result<Option<Plan>> {
+    let keys: Vec<Phys> = first.group_expr().expr().iter().map(|e| e.0.clone()).collect();
+    let Some(columns) = keys.iter().map(column).collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let schema = last.schema();
+    let fields = schema.fields();
+    let short = || pairs::are_short(first.input(), &columns, &*how.files);
+    if !fields[..keys.len()].iter().all(|f| f.data_type().is_string()) || !(how.eager || short()) {
+        return Ok(None);
+    }
+    let all = Arc::new(Field::new("together", DataType::Utf8View, false));
+    let own = Schema::new([all].into_iter().chain(fields[keys.len()..].iter().cloned()).collect::<Vec<_>>());
+    let out = fields.iter().enumerate().map(|(i, f)| -> Phys {
+        if i < keys.len() {
+            let all = Arc::new(Column::new("together", 0));
+            return Arc::new(pairs::Piece { all, at: i, data_type: f.data_type().clone() });
+        }
+        Arc::new(Column::new(f.name(), i + 1 - keys.len()))
+    });
+    let what = What {
+        out: out.collect(),
+        key: Arc::new(pairs::Together::new(keys)),
+        aggs: first.aggr_expr().to_vec(),
+        round: Round::Only,
+        schema: Arc::new(own),
     };
     Ok(Some(Arc::new(GroupExec::new(None, first.input().clone(), what, schema, None)?)))
 }

@@ -150,13 +150,18 @@ fn retyped(p: Plan, to: &SchemaRef) -> Result<Plan> {
 }
 
 /// Files keep most decimals in 64 bits, and widening them takes longer than reading them. This gives the table and
-/// the files with such columns as they are stored, so that only the rows that pass have to be widened.
+/// the files with such columns as they are stored, so that only the rows that pass have to be widened. The same goes for
+/// texts that the table wants as codes.
 pub fn narrow(
     table: &SchemaRef,
     groups: &[FileGroup],
     known: &[Arc<ParquetMetaData>],
 ) -> Option<(SchemaRef, Vec<FileGroup>)> {
     let small = |f: &Field| {
+        // The scan only sees by itself that a file has codes if the file doesn't name another type.
+        if matches!(f.data_type(), DataType::Dictionary(..)) {
+            return Some(f.data_type().clone());
+        }
         let DataType::Decimal128(p, s) = f.data_type() else { return None };
         let stored = known.iter().all(|m| {
             let cols = m.file_metadata().schema_descr().columns();

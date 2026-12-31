@@ -4,6 +4,7 @@
 //! only to group by it costs more than the grouping, so this asks for the numbers instead, wherever a text column
 //! goes nowhere but into a [`GroupExec`]'s key.
 use super::group::{GroupExec, Outer, Phys, Plan, column, down, uses, with_children};
+use super::pairs::together;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
@@ -83,6 +84,25 @@ impl UseCodes {
             && let Some(rows) = self.coded(&g.rows, key)?
         {
             plan = Arc::new(g.with(g.outer.clone(), rows, g.full.clone())?);
+        }
+        if let Some(g) = down::<GroupExec>(&plan)
+            && let Some(g) = g.slimmer()?
+        {
+            plan = Arc::new(g);
+        }
+        let mut texts = down::<GroupExec>(&plan).and_then(together).map_or(vec![], |t| t.texts().to_vec());
+        texts.retain({
+            let mut seen = std::collections::HashSet::new();
+            move |t| seen.insert(t.clone())
+        });
+        for t in texts {
+            if let Some(g) = down::<GroupExec>(&plan)
+                && let Some(key) = column(&t)
+                && !g.what.aggs.iter().any(|a| a.expressions().iter().any(|e| uses(e, key)))
+                && let Some(rows) = self.coded(&g.rows, key)?
+            {
+                plan = Arc::new(g.with(g.outer.clone(), rows, g.full.clone())?);
+            }
         }
         if let Some(g) = down::<GroupExec>(&plan)
             && let Some(o) = &g.outer
