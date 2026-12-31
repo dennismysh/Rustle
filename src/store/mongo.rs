@@ -384,6 +384,21 @@ fn usual(c: &Column) -> Vec<&'static str> {
         _ => vec![],
     }
 }
+/// Whether a field has one of these texts, exactly. A collection can take `paid` for `Paid` when it compares them, but
+/// not when it looks for bytes.
+fn one_of(path: &str, cases: &[String], folds: bool) -> Value {
+    if !folds {
+        return json!({ "$in": [field(path), cases] });
+    }
+    let x = json!({ "$cond": [{ "$eq": [{ "$type": field(path) }, "string"] }, field(path), ""] });
+    let is = |c: &String| {
+        json!({ "$and": [
+            { "$eq": [{ "$strLenBytes": x }, c.len()] },
+            { "$eq": [{ "$indexOfBytes": [x, c] }, 0] }
+        ] })
+    };
+    json!({ "$or": cases.iter().map(is).collect::<Vec<_>>() })
+}
 fn count(test: Value) -> Value {
     json!({ "$sum": { "$cond": [test, 1, 0] } })
 }
@@ -408,6 +423,7 @@ impl Remote {
             .map_err(fail)?;
         let Some(c) = found.first() else { return Ok(None) };
         let mut p = Promises { id: name.into(), enforced: true, ..Promises::default() };
+        p.folds = c.options.collation.is_some();
         if matches!(c.collection_type, CollectionType::Collection) {
             let c = m.db.collection::<Document>(name);
             p.rows = c.estimated_document_count().await.ok().map(|n| n as usize);
@@ -591,7 +607,7 @@ impl Remote {
             all.push(match cases {
                 None => (c, missing(&c.sql), "nothing in a required field".into()),
                 Some(cases) => {
-                    let known = json!({ "$in": [field(&c.sql), cases] });
+                    let known = one_of(&c.sql, cases, p.folds);
                     let test = json!({ "$and": [{ "$not": [missing(&c.sql)] }, { "$not": [known] }] });
                     (c, test, "a value that isn't one of its enum's cases".into())
                 }
@@ -611,7 +627,7 @@ impl Remote {
                 types.extend(["missing", "null"]);
             }
             let quick = match known {
-                Some(cases) => json!({ "$in": [field(&c.sql), cases] }),
+                Some(cases) => one_of(&c.sql, cases, p.folds),
                 None => json!({ "$in": [{ "$type": field(&c.sql) }, types] }),
             };
             (!of.is_empty()).then(|| json!({ "$or": [quick, { "$not": [{ "$or": of }] }] }))

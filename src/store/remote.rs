@@ -109,6 +109,8 @@ pub struct Promises {
     pub sure: HashSet<String>,
     /// Whether it makes sure of that. SQLite doesn't unless each program that writes asks it to.
     pub enforced: bool,
+    /// Whether a MongoDB collection has its own idea of equal texts.
+    pub folds: bool,
     /// For MongoDB, what its documents turned out to hold.
     pub columns: Vec<Column>,
 }
@@ -183,7 +185,7 @@ pub enum Cell {
     Int(i64),
     Real(f64),
     Text(String),
-    /// Text that isn't UTF-8, as well as it can be shown. Only SQLite stores that.
+    /// Text that isn't valid Unicode, as well as it can be shown. Only SQLite stores that.
     Broken(String),
 }
 
@@ -317,12 +319,22 @@ impl Remote {
                     .all(
                         format!(
                             "SELECT a.attname::text, coalesce(b.typname, t.typname)::text,
-                               format_type(a.atttypid, a.atttypmod), a.attnotnull::int4::int8,
-                               (CASE WHEN t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END)::int8
-                             FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
-                               LEFT JOIN pg_type b ON b.oid = t.typbasetype
+                               format_type(a.atttypid, a.atttypmod),
+                               (a.attnotnull AND r.relkind <> 'f' AND NOT {})::int4::int8,
+                               (CASE WHEN t.typtype = 'd' THEN d.typtypmod ELSE a.atttypmod END)::int8
+                             FROM pg_attribute a JOIN pg_class r ON r.oid = a.attrelid
+                               JOIN pg_type t ON t.oid = a.atttypid
+                               LEFT JOIN LATERAL (
+                                 WITH RECURSIVE up AS (
+                                   SELECT t.typbasetype, t.typtypmod WHERE t.typtype = 'd' UNION ALL
+                                   SELECT n.typbasetype, n.typtypmod FROM up JOIN pg_type n ON n.oid = up.typbasetype
+                                   WHERE n.typtype = 'd')
+                                 SELECT up.* FROM up JOIN pg_type n ON n.oid = up.typbasetype WHERE n.typtype <> 'd'
+                               ) d ON true
+                               LEFT JOIN pg_type b ON b.oid = d.typbasetype
                              WHERE a.attrelid = {id} AND a.attnum > 0 AND NOT a.attisdropped
-                             ORDER BY a.attnum"
+                             ORDER BY a.attnum",
+                            inherited("a.attrelid")
                         ),
                         &[],
                     )
@@ -351,6 +363,8 @@ impl Remote {
                                JOIN pg_attribute b ON b.attrelid = c.confrelid AND b.attnum = c.confkey[1]
                              WHERE c.conrelid = {id} AND c.contype = 'f' AND c.convalidated
                                AND cardinality(c.conkey) = 1 AND NOT {}
+                               AND a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype, 'uuid'::regtype,
+                                 'text'::regtype, 'varchar'::regtype, 'bpchar'::regtype, 'numeric'::regtype)
                                AND NOT EXISTS (SELECT FROM pg_collation l
                                  WHERE l.oid = a.attcollation AND NOT l.collisdeterministic)
                                AND NOT EXISTS (SELECT FROM pg_class t WHERE t.oid = c.confrelid AND t.relrowsecurity)",
@@ -414,7 +428,9 @@ impl Remote {
                 let at = [name.to_string()];
                 let is = "(\"notnull\" OR (pk = 1 AND upper(type) = 'INTEGER'
                     AND (SELECT count(*) FROM pragma_table_info(?1) WHERE pk > 0) = 1))";
-                columns = self.all(format!("SELECT name, type, type, {is} FROM pragma_table_info(?1)"), &at).await?;
+                // The other one leaves out columns that are worked out from others. A hidden 1 belongs to a virtual table.
+                let sql = format!("SELECT name, type, type, {is} FROM pragma_table_xinfo(?1) WHERE hidden <> 1");
+                columns = self.all(sql, &at).await?;
                 unique = self
                     .all(
                         "SELECT 'key', name FROM pragma_table_info(?1) WHERE pk > 0 UNION ALL
@@ -554,11 +570,14 @@ impl Remote {
                  ORDER BY c.relkind IN ('v', 'm'), c.relname COLLATE \"C\""
             }
             MySql => {
-                "SELECT CAST(table_name AS CHAR) FROM information_schema.tables WHERE table_schema = DATABASE()
+                "SELECT CAST(table_name AS CHAR) FROM information_schema.tables
+                 WHERE table_schema = DATABASE() AND table_type <> 'SEQUENCE'
                  ORDER BY table_type LIKE '%VIEW%', table_name"
             }
             Sqlite => {
+                // Shadow tables are where a virtual table keeps its data.
                 "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite~_%' ESCAPE '~'
+                   AND name NOT IN (SELECT name FROM pragma_table_list WHERE type = 'shadow')
                  ORDER BY type, name"
             }
         };
@@ -755,7 +774,8 @@ impl Remote {
                 "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" => Kind::Text,
                 "date" => Kind::Date,
                 "datetime" | "timestamp" => Kind::Instant,
-                "json" | "time" | "set" => Kind::Printed,
+                // MariaDB has the last three.
+                "json" | "time" | "set" | "uuid" | "inet4" | "inet6" => Kind::Printed,
                 _ => return None,
             },
         };
@@ -882,6 +902,7 @@ pub fn decimal(c: &Cell) -> std::result::Result<Option<(i128, u8)>, String> {
             let digits = s.trim_start_matches(['-', '0', '.']).bytes().filter(u8::is_ascii_digit).count();
             let known = digits <= 15 || s.trim_end_matches('0').bytes().filter(u8::is_ascii_digit).count() <= 15;
             if !known {
+                let s = if s.len() > 40 { format!("{x:e}") } else { s };
                 return Err(format!("{s} is stored as a rounded number, so its exact value isn't known"));
             }
             parse_decimal(&s).map(Some).ok_or_else(|| odd(&s))
