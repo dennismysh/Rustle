@@ -432,8 +432,8 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
             }
         }
     }
-    if options.memory.is_some() {
-        free_soon();
+    if let Some(m) = options.memory {
+        free_soon(m);
     }
     if command == "init" {
         if query.is_some() || schema.is_some() || !params.is_empty() || !asking.is_empty() {
@@ -651,13 +651,14 @@ fn big_pages(yes: bool) {
     }
 }
 
-/// Gives freed memory back to the system after 10 ms rather than a second. A query that doesn't fit starts again in
-/// another way, and would need the memory of both attempts.
-fn free_soon() {
+/// Gives freed memory back to the system sooner than after a second, since the limit is about what the program holds. At
+/// once is slower by a few percent, so that is for small limits, where a little more memory matters.
+fn free_soon(limit: usize) {
     /// `mi_option_purge_delay`, which the crate has no name for.
     const DELAY: libmimalloc_sys::mi_option_t = 15;
+    let ms = if limit < 1 << 30 { 0 } else { 10 };
     // SAFETY: this only sets a number that the allocator reads.
-    unsafe { libmimalloc_sys::mi_option_set(DELAY, 10) }
+    unsafe { libmimalloc_sys::mi_option_set(DELAY, ms) }
 }
 
 /// How much memory the program uses, apart from files. `None` if the system doesn't say.
