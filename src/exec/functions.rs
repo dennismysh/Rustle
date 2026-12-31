@@ -89,6 +89,22 @@ macro_rules! by_type {
     };
 }
 
+/// How many bits the largest of some numbers takes, without its sign.
+fn bits<T: ArrowPrimitiveType>(a: &PrimitiveArray<T>) -> u32
+where
+    T::Native: Into<i128>,
+{
+    let all = a.values().iter().fold(0, |bits, x| {
+        let x: i128 = (*x).into();
+        bits | (x ^ (x >> 127)) as u128
+    });
+    // One more, because a negative number's bits are those of the number after it.
+    128 - all.leading_zeros() + 1
+}
+
+/// Numbers with this many bits have at most 38 digits.
+const ROOM: u32 = 126;
+
 /// Arithmetic on decimals. `never` says that the result type has room for every input.
 fn decimal<A: ArrowPrimitiveType, B: ArrowPrimitiveType>(
     op: Math,
@@ -101,7 +117,15 @@ where
     A::Native: Into<i128>,
     B::Native: Into<i128>,
 {
-    if never {
+    // These numbers may have room even if others of their types wouldn't.
+    let fits = || {
+        let (a, b) = (bits(a), bits(b));
+        match op {
+            Math::Mul => a + b <= ROOM,
+            _ => (a + 128 - ua.leading_zeros()).max(b + 128 - ub.leading_zeros()) < ROOM,
+        }
+    };
+    if never || fits() {
         let pairs = a.values().iter().zip(b.values()).map(|(x, y)| ((*x).into(), (*y).into()));
         let out: Vec<i128> = match op {
             Math::Mul => pairs.map(|(x, y): (i128, i128)| x.wrapping_mul(y)).collect(),
@@ -444,6 +468,27 @@ mod tests {
         assert!(r.is_null(0) && r.is_valid(1));
         let r = run(Math::Mul, d(vec![big, 3], 38, 0), d(vec![big, 4], 38, 0));
         assert!(r.is_null(0) && r.as_primitive::<Decimal128Type>().value(1) == 12);
+    }
+    #[test]
+    fn decimals_that_have_no_room_are_missing() {
+        let big = 10i128.pow(38) - 1;
+        let edge = (0..126).step_by(3).flat_map(|i| [1i128 << i, (1 << i) - 1, -(1 << i)]).chain([big, -big, big / 10]);
+        let edge: Vec<i128> = edge.filter(|x| x.abs() <= big).collect();
+        let one = |x: i128, s| Arc::new(Decimal128Array::from(vec![x]).with_data_type(DataType::Decimal128(38, s)));
+        for (x, y) in edge.iter().flat_map(|x| edge.iter().map(move |y| (*x, *y))) {
+            let (a, b) = (i256::from_i128(x), i256::from_i128(y).wrapping_mul(i256::from_i128(1000)));
+            let all = [
+                (Math::Add, 0, a.wrapping_add(b)),
+                (Math::Sub, 0, a.wrapping_sub(b)),
+                (Math::Mul, 3, a.wrapping_mul(i256::from_i128(y))),
+            ];
+            for (op, scale, want) in all {
+                // One by one, so that each decides by itself which way it goes.
+                let got = run(op, one(x, 3), one(y, scale));
+                let got = got.as_primitive::<Decimal128Type>().iter().next().unwrap();
+                assert_eq!(got, want.to_i128().filter(|x| x.abs() <= big), "{op:?} {x} {y}");
+            }
+        }
     }
     #[test]
     fn quotients_round_half_to_even() {

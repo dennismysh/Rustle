@@ -5,21 +5,28 @@
 use super::group::{GroupExec, Phys, Plan, down, scan_filter};
 use super::keys::IsWanted;
 use datafusion::common::JoinType;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
 use std::sync::Arc;
+
+/// What a step reads that only divides rows between threads in another way.
+fn moved(p: &Plan) -> Option<&Plan> {
+    down::<RepartitionExec>(p).map(|r| r.input()).or_else(|| down::<CoalescePartitionsExec>(p).map(|c| c.input()))
+}
 
 /// The rows of a plan, written so that equal text means equal rows, apart from how often each one appears.
 /// Joins that keep every row on their left are left out, since they change nothing else about those rows.
 pub fn rows(p: &Plan) -> String {
-    if let Some(p) = down::<ProjectionExec>(p) {
-        return rows(p.input());
+    if let Some(from) = down::<ProjectionExec>(p).map(|p| p.input()).or_else(|| moved(p)) {
+        return rows(from);
     }
     if let Some(f) = down::<FilterExec>(p) {
         return format!("({} where {})", rows(f.input()), value(f.predicate(), f.input()));
@@ -53,11 +60,42 @@ pub fn rows(p: &Plan) -> String {
     format!("{:p}", Arc::as_ptr(p))
 }
 
+/// Longer text than about this many names isn't worth comparing.
+const LONG: usize = 10_000;
+
+/// Whether what a plan computes can be written out. With `b = a + a`, `c = b + b` and so on, that gets twice as long at
+/// every step.
+pub fn is_short(p: &Plan) -> bool {
+    /// How long each column gets.
+    fn sizes(p: &Plan) -> Option<Vec<usize>> {
+        let below = p.children().into_iter().map(sizes).collect::<Option<Vec<_>>>()?.concat();
+        let size = |e: &Phys| {
+            let mut n = 1;
+            let done = e.apply(|x| {
+                n += x.downcast_ref::<Column>().map_or(1, |c| below[c.index()]);
+                Ok(TreeNodeRecursion::Continue)
+            });
+            done.ok().map(|_| n).filter(|n| *n < LONG)
+        };
+        if let Some(p) = down::<ProjectionExec>(p) {
+            return p.expr().iter().map(|e| size(&e.expr)).collect();
+        }
+        if let Some(f) = down::<FilterExec>(p) {
+            size(f.predicate())?;
+        }
+        let n = p.schema().fields().len();
+        // Joins have the columns of both sides, and others at most a few more than they read.
+        Some(if n == below.len() { below } else { vec![below.into_iter().max().unwrap_or(1); n] })
+    }
+    sizes(p).is_some()
+}
+
 /// Whether equal text from [`rows`] also means that each row appears as often, which only joins can change. It also has
 /// to be settled which rows there are: a filter by keys that are found on the way looks like any other of its kind.
 pub fn as_often(p: &Plan) -> bool {
     let known = down::<ProjectionExec>(p).is_some()
         || down::<FilterExec>(p).is_some()
+        || moved(p).is_some()
         || down::<GroupExec>(p).is_some_and(|g| g.outer.as_ref().is_some_and(|o| o.first.is_none()))
         || down::<DataSourceExec>(p).is_some();
     let waits = scan_filter(p).is_some_and(|f| f.exists(|e| Ok(e.is::<IsWanted>())).unwrap_or(true));
@@ -69,7 +107,7 @@ pub fn value(e: &Phys, p: &Plan) -> String {
     let named = e.clone().transform_down(|x| {
         let Some(c) = x.downcast_ref::<Column>() else { return Ok(Transformed::no(x)) };
         let name = Arc::new(Column::new(&column(p, c.index()), 0)) as Arc<dyn PhysicalExpr>;
-        Ok(Transformed::new(name, true, datafusion::common::tree_node::TreeNodeRecursion::Jump))
+        Ok(Transformed::new(name, true, TreeNodeRecursion::Jump))
     });
     named.map_or_else(|_| format!("{:p}", Arc::as_ptr(e)), |t| t.data.to_string())
 }
@@ -85,6 +123,9 @@ fn groups(g: &GroupExec) -> String {
 }
 
 fn column(p: &Plan, i: usize) -> String {
+    if let Some(from) = moved(p) {
+        return column(from, i);
+    }
     if let Some(p) = down::<ProjectionExec>(p) {
         return value(&p.expr()[i].expr, p.input());
     }
@@ -121,11 +162,7 @@ fn column(p: &Plan, i: usize) -> String {
                     format!("{}({})", a.fun().name(), args.join(", "))
                 }
             };
-            Ok(Transformed::new(
-                Arc::new(Column::new(&name, 0)) as Phys,
-                true,
-                datafusion::common::tree_node::TreeNodeRecursion::Jump,
-            ))
+            Ok(Transformed::new(Arc::new(Column::new(&name, 0)) as Phys, true, TreeNodeRecursion::Jump))
         });
         if let Ok(named) = named {
             return format!("{} of {}", named.data, groups(g));

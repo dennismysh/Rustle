@@ -629,7 +629,10 @@ values and layout. Where two repairs would mean different things, it offers neit
 - **Nested queries are grouped and joined in one step.** `group.rs` keeps one table of groups that all threads share,
   and outer rows look theirs up in place. Text keys are read as the short codes Parquet stores (`codes.rs`). When the
   outer rows are few, they are read first, and only rows with their keys after that (`keys.rs`). Groups that two parts of
-  a query need are made once.
+  a query need are made once, and totals of all rows are worked out from those of their groups.
+- **References that drop the most rows are followed first.** What the files say about themselves gives a guess at how
+  many rows each one leaves (`odds.rs`), and the order they are written in doesn't matter (`order.rs`). The country of a
+  customer is looked up once for each customer, not for each order.
 - **No thread waits long for another.** Large Parquet files are read in parts that get smaller towards the end, and
   whichever thread is free takes the next one (`share.rs`).
 - **Parquet filters run where they cost least.** Most run right after the rows are read, on decimals as narrow as the

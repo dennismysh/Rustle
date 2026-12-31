@@ -5,7 +5,7 @@
 //! keys count up from one, so a bit for each number in the range answers the same question in one step.
 #[cfg(not(target_family = "wasm"))]
 use super::codes::with_filter;
-use super::group::{Phys, Plan, column, down, mix, with_children};
+use super::group::{GroupExec, Phys, Plan, column, down, mix, with_children};
 use crate::store::scan::RemoteExec;
 use datafusion::arrow::array::*;
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
@@ -243,11 +243,17 @@ pub fn read_wanted(p: &Plan, i: usize, wanted: &Wanted) -> Result<Option<Plan>> 
         return column(&from.0).map_or(Ok(None), |from| first_child(p, from, wanted));
     }
     if let Some(j) = down::<HashJoinExec>(p)
-        && matches!(j.join_type(), JoinType::Left | JoinType::Inner)
+        && matches!(j.join_type(), JoinType::Left | JoinType::Inner | JoinType::LeftSemi | JoinType::LeftAnti)
         && !j.contains_projection()
         && i < j.left().schema().fields().len()
     {
         return first_child(p, i, wanted);
+    }
+    if let Some(g) = down::<GroupExec>(p)
+        && let Some(o) = g.outer.as_ref().filter(|o| o.first.is_none())
+    {
+        let i = g.projection.as_ref().map_or(i, |p| p[i]);
+        return if i < o.plan.schema().fields().len() { first_child(p, i, wanted) } else { Ok(None) };
     }
     if let Some(r) = down::<RemoteExec>(p) {
         return Ok(r.with_wanted(i, wanted).map(|r| Arc::new(r) as Plan));

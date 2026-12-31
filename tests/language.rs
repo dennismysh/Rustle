@@ -489,6 +489,9 @@ async fn doubling() {
     // Written out, each of these would be longer than any memory.
     let q = format!("n | with a0 = b {} | where a40 == 0 | count", steps("| with a$1 = a$ + a$ "));
     assert_eq!(run(&d, &format!("{NUMBERS}{q}")).await.unwrap(), [r#"{"value":1}"#]);
+    let same = format!("n | with a0 = b {} | where a40 == 0", steps("| with a$1 = a$ + a$ "));
+    let q = format!("{{ a: {same} | group g | select {{ g, n: rows | count }} | count, b: {same} | count }}");
+    assert_eq!(run(&d, &format!("{NUMBERS}{q}")).await.unwrap(), [r#"{"a":1,"b":1}"#]);
     let q = format!("let v0 = 0\n{}v40", steps("let v$1 = v$ + v$\n"));
     let f = format!("fn f0(x: Int) = x\n{}f40(0)", steps("fn f$1(x: Int) = f$(x) + f$(x)\n"));
     for q in [q, f] {

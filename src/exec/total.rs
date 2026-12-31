@@ -16,15 +16,18 @@ use super::group::{FAR, fetch_soon};
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct TotalFn {
     average: bool,
+    /// Adds up counts, so there is always a sum.
+    counts: bool,
     sig: Signature,
 }
 
-static SUM: LazyLock<Arc<AggregateUDF>> = LazyLock::new(|| total_fn(false));
-static AVG: LazyLock<Arc<AggregateUDF>> = LazyLock::new(|| total_fn(true));
+static SUM: LazyLock<Arc<AggregateUDF>> = LazyLock::new(|| total_fn(false, false));
+static AVG: LazyLock<Arc<AggregateUDF>> = LazyLock::new(|| total_fn(true, false));
+static COUNTS: LazyLock<Arc<AggregateUDF>> = LazyLock::new(|| total_fn(false, true));
 
-fn total_fn(average: bool) -> Arc<AggregateUDF> {
+fn total_fn(average: bool, counts: bool) -> Arc<AggregateUDF> {
     let sig = Signature::any(1, Volatility::Immutable);
-    Arc::new(AggregateUDF::from(TotalFn { average, sig }))
+    Arc::new(AggregateUDF::from(TotalFn { average, counts, sig }))
 }
 
 /// The sum of whole numbers is one too, and the sum of decimals has 38 digits.
@@ -38,6 +41,15 @@ pub fn avg(e: Expr) -> Expr {
 /// Whether this is [`sum`] or [`avg`].
 pub fn is_total(f: &AggregateUDF) -> bool {
     f.inner().is::<TotalFn>()
+}
+
+/// What puts the results of `f` for some groups together to the result for all their rows, if anything can.
+pub fn of_groups(f: &AggregateUDF) -> Option<Arc<AggregateUDF>> {
+    match f.name() {
+        "count" => Some(COUNTS.clone()),
+        "min" | "max" => Some(Arc::new(f.clone())),
+        _ => f.inner().downcast_ref::<TotalFn>().filter(|t| !t.average).map(|_| Arc::new(f.clone())),
+    }
 }
 
 impl AggregateUDFImpl for TotalFn {
@@ -68,6 +80,9 @@ impl AggregateUDFImpl for TotalFn {
         let mut t = self.totals(&a);
         t.resize(1);
         Ok(Box::new(One(t)))
+    }
+    fn is_nullable(&self) -> bool {
+        !self.counts
     }
     fn groups_accumulator_supported(&self, _: AccumulatorArgs) -> bool {
         true

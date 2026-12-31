@@ -26,6 +26,7 @@ use datafusion::functions::expr_fn as sf;
 use datafusion::functions_aggregate::expr_fn as af;
 use datafusion::functions_window::expr_fn as wf;
 use datafusion::logical_expr::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
@@ -147,6 +148,17 @@ fn graft(plan: &LogicalPlan, old: &LogicalPlan, new: &LogicalPlan, drops: bool) 
     Ok(Some(plan.with_new_exprs(plan.expressions(), inputs)?))
 }
 
+/// Whether a plan has at least one row for every row of `rows`, with equal rows perhaps merged.
+fn covers(plan: &LogicalPlan, rows: &LogicalPlan) -> bool {
+    plan == rows
+        || match plan {
+            LogicalPlan::Projection(p) => covers(&p.input, rows),
+            LogicalPlan::Distinct(d) => covers(d.input(), rows),
+            LogicalPlan::Join(j) => j.join_type == JoinType::Left && covers(&j.left, rows),
+            _ => false,
+        }
+}
+
 /// The parts of a condition joined by `&&`.
 fn conditions<'c>(c: &'c Core, out: &mut Vec<&'c Core>) {
     if let Core::Bin(Op::And, a, b) = c {
@@ -180,7 +192,7 @@ fn harmless(c: &Core) -> bool {
 struct Exists<'c> {
     none: bool,
     from: &'c Core,
-    tests: Vec<(Slot, &'c Core)>,
+    tests: Vec<(Slot, Cow<'c, Core>)>,
     /// A test that a row has to fail.
     fails: Option<(Slot, &'c Core)>,
 }
@@ -193,14 +205,19 @@ fn exists(c: &Core) -> Option<Exists<'_>> {
     };
     let (mut from, mut tests) = (&**src, vec![]);
     if let (Agg::Any, Some(p)) = (agg, body) {
-        tests.push((slot, p));
+        tests.push((slot, Cow::Borrowed(p)));
+    }
+    let mut fails = if *agg == Agg::All { body.map(|p| (slot, p)) } else { None };
+    // Failing `a != b` is passing `a == b`, which can become a join.
+    if let Some((_, Core::Bin(Op::Ne, a, b))) = fails {
+        tests.push((slot, Cow::Owned(Core::Bin(Op::Eq, a.clone(), b.clone()))));
+        fails = None;
     }
     while let Core::Where(x, slot, p) = from {
-        tests.push((*slot, &**p));
+        tests.push((*slot, Cow::Borrowed(&**p)));
         from = x;
     }
     tests.reverse();
-    let fails = if *agg == Agg::All { body.map(|p| (slot, p)) } else { None };
     Some(Exists { none: *agg != Agg::Any, from, tests, fails })
 }
 
@@ -1486,8 +1503,12 @@ impl Planner<'_> {
             Some((rows, by, before)) => (rows, by.clone(), before.clone()),
             None => (&g.rows, rel.link.clone(), vec![]),
         };
-        let wide = |rows: &LogicalPlan| graft(&rel.plan, &g.rows, rows, false);
-        let Some(input) = wide(rows)? else { return Ok(None) };
+        // Totals over distinct rows can make the groups too. The rows are gone after that, so there are no more totals.
+        let (input, by, last) = match graft(&rel.plan, &g.rows, rows, false)? {
+            Some(input) => (input, by, false),
+            None if g.totals.is_none() && covers(&rel.plan, &g.rows) => (rel.plan.clone(), rel.link.clone(), true),
+            None => return Ok(None),
+        };
         let mut totals = before;
         let mut names = vec![];
         for a in aggs {
@@ -1514,6 +1535,10 @@ impl Planner<'_> {
         let node = b.project(cols)?.build()?;
         let Some(plan) = graft(&self.frames.last().unwrap().rel.plan, &g.node, &node, true)? else { return Ok(None) };
         self.top().rel.plan = plan;
+        if last {
+            self.groups.remove(i);
+            return Ok(Some(names));
+        }
         let g = &mut self.groups[i];
         (g.node, g.totals) = (node, Some((input, by, totals)));
         Ok(Some(names))

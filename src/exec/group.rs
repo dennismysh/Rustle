@@ -11,6 +11,7 @@ use super::keys::{IsWanted, Set, Wanted, read_wanted};
 use super::only::{is_unique, only};
 use super::same;
 use super::texts::{Seen, Texts};
+use super::total;
 use crate::store::scan::RemoteExec;
 use datafusion::arrow::array::*;
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
@@ -27,12 +28,13 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{ColumnarValue, EmitTo, GroupsAccumulator};
-use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion::physical_expr::expressions::{Column, lit};
-use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::logical_expr::{ColumnarValue, EmitTo, GroupsAccumulator, Operator};
+use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr, conjunction};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{
     Boundedness, ChildrenPropertiesMode, EmissionType, ReplaceChildrenOptions,
 };
@@ -48,13 +50,19 @@ use datafusion::physical_plan::*;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use hashbrown::HashTable;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::task::JoinSet;
 
 pub type Plan = Arc<dyn ExecutionPlan>;
 pub type Phys = Arc<dyn PhysicalExpr>;
+
+/// Outer rows are few if there are this many times more inner ones.
+pub const MANY: usize = 4;
+/// So few rows are always read first when that was planned.
+pub const LEAST: usize = 10_000;
 
 /// Keys in a block, as a power of two.
 const BLOCK: u32 = 8;
@@ -596,7 +604,7 @@ struct Groups {
     /// For columns wanted as codes, every part's texts together and where each part starts.
     texts_of: Vec<Option<(ArrayRef, Vec<usize>)>>,
     /// The outer rows, if they were read first.
-    first: Vec<Vec<RecordBatch>>,
+    first: Vec<Start>,
     mem: MemoryReservation,
 }
 
@@ -622,6 +630,42 @@ pub async fn read_all(plan: &Plan, mem: &MemoryReservation, ctx: &Arc<TaskContex
     Ok(all)
 }
 
+/// Rows that were read already, and the rest if there were more than expected.
+#[derive(Default)]
+struct Start(Vec<RecordBatch>, Mutex<Option<SendableRecordBatchStream>>);
+
+/// Reads all rows of a plan, or stops once there are more than `most`. Says whether these are all.
+async fn read_some(
+    plan: &Plan,
+    most: usize,
+    mem: &MemoryReservation,
+    ctx: &Arc<TaskContext>,
+) -> Result<(Vec<Start>, bool)> {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let mut tasks = JoinSet::new();
+    for p in 0..plan.output_partitioning().partition_count() {
+        let (mut rows, seen) = (plan.execute(p, ctx.clone())?, seen.clone());
+        tasks.spawn(async move {
+            let mut got = vec![];
+            while seen.load(Relaxed) <= most {
+                let Some(b) = rows.next().await else { return Ok((p, got, None)) };
+                let b = b?;
+                seen.fetch_add(b.num_rows(), Relaxed);
+                got.push(b);
+            }
+            Ok::<_, DataFusionError>((p, got, Some(rows)))
+        });
+    }
+    let mut all: Vec<Start> = (0..tasks.len()).map(|_| Start::default()).collect();
+    while let Some(r) = tasks.join_next().await {
+        let (p, b, rest) = r.map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
+        mem.try_grow(b.iter().map(|b| b.get_array_memory_size()).sum())?;
+        all[p] = Start(b, Mutex::new(rest));
+    }
+    let done = all.iter_mut().all(|s| s.1.get_mut().unwrap().is_none());
+    Ok((all, done))
+}
+
 async fn build(
     outer: Option<Outer>,
     plan: Plan,
@@ -633,14 +677,18 @@ async fn build(
     let mem = MemoryConsumer::new("Group").register(ctx.memory_pool());
     let mut first = vec![];
     if let Some(o) = &outer
-        && let Some(wanted) = &o.first
+        && let Some(f) = &o.first
     {
-        first = read_all(&o.plan, &mem, &ctx).await?;
+        let done;
+        (first, done) = read_some(&o.plan, f.most, &mem, &ctx).await?;
         let key = |b: &RecordBatch| numbers(&o.key.evaluate(b)?.into_array(b.num_rows())?, |_| None);
-        let keys = first.iter().flatten().map(key).collect::<Result<Vec<_>>>()?;
-        let set = Set::new(keys.iter(), o.nulls);
-        mem.try_grow(set.bytes())?;
-        wanted.fill(set)?;
+        // With so many rows, most of the others are probably wanted, and all of them are read.
+        if done {
+            let keys = first.iter().flat_map(|s| &s.0).map(key).collect::<Result<Vec<_>>>()?;
+            let set = Set::new(keys.iter(), o.nulls);
+            mem.try_grow(set.bytes())?;
+            f.wanted.fill(set)?;
+        }
     }
     let parts = (0..PARTS).map(|_| Ok(Mutex::new(Table::new(&what, PARTS.ilog2())?))).collect::<Result<_>>()?;
     let texts = what.schema.field(0).data_type().is_string().then(Texts::new);
@@ -716,7 +764,14 @@ pub struct Outer {
     /// Whether a row without a group is dropped.
     pub inner: bool,
     /// Set when these rows are few. They are read first, and only the rows with their keys after that.
-    pub first: Option<Wanted>,
+    pub first: Option<First>,
+}
+
+#[derive(Debug, Clone)]
+pub struct First {
+    pub wanted: Wanted,
+    /// With more rows than this, they aren't few after all.
+    pub most: usize,
 }
 
 impl Outer {
@@ -819,7 +874,7 @@ pub struct GroupExec {
 }
 
 impl GroupExec {
-    fn new(
+    pub fn new(
         outer: Option<Outer>,
         rows: Plan,
         what: What,
@@ -880,6 +935,9 @@ impl DisplayAs for GroupExec {
         write!(f, "GroupExec: by={}, aggr=[{}]", self.what.key, aggs.join(", "))?;
         if let Some(o) = &self.outer {
             write!(f, ", {} on={}", if o.inner { "inner" } else { "left" }, o.key)?;
+        }
+        if self.outer.as_ref().is_some_and(|o| o.first.is_some()) {
+            write!(f, ", outer rows first")?;
         }
         if self.shared {
             write!(f, ", shared")?;
@@ -981,7 +1039,9 @@ impl ExecutionPlan for GroupExec {
             Ok::<_, DataFusionError>(match outer {
                 Some(outer) => {
                     let input = input.unwrap_or_else(|| {
-                        let rows = futures::stream::iter(groups.first[partition].clone()).map(Ok);
+                        let Start(rows, rest) = &groups.first[partition];
+                        let rest = futures::stream::iter(rest.lock().unwrap().take()).flatten();
+                        let rows = futures::stream::iter(rows.clone()).map(Ok).chain(rest);
                         Box::pin(RecordBatchStreamAdapter::new(outer.plan.schema(), rows))
                     });
                     let mut seen = Seen::default();
@@ -1028,7 +1088,10 @@ impl fmt::Debug for UseGroupExec {
 
 impl PhysicalOptimizerRule for UseGroupExec {
     fn optimize(&self, plan: Plan, _: &ConfigOptions) -> Result<Plan> {
-        share_groups(total_before_following(rewrite(plan, self)?, self.eager)?)
+        let plan = share_groups(total_before_following(rewrite(plan, self)?, self.eager)?)?;
+        #[cfg(not(target_family = "wasm"))]
+        let plan = super::order::Order { files: &*self.files, eager: self.eager }.rewrite(plan)?;
+        Ok(plan)
     }
     fn name(&self) -> &str {
         "use_group_exec"
@@ -1068,6 +1131,11 @@ fn rewrite(plan: Plan, how: &UseGroupExec) -> Result<Plan> {
         return Ok(plan);
     }
     if let Some(j) = down::<HashJoinExec>(&plan)
+        && let Some(once) = found_once(j)?
+    {
+        return rewrite(once, how);
+    }
+    if let Some(j) = down::<HashJoinExec>(&plan)
         && let Some((all, test, out)) = beside_group(j)?
     {
         let all = rewrite(all, how)?;
@@ -1100,7 +1168,8 @@ fn rewrite(plan: Plan, how: &UseGroupExec) -> Result<Plan> {
             && let Some(g) = down::<GroupExec>(&p)
             && let Some(o) = &g.outer
         {
-            let outer = Outer { first: Some(wanted), ..o.clone() };
+            let most = row_count(j.right())?.map_or(usize::MAX, |n| (n / MANY).max(LEAST));
+            let outer = Outer { first: Some(First { wanted, most }), ..o.clone() };
             return Ok(Arc::new(g.with(Some(outer), g.rows.clone(), g.full.clone())?));
         }
         return with_children(plan.clone(), vec![left, j.right().clone()]);
@@ -1116,30 +1185,166 @@ fn rewrite(plan: Plan, how: &UseGroupExec) -> Result<Plan> {
     Ok(plan)
 }
 
+/// Rows that are kept if there are others with their keys, and then get totals of those. Whoever has totals has others, so
+/// looking for the totals is enough.
+fn found_once(j: &HashJoinExec) -> Result<Option<Plan>> {
+    if *j.join_type() != JoinType::Left || j.filter().is_some() || j.contains_projection() {
+        return Ok(None);
+    }
+    let mut left = j.left().clone();
+    let mut names = None;
+    if let Some(p) = down::<ProjectionExec>(&left)
+        && let Some(only) = p.expr().iter().map(|e| column(&e.expr)).collect::<Option<Vec<_>>>()
+    {
+        names = Some((p.expr().to_vec(), only));
+        left = p.input().clone();
+    }
+    let Some(semi) = down::<HashJoinExec>(&left) else { return Ok(None) };
+    if *semi.join_type() != JoinType::LeftSemi
+        || semi.filter().is_some()
+        || semi.contains_projection()
+        || semi.null_equality() != j.null_equality()
+        || semi.on().len() != j.on().len()
+    {
+        return Ok(None);
+    }
+    // The totals, and which of their columns the keys are.
+    let mut totals = j.right();
+    let mut keys: Vec<_> = j.on().iter().map(|(_, r)| column(r)).collect();
+    while let Some(p) = down::<ProjectionExec>(totals) {
+        keys = keys.into_iter().map(|k| column(&p.expr()[k?].expr)).collect();
+        totals = p.input();
+    }
+    let Some(mut a) = down::<AggregateExec>(totals) else { return Ok(None) };
+    if let Some(first) = down::<AggregateExec>(a.input()).filter(|_| *a.mode() != AggregateMode::Single) {
+        a = first;
+    }
+    let by = a.group_expr();
+    if !by.is_single()
+        || by.expr().len() != keys.len()
+        || a.limit_options().is_some()
+        || !matches!(a.mode(), AggregateMode::Single | AggregateMode::Partial)
+        || !same::is_short(a.input())
+        || !same::is_short(semi.right())
+        || same::rows(a.input()) != same::rows(semi.right())
+    {
+        return Ok(None);
+    }
+    let mut left_keys = vec![];
+    for (l, k) in j.on().iter().map(|o| &o.0).zip(keys) {
+        let at = column(l).map(|i| names.as_ref().map_or(i, |n| n.1[i]));
+        let (Some(at), Some(k)) = (at, k.filter(|k| *k < by.expr().len())) else { return Ok(None) };
+        left_keys.push((at, same::value(&by.expr()[k].0, a.input())));
+    }
+    let theirs: Vec<_> = semi.on().iter().map(|(l, r)| (column(l), same::value(r, semi.right()))).collect();
+    let twice = |x: &(usize, String)| left_keys.iter().filter(|y| *y == x).count() > 1;
+    if left_keys.iter().any(twice) || !left_keys.iter().all(|(l, r)| theirs.contains(&(Some(*l), r.clone()))) {
+        return Ok(None);
+    }
+    let mut left = semi.left().clone();
+    if let Some((exprs, _)) = names {
+        left = Arc::new(ProjectionExec::try_new(exprs, left)?);
+    }
+    let (on, mode, nulls) = (j.on().to_vec(), *j.partition_mode(), j.null_equality());
+    let inner = HashJoinExec::try_new(left, j.right().clone(), on, None, &JoinType::Inner, None, mode, nulls, false)?;
+    Ok(Some(Arc::new(inner)))
+}
+
+/// Something that is put in the place of an expression, without looking for more to replace in it.
+fn replaced(e: Phys) -> Transformed<Phys> {
+    Transformed::new(e, true, TreeNodeRecursion::Jump)
+}
+
 /// Rows that are kept if a test together with their group's totals says so. There is one group for each row at most, so
 /// this can put the totals beside the rows and test them after that: gives that join, the test, and the columns to keep.
 fn beside_group(j: &HashJoinExec) -> Result<Option<(Plan, Phys, Vec<usize>)>> {
-    let (JoinType::LeftSemi, [(_, key)], Some(f)) = (j.join_type(), j.on(), j.filter()) else { return Ok(None) };
-    let (mut groups, mut key) = (j.right(), column(key));
-    while let Some(p) = down::<ProjectionExec>(groups) {
-        (groups, key) = (p.input(), key.and_then(|i| column(&p.expr()[i].expr)));
-    }
-    let single = |a: &AggregateExec| a.group_expr().is_single() && a.group_expr().expr().len() == 1;
-    let last = |a: &AggregateExec| *a.mode() != AggregateMode::Partial && *a.mode() != AggregateMode::PartialReduce;
-    if key != Some(0) || !down::<AggregateExec>(groups).is_some_and(|a| single(a) && last(a)) {
+    if *j.join_type() != JoinType::LeftSemi {
         return Ok(None);
     }
     let split = j.left().schema().fields().len();
-    let test = f.expression().clone().transform(|e| {
-        let Some(at) = column(&e).map(|i| &f.column_indices()[i]) else { return Ok(Transformed::no(e)) };
-        let i = if at.side == JoinSide::Left { at.index } else { split + at.index };
-        Ok(Transformed::yes(Arc::new(Column::new(f.schema().field(column(&e).unwrap()).name(), i)) as Phys))
-    })?;
-    let (left, right, on) = (j.left().clone(), j.right().clone(), j.on().to_vec());
-    let (mode, nulls) = (*j.partition_mode(), j.null_equality());
-    let all = HashJoinExec::try_new(left, right, on, None, &JoinType::Inner, None, mode, nulls, false)?;
+    // What comes from the groups, written in terms of the step that makes them, and which of them count.
+    let mut groups = j.right();
+    let mut theirs: Vec<Phys> = j.on().iter().map(|o| o.1.clone()).collect();
+    let filter = j.filter().map(|f| {
+        let test = f.expression().clone().transform(|e| {
+            let Some(at) = column(&e).map(|i| &f.column_indices()[i]) else { return Ok(Transformed::no(e)) };
+            let i = if at.side == JoinSide::Left { at.index } else { split + at.index };
+            Ok(Transformed::yes(Arc::new(Column::new(f.schema().field(column(&e).unwrap()).name(), i)) as Phys))
+        });
+        test.map(|t| t.data)
+    });
+    // Tests of both rows together have the columns of the groups after the others.
+    let shift = |e: Phys, by: &dyn Fn(usize) -> Phys| -> Result<Phys> {
+        let to = |e: Phys| Ok(column(&e).map_or(Transformed::no(e), |i| replaced(by(i))));
+        Ok(e.transform_down(to)?.data)
+    };
+    let beside = |e: &Phys| {
+        let to = |e: Phys| {
+            let Some(c) = e.downcast_ref::<Column>() else { return Ok(Transformed::no(e)) };
+            Ok(Transformed::yes(Arc::new(Column::new(c.name(), split + c.index())) as Phys))
+        };
+        e.clone().transform(to).map(|t| t.data)
+    };
+    let mut both: Vec<Phys> = filter.transpose()?.into_iter().collect();
+    loop {
+        // Written out, steps that use a column twice would get twice as long each time.
+        let mut size = 0;
+        for e in theirs.iter().chain(&both) {
+            e.apply(|_| {
+                size += 1;
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        if size > 1000 {
+            return Ok(None);
+        }
+        if let Some(p) = down::<ProjectionExec>(groups) {
+            let from = |i: usize| p.expr()[i].expr.clone();
+            for e in &mut theirs {
+                *e = shift(e.clone(), &from)?;
+            }
+            let exprs = p.expr().iter().map(|e| beside(&e.expr)).collect::<Result<Vec<_>>>()?;
+            let left = j.left().schema();
+            let from = |i: usize| {
+                if i < split { Arc::new(Column::new(left.field(i).name(), i)) } else { exprs[i - split].clone() }
+            };
+            for e in &mut both {
+                *e = shift(e.clone(), &from)?;
+            }
+            groups = p.input();
+        } else if let Some(f) = down::<FilterExec>(groups).filter(|f| f.projection().is_none()) {
+            both.push(beside(f.predicate())?);
+            groups = f.input();
+        } else {
+            break;
+        }
+    }
+    let single = |a: &AggregateExec| a.group_expr().is_single() && a.group_expr().expr().len() == 1;
+    let last = |a: &AggregateExec| *a.mode() != AggregateMode::Partial && *a.mode() != AggregateMode::PartialReduce;
+    let Some(key) = theirs.iter().position(|e| column(e) == Some(0)) else { return Ok(None) };
+    if !down::<AggregateExec>(groups).is_some_and(|a| single(a) && last(a)) || j.filter().is_none() && theirs.len() < 2
+    {
+        return Ok(None);
+    }
+    let nulls = j.null_equality();
+    let same = if nulls == NullEquality::NullEqualsNull { Operator::IsNotDistinctFrom } else { Operator::Eq };
+    for (i, (l, _)) in j.on().iter().enumerate().filter(|(i, _)| *i != key) {
+        both.push(Arc::new(BinaryExpr::new(l.clone(), same, beside(&theirs[i])?)));
+    }
+    let on = vec![(j.on()[key].0.clone(), theirs[key].clone())];
+    let all = HashJoinExec::try_new(
+        j.left().clone(),
+        groups.clone(),
+        on,
+        None,
+        &JoinType::Inner,
+        None,
+        *j.partition_mode(),
+        nulls,
+        false,
+    )?;
     let out = j.projection.as_ref().map_or_else(|| (0..split).collect(), |p| p.to_vec());
-    Ok(Some((Arc::new(all), test.data, out)))
+    Ok(Some((Arc::new(all), conjunction(both), out)))
 }
 
 pub fn with_children(plan: Plan, children: Vec<Plan>) -> Result<Plan> {
@@ -1210,6 +1415,11 @@ fn down_to_scan(p: &Plan, e: &Phys) -> bool {
     p.children().is_empty()
 }
 
+/// Whether a total takes all rows as they come, and can be worked out for many groups together.
+fn is_simple(a: &Arc<AggregateFunctionExpr>) -> bool {
+    !a.is_distinct() && !a.ignore_nulls() && a.order_bys().is_empty() && a.groups_accumulator_supported()
+}
+
 fn group(last: &AggregateExec) -> Result<Option<Plan>> {
     let first = match last.mode() {
         AggregateMode::Final | AggregateMode::FinalPartitioned => match down::<AggregateExec>(last.input()) {
@@ -1220,10 +1430,7 @@ fn group(last: &AggregateExec) -> Result<Option<Plan>> {
         _ => return Ok(None),
     };
     let by = first.group_expr();
-    let plain = first
-        .aggr_expr()
-        .iter()
-        .all(|a| !a.is_distinct() && !a.ignore_nulls() && a.order_bys().is_empty() && a.groups_accumulator_supported());
+    let plain = first.aggr_expr().iter().all(is_simple);
     if !by.is_single()
         || by.expr().len() != 1
         || !is_key(last.schema().field(0).data_type())
@@ -1279,6 +1486,8 @@ fn join(j: &HashJoinExec) -> Result<Option<Plan>> {
         && nulls
         && left.downcast_ref::<Column>().is_some()
         && o.what.schema.field(0).data_type() == what.schema.field(0).data_type()
+        && same::is_short(&o.rows)
+        && same::is_short(&g.rows)
         && same::rows(&o.rows) == same::rows(&g.rows)
         && same::value(&o.what.key, &o.rows) == same::value(&what.key, &g.rows)
     {
@@ -1372,25 +1581,41 @@ fn two_rounds(g: &GroupExec, eager: bool) -> Result<Option<Plan>> {
     Ok(Some(Arc::new(new)))
 }
 
-/// Makes groups only once when different parts of a query want totals of the same ones.
+/// Makes groups only once when different parts of a query want totals of the same ones. Totals of all those rows are
+/// then worked out from the totals of the groups.
 fn share_groups(plan: Plan) -> Result<Plan> {
-    fn find(p: &Plan, all: &mut HashMap<String, Vec<Plan>>) {
+    /// Steps by the rows they group and by what, and totals of everything by their rows.
+    #[derive(Default)]
+    struct Steps {
+        groups: BTreeMap<(String, String), Vec<Plan>>,
+        all: Vec<(String, Plan)>,
+    }
+    fn find(p: &Plan, steps: &mut Steps) {
         if let Some(g) = down::<GroupExec>(p).filter(|g| g.outer.is_none() && g.projection.is_none())
             && g.what.is_plain()
             && g.what.round == Round::Only
             && !g.what.aggs.is_empty()
             && same::as_often(&g.rows)
+            && same::is_short(&g.rows)
         {
-            let name = format!("{} by {}", same::rows(&g.rows), same::value(&g.what.key, &g.rows));
-            all.entry(name).or_default().push(p.clone());
+            let name = (same::rows(&g.rows), same::value(&g.what.key, &g.rows));
+            steps.groups.entry(name).or_default().push(p.clone());
         }
-        p.children().into_iter().for_each(|c| find(c, all));
+        if let Some(a) = everything(p).filter(|a| same::as_often(a.input()) && same::is_short(a.input())) {
+            steps.all.push((same::rows(a.input()), p.clone()));
+        }
+        p.children().into_iter().for_each(|c| find(c, steps));
     }
-    let mut all = HashMap::new();
-    find(&plan, &mut all);
+    let mut steps = Steps::default();
+    find(&plan, &mut steps);
     let mut new: Vec<(Plan, Plan)> = vec![];
-    for group in all.into_values().filter(|g| g.len() > 1) {
-        new.extend(shared(&group)?.unwrap_or_default());
+    for ((rows, _), group) in steps.groups {
+        let (all, rest) = steps.all.into_iter().partition(|a| a.0 == rows);
+        steps.all = rest;
+        let all: Vec<(String, Plan)> = all;
+        if group.len() + all.len() > 1 {
+            new.extend(shared(&group, all.into_iter().map(|a| a.1).collect())?);
+        }
     }
     if new.is_empty() {
         return Ok(plan);
@@ -1404,8 +1629,39 @@ fn share_groups(plan: Plan) -> Result<Plan> {
     Ok(plan.transform_down(to)?.data)
 }
 
-/// Each of these steps, and what to put in its place so that they share their groups.
-fn shared(steps: &[Plan]) -> Result<Option<Vec<(Plan, Plan)>>> {
+/// The step that reads the rows, if a plan is totals of everything that can be put together from those of groups.
+fn everything(p: &Plan) -> Option<&AggregateExec> {
+    let last = down::<AggregateExec>(p).filter(|a| a.group_expr().expr().is_empty() && !a.aggr_expr().is_empty())?;
+    let first = match last.mode() {
+        AggregateMode::Final => {
+            let from = down::<CoalescePartitionsExec>(last.input()).map_or(last.input(), |c| c.input());
+            down::<AggregateExec>(from).filter(|a| *a.mode() == AggregateMode::Partial)?
+        }
+        AggregateMode::Single => last,
+        _ => return None,
+    };
+    let known = |a: &Arc<AggregateFunctionExpr>| is_simple(a) && total::of_groups(a.fun()).is_some();
+    (first.aggr_expr().iter().all(known) && first.filter_expr().iter().all(|f| f.is_none())).then_some(first)
+}
+
+/// Totals of everything, put together from those in columns `at` of some groups.
+fn of_groups(old: &Plan, groups: Plan, at: &[usize]) -> Result<Plan> {
+    let (schema, old) = (groups.schema(), down::<AggregateExec>(old).unwrap());
+    let aggs = old.aggr_expr().iter().zip(at).map(|(a, i)| {
+        let from = Arc::new(Column::new(schema.field(*i).name(), *i)) as Phys;
+        let new = AggregateExprBuilder::new(total::of_groups(a.fun()).unwrap(), vec![from]);
+        Ok(Arc::new(new.schema(schema.clone()).alias(a.name()).build()?))
+    });
+    let aggs = aggs.collect::<Result<Vec<_>>>()?;
+    let none = vec![None; aggs.len()];
+    let by = PhysicalGroupBy::new_single(vec![]);
+    let step = |mode, from| AggregateExec::try_new(mode, by.clone(), aggs.clone(), none.clone(), from, schema.clone());
+    let parts = Arc::new(step(AggregateMode::Partial, groups)?);
+    Ok(Arc::new(step(AggregateMode::Final, Arc::new(CoalescePartitionsExec::new(parts)))?))
+}
+
+/// Each of these steps, and what to put in its place so that they share their groups. `all` are totals of everything.
+fn shared(steps: &[Plan], all: Vec<Plan>) -> Result<Vec<(Plan, Plan)>> {
     let steps: Vec<(&Plan, &GroupExec)> = steps.iter().map(|p| (p, down::<GroupExec>(p).unwrap())).collect();
     // One that reads more columns can stand in for one that reads fewer.
     let first = steps.iter().map(|s| s.1).max_by_key(|g| g.rows.schema().fields().len()).unwrap();
@@ -1413,40 +1669,58 @@ fn shared(steps: &[Plan]) -> Result<Option<Vec<(Plan, Plan)>>> {
     let col = |i: usize| Arc::new(Column::new(here.field(i).name(), i)) as Phys;
     let names: Vec<String> = (0..here.fields().len()).map(|i| same::value(&col(i), &first.rows)).collect();
     let (mut aggs, mut known, mut fields) = (vec![], vec![], vec![first.what.schema.fields()[0].clone()]);
-    let mut places = vec![];
-    for (_, g) in &steps {
-        let mut at = vec![0];
-        for (i, a) in g.what.aggs.iter().enumerate() {
+    // The columns of the shared groups that hold some totals. `None` if those need a column that isn't read.
+    let mut find = |wanted: &[Arc<AggregateFunctionExpr>], rows: &Plan, schema: &[FieldRef]| {
+        let mut new = vec![];
+        for (a, field) in wanted.iter().zip(schema) {
             // The same total over the columns of the first step's rows.
             let mut missing = false;
-            let to = |e: Phys| {
+            let mut to = |e: Phys| {
                 if column(&e).is_none() {
                     return Ok(Transformed::no(e));
                 }
-                let name = same::value(&e, &g.rows);
+                let name = same::value(&e, rows);
                 let Some(i) = names.iter().position(|n| *n == name) else {
                     missing = true;
                     return Ok(Transformed::no(e));
                 };
                 Ok(Transformed::yes(col(i)))
             };
-            let mut to = to;
             let args =
                 a.expressions().into_iter().map(|e| Ok(e.transform(&mut to)?.data)).collect::<Result<Vec<_>>>()?;
             if missing {
                 return Ok(None);
             }
             let name = format!("{} {args:?} {}", a.fun().name(), a.field());
+            let Some(a) = a.with_new_expressions(args, vec![]) else { return Ok(None) };
+            new.push((name, Arc::new(a), field.clone()));
+        }
+        let mut at = vec![];
+        for (name, a, field) in new {
             let j = known.iter().position(|k| *k == name).unwrap_or(known.len());
             if j == known.len() {
-                let Some(a) = a.with_new_expressions(args, vec![]) else { return Ok(None) };
-                aggs.push(Arc::new(a));
-                fields.push(Arc::new(g.what.schema.field(i + 1).clone().with_name(format!("#{j}"))));
+                aggs.push(a);
+                fields.push(Arc::new(field.as_ref().clone().with_name(format!("#{j}"))));
                 known.push(name);
             }
             at.push(j + 1);
         }
-        places.push(at);
+        Ok::<_, DataFusionError>(Some(at))
+    };
+    let mut places = vec![];
+    for (_, g) in &steps {
+        let Some(at) = find(&g.what.aggs, &g.rows, &g.what.schema.fields()[1..])? else { return Ok(vec![]) };
+        places.push([vec![0], at].concat());
+    }
+    let mut totals = vec![];
+    for p in all {
+        let from = everything(&p).unwrap();
+        if let Some(at) = find(from.aggr_expr(), from.input(), p.schema().fields())? {
+            totals.push((p, at));
+        }
+    }
+    if steps.len() + totals.len() < 2 {
+        return Ok(vec![]);
     }
     let schema = Arc::new(Schema::new(fields));
     let field = |i: usize| Arc::new(Column::new(schema.field(i).name(), i)) as Phys;
@@ -1454,6 +1728,7 @@ fn shared(steps: &[Plan]) -> Result<Option<Vec<(Plan, Plan)>>> {
     let what = What { aggs, schema: schema.clone(), out, ..first.what.clone() };
     let groups = GroupExec::new(None, first.rows.clone(), what, schema.clone(), None)?;
     let groups = GroupExec { shared: true, ..groups };
+    let another = || Ok::<_, DataFusionError>(Arc::new(groups.with(None, first.rows.clone(), schema.clone())?));
     let mut new = vec![];
     for ((old, g), at) in steps.iter().zip(places) {
         let mut exprs = vec![];
@@ -1461,14 +1736,17 @@ fn shared(steps: &[Plan]) -> Result<Option<Vec<(Plan, Plan)>>> {
             let to = |e: Phys| Ok(column(&e).map_or(Transformed::no(e), |i| Transformed::yes(field(at[i]))));
             exprs.push(ProjectionExpr { expr: e.clone().transform(to)?.data, alias: f.name().clone() });
         }
-        let groups = groups.with(None, first.rows.clone(), schema.clone())?;
-        new.push(((*old).clone(), Arc::new(ProjectionExec::try_new(exprs, Arc::new(groups))?) as Plan));
+        new.push(((*old).clone(), Arc::new(ProjectionExec::try_new(exprs, another()?)?) as Plan));
     }
-    Ok(Some(new))
+    for (old, at) in totals {
+        let all = of_groups(&old, another()?, &at)?;
+        new.push((old, all));
+    }
+    Ok(new)
 }
 
 /// Treats a table as groups of one row, when column `c` is its key.
-fn lookup(table: &Plan, c: usize) -> Result<Option<What>> {
+pub fn lookup(table: &Plan, c: usize) -> Result<Option<What>> {
     let mut below = table;
     while let Some(next) =
         down::<ProjectionExec>(below).map(|p| p.input()).or_else(|| down::<FilterExec>(below).map(|f| f.input()))
@@ -1479,14 +1757,19 @@ fn lookup(table: &Plan, c: usize) -> Result<Option<What>> {
     if !is_unique(schema.field(c)) || !is_key(schema.field(c).data_type()) || !below.children().is_empty() {
         return Ok(None);
     }
+    self::table(&schema, c).map(Some)
+}
+
+/// Finds rows by column `c`, and gives all their columns.
+pub fn table(schema: &SchemaRef, c: usize) -> Result<What> {
     let rest: Vec<usize> = (0..schema.fields().len()).filter(|i| *i != c).collect();
-    let aggs = rest.iter().map(|i| only(&schema, *i)).collect::<Result<_>>()?;
+    let aggs = rest.iter().map(|i| only(schema, *i)).collect::<Result<_>>()?;
     let order: Vec<usize> = [c].into_iter().chain(rest).collect();
     let at = |i: usize| order.iter().position(|x| *x == i).unwrap();
     let name = |i: usize| schema.field(i).name();
     let out = (0..order.len()).map(|i| Arc::new(Column::new(name(i), at(i))) as Phys).collect();
     let key = Arc::new(Column::new(name(c), c));
-    Ok(Some(What { key, aggs, round: Round::Only, schema: Arc::new(schema.project(&order)?), out }))
+    Ok(What { key, aggs, round: Round::Only, schema: Arc::new(schema.project(&order)?), out })
 }
 
 #[cfg(test)]
