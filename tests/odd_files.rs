@@ -106,6 +106,40 @@ async fn durations_keep_their_unit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn saved_durations_can_be_read_back() {
+    use rustle_lang::output::{Format, Room};
+    let d = folder("spans");
+    let all = "0\n1\n-1\n-1500000\n5400000000\n34560000000001\n9223372036854775807\n-9223372036854775808\n\n";
+    let rows: String = all.lines().enumerate().map(|(i, us)| format!("{i},{us}\n")).collect();
+    put(&d, "t.csv", &format!("id,x\n{rows}"));
+    let q = "table t { key id: Int  x: Duration? }\nt | sort id";
+    let want = run(&d, q).await.unwrap();
+    assert!(want.contains("\"PT5400S\"") && want.contains("null"), "{want}");
+    for (format, ending) in
+        [(Format::Csv, "csv"), (Format::Json, "json"), (Format::Json, "jsonl"), (Format::Parquet, "parquet")]
+    {
+        let db = Database::open(&d, Options::default()).unwrap();
+        let out = db.write(&compile(q).unwrap(), &HashMap::new(), format, vec![], Room::default()).await.unwrap();
+        let to = folder(&format!("spans-{ending}"));
+        std::fs::write(to.join(format!("t.{ending}")), out).unwrap();
+        assert_eq!(run(&to, q).await.unwrap(), want, "{ending}");
+        let schema = Database::open(&to, Options::default()).unwrap().draft().await.unwrap();
+        assert!(schema.contains("x: Duration?"), "{schema}");
+    }
+    let e = "`t.x`: 1 row has a value that isn't a duration like PT1.5S or P1DT2H";
+    for odd in ["P1M", "1 day", "1.5"] {
+        put(&d, "t.csv", &format!("id,x\n1,PT1S\n2,{odd}\n"));
+        assert!(run(&d, q).await.unwrap_err().contains(e), "{odd}");
+    }
+    std::fs::remove_file(d.join("t.csv")).unwrap();
+    put(&d, "t.json", "{\"id\":1,\"x\":\"P1M\"}");
+    assert!(run(&d, q).await.unwrap_err().contains(e));
+    // Codes that look a little like durations stay text.
+    put(&d, "t.json", "{\"id\":1,\"x\":\"P1D\"}");
+    assert!(Database::open(&d, Options::default()).unwrap().draft().await.unwrap().contains("x: Text"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn moments_are_cut_to_microseconds() {
     let d = folder("moments");
     let fine = "2026-01-31T09:30:00.123456789Z";

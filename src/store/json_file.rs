@@ -8,7 +8,7 @@ use crate::core::Step;
 use crate::error::{Error, Result};
 use crate::exec::json::{find, instant, number, scaled, unquote};
 use crate::exec::{Budget, Engine};
-use crate::syntax::literal::parse_date;
+use crate::syntax::literal::{parse_date, parse_duration};
 use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
@@ -350,6 +350,8 @@ struct Column {
     optional: bool,
     /// Whether it's a list of numbers, which a text can hold too.
     vector: bool,
+    /// Whether it's a duration, which a text can hold too.
+    duration: bool,
 }
 
 #[derive(Debug)]
@@ -411,6 +413,10 @@ fn push(
         }};
     }
     match b {
+        Builder::Int(b) if c.duration => {
+            let us = raw.and_then(|r| text(r).and_then(|s| parse_duration(&s)).or_else(|| int(r)));
+            add!(b, us, super::ODD_DURATION)
+        }
         Builder::Int(b) => add!(b, raw.and_then(int), "a value that isn't a whole number that fits in 64 bits"),
         Builder::Bool(b) => {
             let bool = raw.filter(|r| matches!(*r, "true" | "false")).map(|r| r == "true");
@@ -673,6 +679,7 @@ pub async fn table(e: &Engine, t: &Table, p: &Path) -> Result<LogicalPlan> {
             kind,
             optional,
             vector: *ty == Ty::Vector,
+            duration: *ty == Ty::Duration,
         });
     }
     let found = file.survey(e.threads())?;

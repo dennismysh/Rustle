@@ -29,7 +29,8 @@ A value that its column's type can't hold as it is, such as `1.5` for an `Int`, 
 So does a CSV value without its closing quote, with the line it starts on: it would swallow the rows that follow.
 `rustle check` prints the type of a query without reading data, and `rustle explain` prints the plan.
 
-An `Instant` counts microseconds. Digits after those, as in the nanoseconds of pandas, are cut off.
+An `Instant` counts microseconds. Digits after those, as in the nanoseconds of pandas, are cut off. A `Duration` in a
+CSV or JSON file is a text such as `PT1.5S` or `P1DT2H`, or a whole number of microseconds.
 
 A folder of files can be one table too: `orders/` or `orders.parquet/` with Parquet files, or `orders.csv/` with CSV files
 that all have the same columns in the same order. Folders inside it count, and files whose names start with `.` or `_`
@@ -62,7 +63,8 @@ rustle run sales.rustle --format csv | less    # table, json, csv or parquet, to
 - **CSV** spreads a record over columns such as `address.city`. It has no place for a set inside a row, so a query that
   gives one is refused before it runs. A missing value is an empty cell, and an empty text is `""`. Many readers, Rustle's
   own included, can't tell the two apart.
-- **Parquet** keeps types, nested rows and all digits. `Json` is stored as text, and a `Duration` as microseconds.
+- **Parquet** keeps types, nested rows and all digits. `Json` is stored as text, and a `Duration` as microseconds. In
+  CSV and JSON a `Duration` is text such as `PT5400S`, and Rustle reads that back.
 - **A file** appears once it is whole: a query that fails leaves the old one as it was. `--out` replaces an existing file,
   but never one that holds a table of the schema, and it never adds a file to a folder that is one.
 
