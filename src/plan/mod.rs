@@ -706,6 +706,14 @@ fn divide(a: &Scalar, b: &Scalar, scale: i8) -> R<Val> {
     Ok(Val::Opt(some, Val::S(Scalar { e: f::div(x.e, y.e, scale), dt, tag: Tag::Plain, risky }).into()))
 }
 
+/// An optional value as one that is null where it's missing.
+fn or_null(is: &Expr, x: &Scalar) -> R<Scalar> {
+    if yes(is) || simple(is, x) {
+        return Ok(x.clone());
+    }
+    Ok(Scalar { e: when(is.clone(), x.e.clone()).end()?, ..x.clone() })
+}
+
 fn equal(a: &Val, b: &Val) -> R<Scalar> {
     Ok(match (a, b) {
         (Val::Never, _) | (_, Val::Never) => Scalar::bool(lit(true), false),
@@ -732,6 +740,12 @@ fn equal(a: &Val, b: &Val) -> R<Scalar> {
             }
             if yes(i) {
                 return Ok(Scalar { e: and(j.clone(), v.e), ..v });
+            }
+            if let (Val::S(p), Val::S(q)) = (&**x, &**y) {
+                let (p, q) = align(&or_null(i, p)?, &or_null(j, q)?, true);
+                if !p.risky && !q.risky {
+                    return Ok(Scalar::bool(binary_expr(p.e, Operator::IsNotDistinctFrom, q.e), false));
+                }
             }
             let both = i.clone().eq(j.clone());
             Scalar { e: both.and(negate(i.clone()).or(v.e)), ..v }
@@ -1147,7 +1161,7 @@ impl Planner<'_> {
         let (a, b) = match (&a, &b) {
             (Val::S(a), Val::S(b)) => (a, b),
             (Val::Opt(i, a), Val::Opt(j, b)) => match (&**a, &**b) {
-                (Val::S(a), Val::S(b)) if simple(i, a) && simple(j, b) => (a, b),
+                (Val::S(a), Val::S(b)) => (&or_null(i, a)?, &or_null(j, b)?),
                 _ => return Ok(false),
             },
             _ => return Ok(false),
@@ -1262,6 +1276,12 @@ impl Planner<'_> {
         if self.link(c)? {
             return Ok(());
         }
+        // Rows that a test before this one drops don't count when other rows are looked at for each of them.
+        if !harmless(c) {
+            let (sure, rest): (Vec<_>, Vec<_>) = std::mem::take(out).into_iter().partition(|p| !p.risky);
+            *out = rest;
+            self.keep(sure)?;
+        }
         if let Some(x) = exists(c) {
             let how = if x.none { JoinType::LeftAnti } else { JoinType::LeftSemi };
             if self.meet(&x, how)?.is_none() {
@@ -1272,6 +1292,15 @@ impl Planner<'_> {
         }
         let s = self.scalar(c)?;
         out.push(s);
+        Ok(())
+    }
+
+    /// Keeps the rows that pass all of these, none of which can overflow.
+    fn keep(&mut self, tests: Vec<Scalar>) -> R<()> {
+        if let Some(e) = tests.into_iter().map(|p| p.e).filter(|e| !yes(e)).reduce(Expr::and) {
+            let top = self.top();
+            top.rel.plan = LogicalPlanBuilder::from(top.rel.plan.clone()).filter(e)?.build()?;
+        }
         Ok(())
     }
 
@@ -1286,14 +1315,11 @@ impl Planner<'_> {
         }
         let risky = parts.iter().any(|p| p.risky);
         let whole = parts.iter().fold(lit(true), |a, p| and(a, p.e.clone()));
-        let keep = parts.into_iter().filter(|p| !p.risky && !yes(&p.e)).map(|p| p.e).reduce(Expr::and);
         // A false part settles the matter even if another part overflowed, as `&&` promises.
         let check = if risky { Some(self.need(&Scalar::bool(whole, true), lit(true))?) } else { None };
-        let top = self.top();
-        if let Some(e) = keep {
-            top.rel.plan = LogicalPlanBuilder::from(top.rel.plan.clone()).filter(e)?.build()?;
-        }
+        self.keep(parts.into_iter().filter(|p| !p.risky).collect())?;
         if let Some(e) = check {
+            let top = self.top();
             top.rel.plan = Checked::plan(top.rel.plan.clone(), e);
         }
         Ok(())
