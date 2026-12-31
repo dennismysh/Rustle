@@ -230,3 +230,19 @@ fn a_query_from_an_assistant_cannot_ask() {
     let e = Program::new(schema, ask).compile_guarded().map(|_| ()).unwrap_err().to_string();
     assert!(e.contains("can't have a model asked"), "{e}");
 }
+
+#[tokio::test]
+async fn small_decimals_are_answers_too() {
+    let dir = folder("small");
+    let schema = "table reviews { key id: Id  text: Text }\n\
+        table scores { key review: reviews  n: Decimal } from \"scores.csv\"\n\
+        ask scores \"How good?\" = reviews | select { review: id, text }\n";
+    for (says, want) in [("0.0000001", "0.0000001"), ("-2.5e-7", "-0.00000025"), ("1.5e3", "1500")] {
+        std::fs::remove_file(dir.join("scores.asked.jsonl")).ok();
+        std::fs::remove_file(dir.join("scores.csv")).ok();
+        let done = ask_with(&dir, schema, Some(model(&format!("echo '{{\"n\":{says}}}'")))).await.unwrap();
+        assert!(done.failure.is_none(), "{:?}", done.failure);
+        let got = run(&dir, schema, "scores | group n | select { n }").await.unwrap();
+        assert!(got.trim_end().starts_with(&format!("{{\"n\":{want}")), "{got}");
+    }
+}

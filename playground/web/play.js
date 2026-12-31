@@ -196,11 +196,12 @@ const read = (line) => JSON.parse(line.replace(/"(?:[^"\\]|\\.)*"|-?\d[\d.eE+-]*
 const plain = (v) => (typeof v === 'string' && v[0] === MARK ? v.slice(1) : String(v))
 const json = (v) => JSON.stringify(v).replace(/"\\u0001([^"]*)"/g, '$1')
 
-function answer({ shape, rows }) {
+function answer({ shape, rows, more }) {
   const many = shape.kind === 'set' || shape.kind === 'list'
   const of = many ? shape.of : shape
   // A row that isn't a record is printed as one with a single field.
   const all = rows.map(read).map((r) => (of.kind === 'record' ? r : Object.values(r)[0]))
+  if (!all.length && more) return el('p', { className: 'none' }, 'The first row is too long to show here. Select fewer fields, or fewer rows inside each row.')
   if (!many && of.kind !== 'record') return cell(all[0], of, 'p')
   if (!all.length) return el('p', { className: 'none' }, many ? 'No rows.' : 'none')
   return table(all, of)
@@ -310,7 +311,9 @@ async function draft(anyway) {
   texts.schema = drafted = said.schema
   if (first) {
     const table = /^table (\w+)/m.exec(said.schema)[1]
-    texts.query = `// Rustle drafted the schema from your files: see the other tab.\n${table}\n`
+    // A table can be called `where`, which starts something else.
+    const name = WORDS.split('|').includes(table) ? `db.${table}` : table
+    texts.query = `// Rustle drafted the schema from your files: see the other tab.\n${name}\n`
   }
   return begin()
 }

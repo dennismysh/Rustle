@@ -311,7 +311,12 @@ fn fit(schema: &Schema, answers: &[(String, Ty)], said: &Value) -> std::result::
                 let whole = |x: &f64| x.fract() == 0.0 && x.abs() < 9e15;
                 x.as_i64().or(x.as_f64().filter(whole).map(|x| x as i64)).map(|x| x.to_string())
             }
-            (Ty::Decimal, Value::Number(x)) => Some(x.to_string()).filter(|x| !x.contains(['e', 'E'])),
+            (Ty::Decimal, Value::Number(x)) => {
+                // Without an exponent. All answers share the 38 digits of their column, so each half gets 19.
+                let x = if x.is_f64() { x.as_f64().unwrap().to_string() } else { x.to_string() };
+                let (whole, rest) = x.split_once('.').unwrap_or((&x, ""));
+                (whole.trim_start_matches('-').len() <= 19 && rest.len() <= 19).then(|| x.clone())
+            }
             (Ty::Date, Value::String(s)) => parse_date(s).map(|_| s.clone()),
             (Ty::Enum(e), Value::String(s)) => schema.cases(e).contains(s).then(|| s.clone()),
             // On one line, as every reader of CSV files can take it.
@@ -367,7 +372,7 @@ fn put(
         to.write_all(b"\n").map_err(|e| bad(log, e))?;
     }
     let ask = |r: &Row| {
-        let said = pipe(&model.command, &r.question)?;
+        let said = pipe(&model.command, &r.question, None)?;
         let v = serde_json::from_str(&said).map_err(|_| format!("has to print JSON, not `{}`", short(&said)))?;
         fit(schema, &a.answers, &v).map(|fits| (v, fits))
     };

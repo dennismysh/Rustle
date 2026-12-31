@@ -29,13 +29,16 @@ mod order;
 #[cfg(not(target_family = "wasm"))]
 mod pairs;
 pub mod reading;
+pub mod room;
 mod same;
+mod sets;
 #[cfg(not(target_family = "wasm"))]
 mod share;
 #[cfg(not(target_family = "wasm"))]
 mod tell;
 mod texts;
 pub mod total;
+mod turns;
 pub mod vector;
 mod within;
 
@@ -54,7 +57,7 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, SessionStateDefaults};
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::optimizer::Optimizer;
+use datafusion::optimizer::{Optimizer, OptimizerRule};
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -143,6 +146,7 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
         config = config.with_target_partitions(2);
     }
     let opts = config.options_mut();
+    opts.extensions.insert(room::Room::new(o));
     // DataFusion's two planners disagree on whether `if x > y then x else 1` can be missing, and stop at that. It can't.
     opts.execution.skip_physical_aggregate_schema_check = true;
     opts.optimizer.prefer_hash_join = mode == Mode::Hash;
@@ -193,6 +197,8 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
     }
     let mut steps = Optimizer::new().rules;
     steps.retain(|r| !NEVER.contains(&r.name()));
+    let clock: Arc<dyn OptimizerRule + Send + Sync> = Arc::new(turns::Clock(budget.clone()));
+    let steps = steps.into_iter().flat_map(|r| [clock.clone(), r]).collect();
     Ok(SessionStateBuilder::new()
         .with_optimizer_rules(steps)
         .with_config(config)
@@ -394,6 +400,7 @@ impl Engine {
             // Threads have to be brought together in order, and nothing above here does that.
             debug_assert_eq!(physical.output_partitioning().partition_count(), 1);
         }
+        let physical = turns::take(sets::share(physical, &self.options)?, &self.budget)?;
         Ok(execute_stream(physical, ctx.task_ctx())?)
     }
 

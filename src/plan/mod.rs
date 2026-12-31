@@ -12,11 +12,12 @@ use crate::check::needs;
 use crate::check::{Rules, Schema, Table, Ty};
 use crate::core::*;
 use crate::error::Error;
+use crate::exec::Budget;
 use crate::exec::functions::{self as f, Math};
 use crate::exec::only::UNIQUE;
 use crate::exec::total;
 use crate::exec::{Checked, Expand as ExpandNode};
-use crate::exec::{arrange, every, json, reading, vector};
+use crate::exec::{arrange, every, json, reading, room, vector};
 use crate::syntax::ast::{Agg, Lit, Op, SetOp};
 use datafusion::arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use datafusion::common::metadata::FieldMetadata;
@@ -128,6 +129,8 @@ struct Frame {
 type Tell<'a> = &'a mut dyn FnMut(&[String]);
 
 pub struct Planner<'a> {
+    /// Planning counts too: a query with very many parts inside each other can take long.
+    budget: Option<&'a Budget>,
     schema: &'a Schema,
     sources: &'a HashMap<String, Source>,
     params: HashMap<String, Val>,
@@ -381,6 +384,7 @@ fn total_of(agg: Agg, s: Option<Scalar>, v: &[Expr], any: Expr) -> R<Val> {
 impl<'a> Planner<'a> {
     fn new(schema: &'a Schema, sources: &'a HashMap<String, Source>, params: &HashMap<String, Core>) -> R<Self> {
         let mut p = Planner {
+            budget: None,
             schema,
             sources,
             params: HashMap::new(),
@@ -419,7 +423,14 @@ impl<'a> Planner<'a> {
 
 /// The tables a query needs, found by planning it as if they were empty. A few can be left out, if something goes wrong
 /// on the way: planning the query with its real tables will say so. `tell` hears of the tables as soon as they are found.
-pub fn tables(schema: &Schema, params: &HashMap<String, Core>, main: &Core, ty: &Ty, tell: Tell) -> Vec<String> {
+pub fn tables(
+    budget: &Budget,
+    schema: &Schema,
+    params: &HashMap<String, Core>,
+    main: &Core,
+    ty: &Ty,
+    tell: Tell,
+) -> Vec<String> {
     let empty = |t: &Table| {
         let stored = |ty: &Ty| match ty {
             Ty::Bool => DataType::Boolean,
@@ -443,6 +454,7 @@ pub fn tables(schema: &Schema, params: &HashMap<String, Core>, main: &Core, ty: 
     let sources: HashMap<String, Source> = schema.tables.iter().filter_map(empty).collect();
     let Ok(mut p) = Planner::new(schema, &sources, params) else { return vec![] };
     p.tell = Some(tell);
+    p.budget = Some(budget);
     // What goes wrong here goes wrong again later.
     let _ = if matches!(ty, Ty::Coll(_)) { p.coll(main).map(|_| ()) } else { p.ev(main).map(|_| ()) };
     p.asked
@@ -451,6 +463,7 @@ pub fn tables(schema: &Schema, params: &HashMap<String, Core>, main: &Core, ty: 
 /// Plans a whole query. The output has a column per field, or one called `value`. With `inner`, the
 /// fields are those of a record inside each row. Beside it come the rows that have to be there for the answer to be right.
 pub fn plan(
+    budget: &Budget,
     schema: &Schema,
     sources: &HashMap<String, Source>,
     params: &HashMap<String, Core>,
@@ -459,6 +472,7 @@ pub fn plan(
     inner: &[String],
 ) -> R<(LogicalPlan, Vec<Given>)> {
     let mut p = Planner::new(schema, sources, params)?;
+    p.budget = Some(budget);
     let (row, order) = if matches!(ty, Ty::Coll(_)) {
         let (rel, out) = p.coll(main)?;
         p.push(rel, out);
@@ -1512,7 +1526,8 @@ impl Planner<'_> {
                 Scalar { risky: a[0].risky, ..Scalar::new(reading::read(a[0].e.clone(), *read), json::arrow(*read)) };
             return Ok(Val::nullable(s));
         }
-        let risky = a.iter().any(|x| x.risky);
+        // `near` stops the query at vectors of different lengths, so it must not see rows that aren't part of it either.
+        let risky = a.iter().any(|x| x.risky) || *func == Func::Near;
         let x = |i: usize| a[i].e.clone();
         let (e, dt) = match func {
             Func::Month | Func::Year => {
@@ -1962,8 +1977,7 @@ impl Planner<'_> {
             }
             (DataType::Int64, DataType::Int64) => Scalar { e: f::math(m, a.e, b.e), risky: true, ..a },
             (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, _) => {
-                Scalar { e: binary_expr(a.e, Operator::StringConcat, b.e), dt: DataType::Utf8, risky, ..a }
-                    .cast_to_text()
+                Scalar { e: room::join_texts(a.e, b.e), dt: DataType::Utf8, risky, ..a }.cast_to_text()
             }
             _ => {
                 let both = digits(&to_decimal(&a).dt).zip(digits(&to_decimal(&b).dt));
@@ -1983,6 +1997,9 @@ impl Planner<'_> {
     }
 
     fn ev(&mut self, c: &Core) -> R<Val> {
+        if let Some(e) = self.budget.and_then(Budget::passed) {
+            return Err(e.into());
+        }
         Ok(match c {
             Core::Lit(l) => literal(l).into(),
             Core::Case(n, i) => {

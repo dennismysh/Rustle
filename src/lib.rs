@@ -34,7 +34,8 @@ use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
 use error::{Error, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 use syntax::ast::Lit;
 
 pub use ask::{Asked, Model};
@@ -122,7 +123,7 @@ impl Database {
 
     /// Plans a query, opening the tables it needs. Parameters are given as text.
     pub async fn plan(&self, q: &Checked, params: &HashMap<String, String>) -> Result<LogicalPlan> {
-        let given = self.given(q, params)?;
+        let given = self.given(q, params).await?;
         self.anew();
         self.steady(self.engine.budget.keep(self.planned(q, &given, (&q.main, &q.ty, &[]), self.check, None)).await)
     }
@@ -146,14 +147,16 @@ impl Database {
     }
 
     /// Values for everything a query leaves open.
-    fn given(&self, q: &Checked, params: &HashMap<String, String>) -> Result<HashMap<String, Core>> {
+    async fn given(&self, q: &Checked, params: &HashMap<String, String>) -> Result<HashMap<String, Core>> {
         let mut given = self.who(q)?;
         for (n, ty, default) in &q.params {
             match (params.get(n), default) {
                 (Some(text), _) => {
                     let vector = matches!(ty, Ty::Vector) || *ty == Ty::Vector.opt();
                     let made = match &self.embed {
-                        Some(command) if vector && !text.trim_start().starts_with('[') => Some(embed(command, text)?),
+                        Some(command) if vector && !text.trim_start().starts_with('[') => {
+                            Some(self.embedded(command.clone(), text.clone()).await?)
+                        }
                         _ => None,
                     };
                     given.insert(n.clone(), parameter(&q.schema, n, ty, made.as_ref().unwrap_or(text))?)
@@ -169,6 +172,14 @@ impl Database {
             return Err(Error::Usage(format!("this query has no parameter `{n}`")));
         }
         Ok(given)
+    }
+
+    /// The vector of a text. The command has as long as the query, and other queries can go on meanwhile.
+    async fn embedded(&self, command: String, text: String) -> Result<String> {
+        let left = self.engine.budget.left();
+        let made = tokio::task::spawn_blocking(move || embed(&command, &text, left)).await;
+        let made = made.unwrap_or_else(|e| Err(Error::Engine(e.to_string())));
+        made.map_err(|e| self.engine.budget.passed().unwrap_or(e))
     }
 
     /// The values that say who is asking, as the schema wants them.
@@ -209,12 +220,12 @@ impl Database {
         let (mut open, mut seen) = (HashMap::new(), HashMap::new());
         // Opening them together takes less time, and so does planning once.
         let mut warm = |tables: &[String]| store.warm(&self.engine, &q.schema, tables);
-        let mut next = plan::tables(&q.schema, given, main, ty, &mut warm);
+        let mut next = plan::tables(&self.engine.budget, &q.schema, given, main, ty, &mut warm);
         next.reverse();
         loop {
             let t = match next.pop() {
                 Some(t) => t,
-                None => match plan::plan(&q.schema, &seen, given, main, ty, inner) {
+                None => match plan::plan(&self.engine.budget, &q.schema, &seen, given, main, ty, inner) {
                     Ok((p, given)) => {
                         if check {
                             store.check_references(&self.engine, &q.schema, &open).await?;
@@ -410,8 +421,8 @@ pub fn write_json(b: &RecordBatch, out: &mut impl std::io::Write) -> Result<()> 
 }
 
 /// Asks the command for the vector of a text.
-fn embed(command: &str, text: &str) -> Result<String> {
-    let vector = pipe(command, text).map_err(|m| Error::Usage(format!("the `--embed` command {m}")))?;
+fn embed(command: &str, text: &str, left: Option<Duration>) -> Result<String> {
+    let vector = pipe(command, text, left).map_err(|m| Error::Usage(format!("the `--embed` command {m}")))?;
     if exec::vector::parse(&vector).is_none() {
         let m = format!("has to print a list of numbers like [0.1, 0.2], not `{}`", short(&vector));
         return Err(Error::Usage(format!("the `--embed` command {m}")));
@@ -425,9 +436,9 @@ fn short(said: &str) -> String {
 }
 
 /// Runs a command with this text on its standard input, and returns what it prints. The error says what it did wrong,
-/// to follow a name for the command.
-fn pipe(command: &str, text: &str) -> std::result::Result<String, String> {
-    use std::io::Write;
+/// to follow a name for the command. After the time that is left, the command is stopped.
+fn pipe(command: &str, text: &str, left: Option<Duration>) -> std::result::Result<String, String> {
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
     let mut run = Command::new(shell)
@@ -440,13 +451,36 @@ fn pipe(command: &str, text: &str) -> std::result::Result<String, String> {
     // Writing from another thread, because the command may print before it has read everything. One that never reads
     // closes its end, which is no fault.
     let (mut to, text) = (run.stdin.take().unwrap(), text.to_string());
-    let writer = std::thread::spawn(move || _ = to.write_all(text.as_bytes()));
-    let out = run.wait_with_output().map_err(|e| format!("failed: {e}"))?;
-    _ = writer.join();
-    if !out.status.success() {
-        return Err(format!("failed: {}", short(&String::from_utf8_lossy(&out.stderr))));
+    std::thread::spawn(move || _ = to.write_all(text.as_bytes()));
+    fn all(mut from: impl Read + Send + 'static) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (send, get) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut said = vec![];
+            _ = send.send(from.read_to_end(&mut said).map(|_| said));
+        });
+        get
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let (out, err) = (all(run.stdout.take().unwrap()), all(run.stderr.take().unwrap()));
+    // What it says ends when it does.
+    let end = left.map(|t| std::time::Instant::now() + t);
+    let mut said = |from: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
+        let got = match end {
+            None => from.recv().ok(),
+            Some(t) => from.recv_timeout(t.saturating_duration_since(std::time::Instant::now())).ok(),
+        };
+        let Some(got) = got else {
+            run.kill().ok();
+            run.wait().ok();
+            return Err("took too long".to_string());
+        };
+        got.map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("failed: {e}"))
+    };
+    let (out, err) = (said(out)?, said(err)?);
+    let status = run.wait().map_err(|e| format!("failed: {e}"))?;
+    if !status.success() {
+        return Err(format!("failed: {}", short(&err)));
+    }
+    Ok(out)
 }
 
 fn parameter(schema: &Schema, name: &str, ty: &Ty, text: &str) -> Result<Core> {

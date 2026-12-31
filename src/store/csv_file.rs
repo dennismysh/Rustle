@@ -6,7 +6,7 @@
 //! file ends inside of a value, or a later quote stands in a value without quotes, where proper files have none.
 
 use crate::error::{Error, Result};
-use crate::exec::Engine;
+use crate::exec::{Budget, Engine};
 use datafusion::arrow::csv::reader::Format;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -32,19 +32,24 @@ pub async fn check(e: &Engine, p: &Path) -> Result<bool> {
     if let Some(files) = e.given()
         && let Some(bytes) = files.read(p).await?
     {
-        return quotes(p, || Ok(&bytes[..]));
+        return quotes(&e.budget, p, || Ok(&bytes[..]));
     }
-    if p.exists() { on_disk(p) } else { Ok(false) }
+    if p.exists() { on_disk(&e.budget, p) } else { Ok(false) }
 }
 
 /// A table can also be a folder of files.
-fn on_disk(p: &Path) -> Result<bool> {
+fn on_disk(budget: &Budget, p: &Path) -> Result<bool> {
     if !p.is_dir() {
-        return quotes(p, || Ok(BufReader::with_capacity(1 << 20, File::open(p)?)));
+        // The query will need all of it, so there is no point in starting on a file that is larger than it may read.
+        let size = std::fs::metadata(p).map_or(0, |m| m.len());
+        if budget.limits.read.is_some_and(|most| size > most) {
+            return Err(budget.too_much());
+        }
+        return quotes(budget, p, || Ok(BufReader::with_capacity(1 << 20, File::open(p)?)));
     }
     let mut breaks = false;
     for f in super::folder::files(p, "csv")?.all {
-        breaks |= on_disk(&f)?;
+        breaks |= on_disk(budget, &f)?;
     }
     Ok(breaks)
 }
@@ -88,7 +93,7 @@ pub fn parts(dir: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn quotes<R: BufRead>(p: &Path, open: impl Fn() -> io::Result<R>) -> Result<bool> {
+fn quotes<R: BufRead>(budget: &Budget, p: &Path, open: impl Fn() -> io::Result<R>) -> Result<bool> {
     let odd = |e: io::Error| Error::Data(format!("can't read {}: {e}", p.display()));
     let mut file = open().map_err(odd)?;
     let (mut at, mut breaks) = (At::Start, false);
@@ -107,6 +112,10 @@ fn quotes<R: BufRead>(p: &Path, open: impl Fn() -> io::Result<R>) -> Result<bool
         Err(Error::Data(format!("{}: the value in quotes that starts on line {line} {what}", p.display())))
     };
     loop {
+        // Nothing here waits, so nothing else would notice that the time is up.
+        if let Some(e) = budget.passed() {
+            return Err(e);
+        }
         let b = file.fill_buf().map_err(odd)?;
         if b.is_empty() {
             break;

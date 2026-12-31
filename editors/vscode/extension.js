@@ -32,7 +32,8 @@ async function start() {
 async function stop() {
   const old = client;
   client = undefined;
-  await old?.stop();
+  // One that has crashed can't be stopped. That mustn't keep the next one from starting.
+  await old?.stop().catch(() => {});
 }
 
 exports.activate = async (context) => {

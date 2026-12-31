@@ -195,7 +195,7 @@ impl At {
 type Sorting = Shared<BoxFuture<'static, Result<Arc<Ranges>, Arc<DataFusionError>>>>;
 
 #[derive(Debug)]
-struct WithinExec {
+pub struct WithinExec {
     rows: Plan,
     ranges: Plan,
     what: What,

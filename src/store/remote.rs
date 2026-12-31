@@ -135,6 +135,23 @@ pub fn is_database(place: &str) -> bool {
     product(place).is_some()
 }
 
+/// An address of something else. Files are never looked for there: it can be a misspelled address with a password in it.
+fn is_foreign(place: &str) -> bool {
+    let word = |s: &str| s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    place.split_once("://").is_some_and(|(scheme, _)| word(scheme)) && !is_database(place)
+}
+
+/// Stops at an address that Rustle can't open.
+pub fn known(p: &std::path::Path) -> Result<()> {
+    match p.to_str().filter(|p| is_foreign(p) && !std::path::Path::new(p).exists()) {
+        None => Ok(()),
+        Some(p) => Err(Error::Usage(format!(
+            "Rustle can't open {}: an address starts with postgres://, mysql://, mongodb:// or sqlite:",
+            shown(p)
+        ))),
+    }
+}
+
 fn product(place: &str) -> Option<Product> {
     let scheme = place.split_once(':').map_or("", |x| x.0);
     let ext = std::path::Path::new(place).extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -150,7 +167,7 @@ fn product(place: &str) -> Option<Product> {
 
 /// A place as it can be shown.
 pub fn place(p: &std::path::Path) -> String {
-    p.to_str().filter(|p| is_database(p)).map_or_else(|| p.display().to_string(), shown)
+    p.to_str().filter(|p| is_database(p) || is_foreign(p)).map_or_else(|| p.display().to_string(), shown)
 }
 
 /// An address without its user, password and settings.

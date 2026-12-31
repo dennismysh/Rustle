@@ -5,11 +5,15 @@
 //! row that isn't part of it, or give away a row that a rule hides. Other filters can still move past this one.
 use async_trait::async_trait;
 use datafusion::catalog::Session;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DFSchemaRef, Result};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{Expr, Extension, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::logical_expr::{Expr, Extension, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore, lit};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::execution_plan::ReplaceChildrenOptions;
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use std::fmt;
 use std::sync::Arc;
@@ -72,6 +76,58 @@ impl ExtensionPlanner for CheckedPlanner {
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let Some(c) = node.as_any().downcast_ref::<Checked>() else { return Ok(None) };
         let test = planner.create_physical_expr(&c.test, c.input.schema(), session, context)?;
+        // Without a test, it is there to keep things apart. A filter that lets every row pass wouldn't last.
+        if c.test == lit(true) {
+            return Ok(Some(Arc::new(Wall(inputs[0].clone()))));
+        }
         Ok(Some(Arc::new(FilterExec::try_new(test, inputs[0].clone())?)))
+    }
+}
+
+/// Hands on its rows as they are. The optimizer can't move a filter past it, and so doesn't write the calculations below
+/// into the filter. If each uses the one before twice, that would never end.
+#[derive(Debug)]
+struct Wall(Arc<dyn ExecutionPlan>);
+
+impl DisplayAs for Wall {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Wall")
+    }
+}
+
+impl ExecutionPlan for Wall {
+    fn name(&self) -> &str {
+        "Wall"
+    }
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.0.properties()
+    }
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.0]
+    }
+    fn apply_expressions(
+        &self,
+        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+    fn replace_children(
+        self: Arc<Self>,
+        mut c: Vec<Arc<dyn ExecutionPlan>>,
+        _: ReplaceChildrenOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Wall(c.remove(0))))
+    }
+    fn with_new_children(self: Arc<Self>, mut c: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Wall(c.remove(0))))
+    }
+    fn execute(&self, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        self.0.execute(partition, ctx)
     }
 }

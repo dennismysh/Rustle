@@ -34,11 +34,19 @@ async fn tables_can_be_files_in_memory() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn they_can_have_any_name_and_a_drafted_schema() {
-    let db = files(&[("cities.csv", CITIES), ("the people (2).csv", PEOPLE), ("notes.txt", "hello")]).await;
+    let db = files(&[
+        ("cities.csv", CITIES),
+        ("the people (2).csv", PEOPLE),
+        ("漢字 <é>.csv", "id\n7\n"),
+        ("notes.txt", "hello"),
+    ])
+    .await;
     let schema = db.draft().await.unwrap();
     assert!(schema.contains("from \"the people (2).csv\""), "{schema}");
     assert!(schema.contains(": cities?"), "{schema}");
     assert_eq!(run(&db, &format!("{schema}\n cities | count")).await.unwrap(), "{\"value\":2}\n");
+    let q = "table odd { key id: Id } from \"漢字 <é>.csv\"\nodd";
+    assert_eq!(run(&db, q).await.unwrap(), "{\"id\":7}\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]

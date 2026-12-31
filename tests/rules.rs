@@ -237,3 +237,33 @@ async fn the_new_words_are_still_names() {
     let q = "let visible = 1\nlet asking = 2\n{ visible, asking }";
     assert_eq!(ask("words", "", &[], q).await.unwrap(), r#"{"visible":1,"asking":2}"#);
 }
+
+/// Some functions stop the query at a value they can't work with. That must not say what a hidden row holds, wherever
+/// the optimizer would like to put them.
+#[tokio::test]
+async fn a_function_never_stops_at_a_hidden_row() {
+    let schema = "table people { key id: Id  open: Bool  notes: many notes via by }\n\
+        table notes { key id: Id  by: people  at: Date  v: Vector }\npeople visible where open\nparam q: Vector\n";
+    let dir = data("functions");
+    std::fs::write(dir.join("people.csv"), "id,open\n1,true\n2,false\n").unwrap();
+    let hidden = "3,2,0001-01-01,\"[1,2,3]\"\n4,2,9999-12-31,[0]\n";
+    std::fs::write(dir.join("notes.csv"), format!("id,by,at,v\n1,1,2026-01-05,\"[1,0]\"\n{hidden}")).unwrap();
+    let given = HashMap::from([("q".to_string(), "[1,0]".to_string())]);
+    for (query, want) in [
+        ("notes | where near(v, q) < 0.5 | count", r#"{"value":1}"#),
+        ("notes | with d = near(v, q) | sort d | where d < 0.5 | select { id, d }", r#"{"id":1,"d":0.0000000}"#),
+        ("notes | group near(v, q) as d | where d < 0.5 | select { d }", r#"{"d":0.0000000}"#),
+        ("people | select { n: this.notes | where near(v, q) < 0.5 | count, id }", r#"{"n":1,"id":1}"#),
+        ("people | where (this.notes | any(near(v, q) < 0.5)) | count", r#"{"value":1}"#),
+        ("notes | where month(at) > @2020-01-01 && by.open | count", r#"{"value":1}"#),
+        ("notes | group year(at) as y | select { y }", r#"{"y":"2026-01-01"}"#),
+    ] {
+        for eager in [false, true] {
+            let q = Program::new(schema, query).compile().unwrap_or_else(|e| panic!("{query}\n{e}"));
+            let db = Database::open(&dir, Options { eager, ..Options::default() }).unwrap();
+            let got = db.json(db.plan(&q, &given).await.unwrap()).await.unwrap_or_else(|e| panic!("{query}\n{e}"));
+            assert_eq!(got.trim_end(), want, "{query}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

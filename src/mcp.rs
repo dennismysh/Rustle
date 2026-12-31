@@ -127,9 +127,13 @@ fn tools() -> Vec<Tool> {
     ]
 }
 
-/// The values in an object, by name, as text.
-fn values(args: &JsonObject, name: &str) -> Result<Vec<(String, String)>> {
-    let text = |v: &Value| if let Value::String(s) = v { s.clone() } else { v.to_string() };
+/// The values in an object, by name, as text. `null` is no value, while "null" is a text like any other.
+fn values(args: &JsonObject, name: &str) -> Result<Vec<(String, Option<String>)>> {
+    let text = |v: &Value| match v {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        v => Some(v.to_string()),
+    };
     match args.get(name) {
         None | Some(Value::Null) => Ok(vec![]),
         Some(Value::Object(given)) => Ok(given.iter().map(|(n, v)| (n.clone(), text(v))).collect()),
@@ -154,7 +158,7 @@ impl Shared {
         if tool == "check" {
             return Ok(json!({ "ok": true, "type": ty }).to_string());
         }
-        let params: HashMap<_, _> = values(args, "params")?.into_iter().filter(|p| p.1 != "null").collect();
+        let params: HashMap<_, _> = values(args, "params")?.into_iter().filter_map(|(n, v)| Some((n, v?))).collect();
         let limit = match args.get("limit") {
             None | Some(Value::Null) => ROWS,
             Some(n) => match n.as_u64() {
@@ -168,7 +172,7 @@ impl Shared {
             let field = args.get("field").filter(|f| !f.is_null());
             let field = field.map(|f| f.as_str().ok_or_else(|| wrong("`field` must be text"))).transpose()?;
             // In a result, a value that is missing is `null`.
-            let none = |(n, v): (String, String)| (n, if v == "null" { "none".into() } else { v });
+            let none = |(n, v): (String, Option<String>)| (n, v.unwrap_or("none".into()));
             let at: Vec<_> = values(args, "at")?.into_iter().map(none).collect();
             let mut why = db.why(&checked, &params, field, &at, limit).await?;
             why.shorten(BYTES);

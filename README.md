@@ -554,7 +554,7 @@ rustle run QUERY.rustle --schema shop.rustle --max-time 30s --max-read 10GB --ma
 
 | Option | Stops a run |
 | --- | --- |
-| `--max-time` | after this long, connecting and checking the data included |
+| `--max-time` | after this long, connecting, planning, `--embed` and checking the data included |
 | `--max-read` | before reading more than this from files, or after a database has sent more |
 | `--max-rows` | after this many rows of the result, which are printed |
 
@@ -651,6 +651,9 @@ values and layout. Where two repairs would mean different things, it offers neit
   `~/.cache/rustle/checked`, as hashes; delete that folder to check everything again. Databases are checked every time.
 - **`--memory` is a limit, not a wish.** Joins start in memory. If they don't fit, the query starts again with joins
   that sort on disk, then once more in fewer parts at a time.
+- **A set that many rows share is in memory once.** With `orders as o | select { id, all: products }`, rows carry the
+  number of their set through joins, sorts and filters. The sets are written out at the end, for as many rows at a time
+  as there is room for (`sets.rs`).
 
 ## Not there yet
 
@@ -681,6 +684,7 @@ python3 tests/differential/from_sql.py 1000 1      # `rustle from-sql`: random S
 python3 tests/differential/formats.py 1000 1       # CSV, Parquet and tables against the JSON of the same query (needs pyarrow)
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 python3 tests/differential/named.py 1000 1      # named types: the same answers as plain ones, or a message with the name
+python3 tests/differential/hidden.py 1000 1     # what hidden rows hold changes nothing that a query says
 python3 tests/differential/twice.py 3000 1      # totals that count a stored number twice: refused, every one
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 JSON=1 python3 tests/differential/random_queries.py               # the same from JSON files, written in many ways

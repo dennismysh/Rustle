@@ -1,4 +1,5 @@
 //! Steps in time: `every 1.day from a to b`.
+use super::room::Room;
 use crate::error::{Error, OVERFLOW};
 use crate::syntax::ast::Unit;
 use crate::syntax::literal::{civil, days};
@@ -94,6 +95,8 @@ impl ScalarUDFImpl for StepsFn {
                 }
             }
             lengths.push(starts.len() - before);
+            // A start and a next one, here and in the answer.
+            Room::check(&args.config_options, starts.len() * 32)?;
         }
         let write = |v: Vec<i64>| -> Result<ArrayRef> {
             let all = PrimitiveArray::<Int64Type>::from(v);
