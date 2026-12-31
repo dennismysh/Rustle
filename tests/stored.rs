@@ -371,3 +371,15 @@ async fn what_follows_from_a_key_is_used() {
     assert!(!plan.contains("AggregateExec"), "{plan}");
     assert_eq!(run(&dir, true, &q).await.unwrap(), want);
 }
+
+/// A test that no row passes, and then one that would overflow.
+#[tokio::test]
+async fn rows_that_a_test_drops_are_not_looked_up() {
+    let dir = std::env::temp_dir().join(format!("rustle-{}-dropped", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir.join("sales.parquet"), rows(0, 5000, &DataType::Decimal128(15, 2), &DataType::Decimal128(4, 2)));
+    let q = "sales as o | flatten (sales | where note == \"nothing\" && (sales as x | where x.id * 9223372036854775807 > 1 | empty)) as s | select { id, s: s.id }";
+    for eager in [false, true] {
+        assert_eq!(run(&dir, eager, q).await, Ok(vec![]), "{eager}");
+    }
+}

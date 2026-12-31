@@ -652,3 +652,24 @@ async fn named_types() {
     );
     assert_eq!(run(&d, &q).await.unwrap(), ["{\"id\":1,\"a\":20.0,\"b\":2}"]);
 }
+
+/// Rows that go together because both have nothing, or the same.
+#[tokio::test]
+async fn optional_values_are_compared_with_other_rows() {
+    let schema = "table people { key id: Id  name: Text  city: Text? }\ntable orders { key id: Id  by: people? }\n";
+    let people = "id,name,city\n1,Rome,Oslo\n2,Oslo,\n3,Bern,Rome\n4,Kyiv,Bonn\n5,Bonn,Kyiv\n6,Bonn,Kyiv\n";
+    let d = folder("optional", &[("people.csv", people), ("orders.csv", "id,by\n1,1\n2,2\n3,\n4,4\n")]);
+    let q = "people as o | flatten (orders as m | where by?.name == o.city) as m | select { id, m: m.id }";
+    let rows = |rows: &[&str]| Ok(rows.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+    let want = rows(&[
+        "{\"id\":1,\"m\":2}",
+        "{\"id\":2,\"m\":3}",
+        "{\"id\":3,\"m\":1}",
+        "{\"id\":5,\"m\":4}",
+        "{\"id\":6,\"m\":4}",
+    ]);
+    assert_eq!(run(&d, &format!("{schema}{q}")).await, want);
+    let q = "people as o | where (orders as m | where by?.name == o.city \
+        | where (people as p | where some(name) == m.by?.city && id != o.id | any(m.by?.name == city)) | empty) | select { id }";
+    assert_eq!(run(&d, &format!("{schema}{q}")).await, rows(&["{\"id\":1}", "{\"id\":2}", "{\"id\":3}", "{\"id\":4}"]));
+}
