@@ -8,8 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const SCHEMA: &str =
-    "table sales { key id: Id  shop: Int  price: Decimal  rate: Decimal  paid: Decimal?  day: Date  note: Text }\n";
+const SCHEMA: &str = "table sales { key id: Id  shop: Int  qty: Int  price: Decimal  rate: Decimal  paid: Decimal?  day: Date  note: Text }\n";
 
 /// Some rows with decimals of these types, including the largest and smallest that fit in `price`.
 fn rows(from: i64, to: i64, price: &DataType, rate: &DataType) -> RecordBatch {
@@ -29,6 +28,7 @@ fn rows(from: i64, to: i64, price: &DataType, rate: &DataType) -> RecordBatch {
     let columns: Vec<(&str, ArrayRef)> = vec![
         ("id", Arc::new(n(&|i| i))),
         ("shop", Arc::new(n(&|i| i % 11))),
+        ("qty", Arc::new(n(&|i| i * 13 % 17))),
         ("price", decimal(n(&|i| odd(i, i * 7919 % 100_003 - 20_000)), 15, 2, price)),
         ("rate", decimal(n(&|i| i % 11), 4, 2, rate)),
         ("paid", decimal(paid, 15, 2, price)),
@@ -42,6 +42,14 @@ fn write(path: &Path, rows: RecordBatch) {
     let mut w = ArrowWriter::try_new(std::fs::File::create(path).unwrap(), rows.schema(), None).unwrap();
     w.write(&rows).unwrap();
     w.close().unwrap();
+}
+
+/// How a query would run, and its rows.
+async fn explained(dir: &Path, q: &str) -> (String, Vec<String>) {
+    let c = compile(&format!("{SCHEMA}{q}")).unwrap();
+    let db = Database::open(dir, Options::default()).unwrap();
+    let plan = db.plan(&c, &HashMap::new()).await.unwrap();
+    (db.explain(plan).await.unwrap(), run(dir, false, q).await.unwrap())
 }
 
 async fn run(dir: &Path, eager: bool, q: &str) -> Result<Vec<String>, String> {
@@ -99,5 +107,36 @@ async fn decimals_are_the_same_in_any_width() {
                 assert_eq!(run(&dir.join(name), eager, q).await, want, "{name} {eager} {q}");
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn groups_that_are_used_twice_are_made_once() {
+    let dir = std::env::temp_dir().join(format!("rustle-{}-twice", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let all = rows(0, 5000, &DataType::Decimal128(15, 2), &DataType::Decimal128(4, 2));
+    write(&dir.join("sales.parquet"), all);
+    let shops = "sales | where day < @1971-01-01 | group shop | select { shop, n: rows | count, r: rows | sum(rate) }";
+    // The same totals, others of the same groups, some that need another column, and groups of other rows.
+    for (other, shared) in [
+        ("sales | where day < @1971-01-01 | group shop | select { x: rows | count } | max(x)", true),
+        ("sales | where day < @1971-01-01 | group shop | select { x: (rows | max(rate)) ?? 0 } | max(x)", true),
+        ("sales | where day < @1971-01-01 | group shop | select { x: rows | sum(qty) } | max(x)", false),
+        ("sales | where day < @1971-01-02 | group shop | select { x: rows | count } | max(x)", false),
+        ("sales | where day < @1971-01-01 | group qty | select { x: rows | count } | max(x)", false),
+    ] {
+        let both = format!("{{ a: {shops}, b: {other} }}");
+        let (plan, got) = explained(&dir, &both).await;
+        assert_eq!(plan.matches(", shared").count(), if shared { 2 } else { 0 }, "{both}\n{plan}");
+        let (a, b) =
+            (run(&dir, false, shops).await.unwrap(), run(&dir, false, &format!("{{ b: {other} }}")).await.unwrap());
+        let got: serde_json::Value = serde_json::from_str(&got[0]).unwrap();
+        let mut rows: Vec<String> = got["a"].as_array().unwrap().iter().map(|r| r.to_string()).collect();
+        let mut want: Vec<String> =
+            a.iter().map(|r| serde_json::from_str::<serde_json::Value>(r).unwrap().to_string()).collect();
+        rows.sort();
+        want.sort();
+        assert_eq!(rows, want, "{both}");
+        assert_eq!(got["b"], serde_json::from_str::<serde_json::Value>(&b[0]).unwrap()["b"], "{both}");
     }
 }

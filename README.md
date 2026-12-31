@@ -628,7 +628,8 @@ values and layout. Where two repairs would mean different things, it offers neit
   smallest depth. The links have to fit in memory.
 - **Nested queries are grouped and joined in one step.** `group.rs` keeps one table of groups that all threads share,
   and outer rows look theirs up in place. Text keys are read as the short codes Parquet stores (`codes.rs`). When the
-  outer rows are few, they are read first, and only rows with their keys after that (`keys.rs`).
+  outer rows are few, they are read first, and only rows with their keys after that (`keys.rs`). Groups that two parts of
+  a query need are made once.
 - **No thread waits long for another.** Large Parquet files are read in parts that get smaller towards the end, and
   whichever thread is free takes the next one (`share.rs`).
 - **Parquet filters run where they cost least.** Most run right after the rows are read, on decimals as narrow as the

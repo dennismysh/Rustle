@@ -2,7 +2,8 @@
 //!
 //! `group` makes a row for each distinct key, and each total over its rows then groups the same rows again by the
 //! same key. Seeing that they are the same saves reading them twice.
-use super::group::{GroupExec, Phys, Plan, down};
+use super::group::{GroupExec, Phys, Plan, down, scan_filter};
+use super::keys::IsWanted;
 use datafusion::common::JoinType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::datasource::physical_plan::FileScanConfig;
@@ -50,6 +51,17 @@ pub fn rows(p: &Plan) -> String {
     }
     // Something else, which equals only itself.
     format!("{:p}", Arc::as_ptr(p))
+}
+
+/// Whether equal text from [`rows`] also means that each row appears as often, which only joins can change. It also has
+/// to be settled which rows there are: a filter by keys that are found on the way looks like any other of its kind.
+pub fn as_often(p: &Plan) -> bool {
+    let known = down::<ProjectionExec>(p).is_some()
+        || down::<FilterExec>(p).is_some()
+        || down::<GroupExec>(p).is_some_and(|g| g.outer.as_ref().is_some_and(|o| o.first.is_none()))
+        || down::<DataSourceExec>(p).is_some();
+    let waits = scan_filter(p).is_some_and(|f| f.exists(|e| Ok(e.is::<IsWanted>())).unwrap_or(true));
+    known && !waits && p.children().into_iter().all(as_often)
 }
 
 /// What an expression over the rows of a plan computes, written the same way.
