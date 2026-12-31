@@ -305,3 +305,69 @@ async fn joins_tell_the_larger_side_which_keys_there_are() {
     let (wide, join) = (plan.find("Decimal128(15, 2)"), plan.find("HashJoinExec"));
     assert!(wide.is_some() && wide < join, "{plan}");
 }
+
+/// Visits of people to shops, both in towns.
+#[tokio::test]
+async fn what_follows_from_a_key_is_used() {
+    let dir = std::env::temp_dir().join(format!("rustle-{}-follows", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    const TOWNS: i64 = 100;
+    const VISITS: i64 = 60_000;
+    type Column<'a> = (&'a str, &'a dyn Fn(i64) -> Option<i64>);
+    let save = |name: &str, n: i64, cols: &[Column]| {
+        let all = [("id", &(|i| Some(i)) as &dyn Fn(i64) -> Option<i64>)].into_iter().chain(cols.iter().copied());
+        let cols =
+            all.map(|(name, f)| (name, Arc::new((0..n).map(f).collect::<Int64Array>()) as ArrayRef, name == "person"));
+        write(&dir.join(format!("{name}.parquet")), RecordBatch::try_from_iter_with_nullable(cols).unwrap());
+    };
+    let (shop, person) = (|v: i64| v * 31 % 500, |v: i64| (v % 9 > 0).then_some(v * 17 % 20_000));
+    let host = |v: i64| v * 13 % 20_000;
+    let (shops_town, home) = (|s: i64| s * 7 % TOWNS, |p: i64| p * 3 % TOWNS);
+    save("towns", TOWNS, &[("size", &|t| Some(t))]);
+    save("shops", 500, &[("town", &|s| Some(shops_town(s)))]);
+    save("people", 20_000, &[("town", &|p| Some(home(p))), ("age", &|p| Some(p % 90))]);
+    save(
+        "visits",
+        VISITS,
+        &[("shop", &|v| Some(shop(v))), ("person", &person), ("host", &|v| Some(host(v))), ("paid", &|v| Some(v % 70))],
+    );
+    let tables = "table towns { key id: Id  size: Int }\ntable shops { key id: Id  town: towns }\n\
+        table people { key id: Id  town: towns  age: Int }\n\
+        table visits { key id: Id  shop: shops  person: people?  host: people  paid: Int }\n";
+
+    // Where the shop's town is small and the person lives there too, only people from small towns count.
+    let q = format!(
+        "{tables}visits | where host.town == shop.town && shop.town.size < 20 | select {{ id, age: host.age }}"
+    );
+    let near = |v: &i64| home(host(*v)) == shops_town(shop(*v)) && home(host(*v)) < 20;
+    let row = |v| format!("{{\"id\":{v},\"age\":{}}}", host(v) % 90);
+    let mut want: Vec<String> = (0..VISITS).filter(near).map(row).collect();
+    want.sort();
+    assert!(want.len() > 50);
+    let (plan, got) = explained(&dir, &q).await;
+    assert_eq!(got, want);
+    // So the towns are read for the shops and for the people.
+    assert_eq!(plan.matches("towns.parquet").count(), 2, "{plan}");
+    assert_eq!(run(&dir, true, &q).await.unwrap(), want);
+
+    // The age and the town are looked up once for each person, not for each visit. Some visits have no person.
+    let q = format!(
+        "{tables}visits | group {{ who: person, age: person?.age, size: person?.town?.size }} as k | select {{ who: k.who?.id, age: k.age, size: k.size, n: rows | count, paid: rows | sum(paid) }}"
+    );
+    let mut totals = std::collections::BTreeMap::new();
+    for v in 0..VISITS {
+        let t = totals.entry(person(v)).or_insert((0, 0));
+        (t.0, t.1) = (t.0 + 1, t.1 + v % 70);
+    }
+    let text = |x: Option<i64>| x.map_or("null".into(), |x| x.to_string());
+    let one = |(p, (n, paid)): (Option<i64>, (i64, i64))| {
+        let (who, age, size) = (text(p), text(p.map(|p| p % 90)), text(p.map(home)));
+        format!("{{\"who\":{who},\"age\":{age},\"size\":{size},\"n\":{n},\"paid\":{paid}}}")
+    };
+    let mut want: Vec<String> = totals.into_iter().map(one).collect();
+    want.sort();
+    let (plan, got) = explained(&dir, &q).await;
+    assert_eq!(got, want);
+    assert!(!plan.contains("AggregateExec"), "{plan}");
+    assert_eq!(run(&dir, true, &q).await.unwrap(), want);
+}

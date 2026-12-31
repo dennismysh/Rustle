@@ -1,6 +1,7 @@
 //! Guessing how many rows of a file pass a filter, going by what the file says about itself.
 use super::group::{GroupExec, Phys, Plan, column, down};
 use super::keys::IsWanted;
+use super::same::moved;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::common::{JoinType, ScalarValue, Statistics};
 use datafusion::datasource::listing::PartitionedFile;
@@ -221,6 +222,9 @@ pub fn share(p: &Plan, files: &FileMetadataCache) -> Option<f64> {
 }
 
 fn guess(p: &Plan, files: &FileMetadataCache) -> Option<Guess> {
+    if let Some(from) = moved(p) {
+        return guess(from, files);
+    }
     if let Some(s) = down::<DataSourceExec>(p) {
         let any: &dyn std::any::Any = s.data_source().as_ref();
         let c = any.downcast_ref::<FileScanConfig>()?;
@@ -267,7 +271,7 @@ fn guess(p: &Plan, files: &FileMetadataCache) -> Option<Guess> {
         return Some(Guess { rows: g.rows * share(only, files).unwrap_or(AMONG), ..g });
     }
     if let Some(g) = down::<GroupExec>(p)
-        && let Some(o) = g.outer.as_ref().filter(|_| g.projection.is_none())
+        && let Some(o) = &g.outer
     {
         let mut l = guess(&o.plan, files)?;
         if o.inner {
@@ -276,6 +280,9 @@ fn guess(p: &Plan, files: &FileMetadataCache) -> Option<Guess> {
         }
         // What is found could be anything.
         l.facts.0.resize(g.full.fields().len(), Fact { distinct: 1.0, ..Fact::default() });
+        if let Some(p) = &g.projection {
+            l.facts = Facts(p.iter().map(|i| l.facts.0[*i].clone()).collect());
+        }
         return Some(l);
     }
     None

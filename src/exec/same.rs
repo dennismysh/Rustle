@@ -18,7 +18,7 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use std::sync::Arc;
 
 /// What a step reads that only divides rows between threads in another way.
-fn moved(p: &Plan) -> Option<&Plan> {
+pub fn moved(p: &Plan) -> Option<&Plan> {
     down::<RepartitionExec>(p).map(|r| r.input()).or_else(|| down::<CoalescePartitionsExec>(p).map(|c| c.input()))
 }
 
