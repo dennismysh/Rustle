@@ -54,6 +54,7 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, SessionStateDefaults};
 use datafusion::logical_expr::LogicalPlan;
+use datafusion::optimizer::Optimizer;
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -97,6 +98,19 @@ pub struct Engine {
     memory: Option<Arc<dyn MemoryPool>>,
     pub budget: Arc<Budget>,
 }
+
+/// Steps of DataFusion's optimizer that look for what Rustle's plans never have: subqueries, joins that look back at the
+/// other side, unions, and fields of nested columns in files. Each one goes over the whole plan to find that out.
+const NEVER: [&str; 8] = [
+    "rewrite_set_comparison",
+    "optimize_unions",
+    "unions_to_filter",
+    "decorrelate_predicate_subquery",
+    "scalar_subquery_to_join",
+    "decorrelate_lateral_join",
+    "extract_leaf_expressions",
+    "push_down_leaf_projections",
+];
 
 #[derive(Debug)]
 struct Planner;
@@ -175,7 +189,10 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
             eager: o.eager,
         }));
     }
+    let mut steps = Optimizer::new().rules;
+    steps.retain(|r| !NEVER.contains(&r.name()));
     Ok(SessionStateBuilder::new()
+        .with_optimizer_rules(steps)
         .with_config(config)
         .with_runtime_env(env)
         // Registering the hundreds of functions for SQL takes longer than planning a query. Rustle's plans hold the

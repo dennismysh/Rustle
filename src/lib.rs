@@ -184,8 +184,8 @@ impl Database {
         // Tables as they are stored, and what the rules leave of them. A query only ever gets the second.
         let (mut open, mut seen) = (HashMap::new(), HashMap::new());
         // Opening them together takes less time, and so does planning once.
-        let mut next = plan::tables(&q.schema, given, main, ty);
-        store.warm(&self.engine, &q.schema, &next);
+        let mut warm = |tables: &[String]| store.warm(&self.engine, &q.schema, tables);
+        let mut next = plan::tables(&q.schema, given, main, ty, &mut warm);
         next.reverse();
         loop {
             let t = match next.pop() {
