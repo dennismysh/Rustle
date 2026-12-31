@@ -760,6 +760,29 @@ fn a_second_reference_can_lead_to_the_same_row() {
     assert!(e.contains("count a value more than once"), "{e}");
 }
 
+/// Two groups with the same key are different ones if each belongs to another row.
+#[test]
+fn a_key_holds_in_one_collection() {
+    let schema = "table a { key id: Id  bs: many b via a }\ntable b { key id: Id  a: a  to: c }\n\
+                  table c { key id: Id  qty: Int }\n";
+    let sum = |of: &str, n: &str| {
+        let q = format!("b as o | flatten ({of}) as g | select {{ g, n: g.{n} }} | distinct | sum(n)");
+        compile(&format!("{schema}{q}")).map(|_| ()).map_err(|e| e.to_string())
+    };
+    for (of, n) in [("this.a.bs | group this.to as to", "to.qty"), ("db.c | with z = qty + o.to.qty", "qty")] {
+        let e = sum(of, n).expect_err(of);
+        assert!(e.contains("count a value more than once"), "{e}");
+    }
+    // Here every row has the same groups, or the key is that of a table.
+    for (of, n) in [
+        ("db.b | group this.to as to", "to.qty"),
+        ("db.c | with z = qty + 1", "qty"),
+        ("db.c | where qty > o.to.qty", "qty"),
+    ] {
+        assert_eq!(sum(of, n), Ok(()), "{of}");
+    }
+}
+
 #[test]
 fn definitions_that_contradict_themselves_are_refused() {
     let orders = "table orders { key id: Id  placed: Date }\n";
@@ -840,4 +863,43 @@ async fn a_scan_that_starts_with_an_option_is_not_a_bug() {
     let d = folder("scan-option", &[("t.csv", "id,a\n1,5\n")]);
     let e = run(&d, "table t { key id: Id  a: Int }\nt | sort id | scan r = none then some(a)").await.unwrap_err();
     assert!(e.contains("does more than add to its running value"), "{e}");
+}
+
+#[test]
+fn mistakes_in_unused_definitions_are_reported() {
+    let schema = "table orders { key id: Id  fee: Decimal  note: Text?  items: many items via order }\n\
+                  table items { key id: Id  order: orders  qty: Int }\n";
+    let check = |more: &str, q: &str| compile(&format!("{schema}{more}\n{q}")).map(|_| ()).map_err(|e| e.to_string());
+    for (more, want) in [
+        ("let bad = orders | where fees > 1", "unknown name `fees`"),
+        ("let a = b\nlet b = a", "defined in terms of itself"),
+        ("fn f(o: orders) = o.fees", "no field `fees`"),
+        ("fn f(o: orders) = f(o)", "`f` calls itself"),
+        ("fn f(x: Foo) = 1", "unknown type `Foo`"),
+        ("fn f(x: Text) = x + 1", "found `Text`"),
+        // The function that is wrong, and one that calls it.
+        ("fn f(x: Int) = g(x)\nfn g(x: Int) = x.a", "in `g`"),
+    ] {
+        let e = check(more, "orders").expect_err(more);
+        assert!(e.contains(want), "{more}\n{e}");
+        assert!(check(more, "").unwrap_err().contains(want), "{more}");
+    }
+    for more in [
+        "param least: Decimal\nlet big = orders | where fee > least",
+        "let nothing = none",
+        "fn total(o: orders) = o.items | sum(qty)",
+        "fn cost(all: { orders }) = all | sum(fee)",
+        "fn note(x: Text?) = x ?? \"\"",
+        "fn first(all: [ orders ]) = all | first",
+        // Records may be keyed by any of their fields, so these can be used.
+        "fn n(all: { { a: Int, b: Int } }) = all | select { a } | count",
+        "fn n(all: { { a: Int, b: Int, .. } }) = all | sum(b)",
+        // Too long to run, which only matters if it does.
+        &(0..40).fold("let x0 = 1".into(), |s, i| format!("{s}\nlet x{} = x{i} + x{i}", i + 1)),
+    ] {
+        assert_eq!(check(more, "orders"), Ok(()), "{more}");
+    }
+    // What a function is given decides where it is used, also in a rule.
+    let rule = "fn ok(r: { fee: Decimal, .. }) = r.note == none\norders visible where ok(this)";
+    assert_eq!(check(rule, "orders"), Ok(()));
 }

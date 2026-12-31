@@ -49,7 +49,7 @@ pub fn asking(d: &Program, schema: &Schema) -> Result<Asking> {
     Ok(Some((a.name.clone(), fields)))
 }
 
-pub fn check(d: &Program, schema: &Schema, asking: &Asking) -> Result<Rules> {
+pub fn check(d: &Program, schema: &Schema, asking: &Asking, used: &mut BTreeSet<String>) -> Result<Rules> {
     let mut rules = Rules::default();
     for r in &d.rules {
         if schema.table(&r.table).is_none() {
@@ -66,6 +66,7 @@ pub fn check(d: &Program, schema: &Schema, asking: &Asking) -> Result<Rules> {
         let row = Ty::Row(r.table.clone());
         let (t, test, _) = c.expr(&r.test, &[Scope::Row(row, slot)]).map_err(|e| late(d, e))?;
         c.want(&t, &Ty::Bool, r.test.pos, &format!("the rule for `{}`", r.table))?;
+        used.append(&mut c.used);
         rules.tests.push((r.table.clone(), slot, test));
     }
     rules.narrowed = narrowed(schema, &rules)?;
