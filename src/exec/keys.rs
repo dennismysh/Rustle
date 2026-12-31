@@ -14,10 +14,15 @@ use datafusion::common::{JoinType, Result};
 use datafusion::logical_expr::{ColumnarValue, Operator};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, DynamicFilterPhysicalExpr, InListExpr, lit};
+#[cfg(not(target_family = "wasm"))]
+use datafusion::physical_expr::{conjunction, split_conjunction};
 use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use hashbrown::HashTable;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -119,9 +124,23 @@ impl Set {
     }
 }
 
+/// What to make of the filter by which DataFusion passes the same keys on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Others {
+    /// There is none.
+    #[default]
+    None,
+    /// It has become needless.
+    Drop,
+    /// It has to stay, and is enough to skip whole parts of a file.
+    Keep,
+}
+
 /// Where the keys go once they are known.
 #[derive(Debug, Default)]
 pub struct Place {
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    others: Others,
     set: OnceLock<Set>,
     /// Filters by the keys themselves or the smallest and largest, with the column they test and its table's schema.
     /// DataFusion uses these to skip whole parts of a file.
@@ -131,6 +150,10 @@ pub struct Place {
 pub type Wanted = Arc<Place>;
 
 impl Place {
+    #[cfg(not(target_family = "wasm"))]
+    pub fn beside(others: Others) -> Place {
+        Place { others, ..Place::default() }
+    }
     pub fn keys(&self) -> Option<&Set> {
         self.set.get()
     }
@@ -154,9 +177,21 @@ impl Place {
     /// The test for a column with these keys.
     #[cfg(not(target_family = "wasm"))]
     fn test(self: &Arc<Self>, key: Phys, schema: &SchemaRef) -> Phys {
+        let test = Arc::new(IsWanted { key: key.clone(), wanted: self.clone() });
+        if self.others == Others::Keep {
+            return test;
+        }
         let ends = Arc::new(DynamicFilterPhysicalExpr::new(vec![key.clone()], lit(true)));
-        self.ends.lock().unwrap().push((key.clone(), schema.clone(), ends.clone()));
-        and(ends, Arc::new(IsWanted { key, wanted: self.clone() }))
+        self.ends.lock().unwrap().push((key, schema.clone(), ends.clone()));
+        and(ends, test)
+    }
+
+    /// What has to be tested besides.
+    #[cfg(not(target_family = "wasm"))]
+    fn others(&self, key: &Phys, tests: Phys) -> Vec<Phys> {
+        let same = |e: &Phys| e.is::<DynamicFilterPhysicalExpr>() && e.children().into_iter().eq([key]);
+        let tests = split_conjunction(&tests).into_iter().cloned();
+        tests.filter(|e| self.others != Others::Drop || !same(e)).collect()
     }
 }
 
@@ -242,6 +277,12 @@ pub fn read_wanted(p: &Plan, i: usize, wanted: &Wanted) -> Result<Option<Plan>> 
         // The last step of grouping has the keys where the first one put them.
         return column(&from.0).map_or(Ok(None), |from| first_child(p, from, wanted));
     }
+    if down::<RepartitionExec>(p).is_some()
+        || down::<CoalescePartitionsExec>(p).is_some()
+        || down::<SortExec>(p).is_some_and(|s| s.fetch().is_none())
+    {
+        return first_child(p, i, wanted);
+    }
     if let Some(j) = down::<HashJoinExec>(p)
         && matches!(j.join_type(), JoinType::Left | JoinType::Inner | JoinType::LeftSemi | JoinType::LeftAnti)
         && !j.contains_projection()
@@ -260,7 +301,12 @@ pub fn read_wanted(p: &Plan, i: usize, wanted: &Wanted) -> Result<Option<Plan>> 
     }
     if p.children().is_empty() && *p.schema().field(i).data_type() == DataType::Int64 {
         #[cfg(not(target_family = "wasm"))]
-        return with_filter(p, i, |key, schema| wanted.test(key, schema));
+        return with_filter(p, i, |old, key, schema| {
+            // This drops most rows, and takes the least time to tell.
+            let mut others = old.map_or(vec![], |old| wanted.others(&key, old));
+            others.insert(0, wanted.test(key, schema));
+            conjunction(others)
+        });
     }
     Ok(None)
 }

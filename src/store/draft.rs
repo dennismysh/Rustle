@@ -551,7 +551,7 @@ async fn file(e: &Engine, p: &Path) -> Result<Columns> {
     if json_file::is(p) {
         return objects(e, p).await;
     }
-    let raw = Store::file(e, &stored("", None, &[]), p).await?;
+    let raw = Store::file(e, &stored("", None, &[]), p, None).await?;
     let schema = raw.plan.schema().clone();
     let mut out = Columns::default();
     if raw.text {

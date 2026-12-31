@@ -9,7 +9,7 @@
 mod value;
 
 use crate::check::needs;
-use crate::check::{Rules, Schema, Ty};
+use crate::check::{Rules, Schema, Table, Ty};
 use crate::core::*;
 use crate::error::Error;
 use crate::exec::functions::{self as f, Math};
@@ -18,10 +18,10 @@ use crate::exec::total;
 use crate::exec::{Checked, Expand as ExpandNode};
 use crate::exec::{arrange, every, json, reading, vector};
 use crate::syntax::ast::{Agg, Lit, Op, SetOp};
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, JoinType, NullEquality, NullHandling, ScalarValue, UnnestOptions};
+use datafusion::common::{Column, JoinType, NullEquality, NullHandling, ScalarValue, ToDFSchema, UnnestOptions};
 use datafusion::functions::expr_fn as sf;
 use datafusion::functions_aggregate::expr_fn as af;
 use datafusion::functions_window::expr_fn as wf;
@@ -30,6 +30,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
+use std::sync::Arc;
 use value::*;
 
 /// What a table looks like once its file has been opened: one column per stored field.
@@ -72,6 +73,8 @@ pub struct Planner<'a> {
     schema: &'a Schema,
     sources: &'a HashMap<String, Source>,
     params: HashMap<String, Val>,
+    /// Every table asked for so far, in that order.
+    asked: Vec<String>,
     frames: Vec<Frame>,
     env: HashMap<Slot, (usize, Val)>,
     /// Totals computed ahead of time, by the slot of their row.
@@ -310,6 +313,7 @@ impl<'a> Planner<'a> {
             schema,
             sources,
             params: HashMap::new(),
+            asked: vec![],
             frames: vec![],
             env: HashMap::new(),
             done: HashMap::new(),
@@ -337,6 +341,36 @@ impl<'a> Planner<'a> {
         }
         Ok(p)
     }
+}
+
+/// The tables a query needs, found by planning it as if they were empty. A few can be left out, if something goes wrong
+/// on the way: planning the query with its real tables will say so.
+pub fn tables(schema: &Schema, params: &HashMap<String, Core>, main: &Core, ty: &Ty) -> Vec<String> {
+    let empty = |t: &Table| {
+        let stored = |ty: &Ty| match ty {
+            Ty::Bool => DataType::Boolean,
+            Ty::Decimal => DataType::Decimal128(38, 2),
+            Ty::Text | Ty::Json => DataType::Utf8,
+            Ty::Date => DataType::Date32,
+            Ty::Instant => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            Ty::Vector => vector::arrow(),
+            Ty::Enum(_) => DataType::Int32,
+            _ => DataType::Int64,
+        };
+        let field = |(n, ty): &(String, Ty)| match ty {
+            Ty::Option(ty) => ArrowField::new(n, stored(ty), true),
+            ty => ArrowField::new(n, stored(ty), false),
+        };
+        let fields: Vec<_> = t.fields.iter().map(field).collect();
+        let schema = Arc::new(ArrowSchema::new(fields).to_dfschema().ok()?);
+        let plan = LogicalPlan::EmptyRelation(EmptyRelation { produce_one_row: false, schema });
+        Some((t.name.clone(), Source { plan }))
+    };
+    let sources: HashMap<String, Source> = schema.tables.iter().filter_map(empty).collect();
+    let Ok(mut p) = Planner::new(schema, &sources, params) else { return vec![] };
+    // What goes wrong here goes wrong again later.
+    let _ = if matches!(ty, Ty::Coll(_)) { p.coll(main).map(|_| ()) } else { p.ev(main).map(|_| ()) };
+    p.asked
 }
 
 /// Plans a whole query. The output has a column per field, or one called `value`. With `inner`, the
@@ -853,6 +887,9 @@ impl Planner<'_> {
     }
 
     fn scan(&mut self, table: &str) -> R<Rel> {
+        if !self.asked.iter().any(|t| t == table) {
+            self.asked.push(table.into());
+        }
         let Some(src) = self.sources.get(table) else { return Err(Failure::Open(table.into())) };
         let t = self.schema.table(table).unwrap().clone();
         let (mut cols, mut fields) = (vec![], vec![]);

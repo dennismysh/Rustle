@@ -16,6 +16,8 @@ pub mod keys;
 #[cfg(not(target_family = "wasm"))]
 mod late;
 #[cfg(not(target_family = "wasm"))]
+mod narrow;
+#[cfg(not(target_family = "wasm"))]
 mod odds;
 pub mod only;
 #[cfg(not(target_family = "wasm"))]
@@ -24,6 +26,8 @@ pub mod reading;
 mod same;
 #[cfg(not(target_family = "wasm"))]
 mod share;
+#[cfg(not(target_family = "wasm"))]
+mod tell;
 mod texts;
 pub mod total;
 pub mod vector;
@@ -152,6 +156,8 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
         rules.insert(2, Arc::new(within::UseWithinExec));
         #[cfg(not(target_family = "wasm"))]
         rules.push(Arc::new(codes::UseCodes { files: env.cache_manager.get_file_metadata_cache(), eager: o.eager }));
+        #[cfg(not(target_family = "wasm"))]
+        rules.push(Arc::new(tell::TellKeys { files: env.cache_manager.get_file_metadata_cache(), eager: o.eager }));
     }
     #[cfg(not(target_family = "wasm"))]
     {

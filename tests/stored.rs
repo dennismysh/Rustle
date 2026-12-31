@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const SCHEMA: &str = "table sales { key id: Id  shop: Int  qty: Int  price: Decimal  rate: Decimal  paid: Decimal?  day: Date  note: Text }\n";
+const SCHEMA: &str = "table sales { key id: Int  shop: Int  qty: Int  price: Decimal  rate: Decimal  paid: Decimal?  day: Date  note: Text }\n";
 
 /// Some rows with decimals of these types, including the largest and smallest that fit in `price`.
 fn rows(from: i64, to: i64, price: &DataType, rate: &DataType) -> RecordBatch {
@@ -99,6 +99,14 @@ async fn decimals_are_the_same_in_any_width() {
         "sales | where price > 100 | sort price | take 9 | select { id, price }",
         "sales | where price == 1.00 || price == 2.5 || rate == 0.05 | select { id, price }",
         "sales | where price < -99999 | count",
+        // Joins pass decimals on, and drop rows by their keys.
+        "sales as s | where id < 17 && rate > 0.02 | flatten (sales | where qty == s.id) as t | select { s.id, t: t.id, t.price, s.paid, x: t.price * (1 - s.rate) }",
+        "sales as s | where price > 900 && id < 12 | where !(sales | where shop == s.id && price < 5 | empty) | select { id, price, paid }",
+        "sales as s | where price > 300 && id < 12 | where (sales | where shop == s.id && price > 9999999 && id < 2000 | empty) | select { id, price }",
+        "sales as s | flatten (sales | where id == s.qty && rate > 0.04) as t | select { s.id, t: t.id, t.shop, s.price, t.paid } | group shop | select { shop, a: rows | sum(repeated(price)), b: rows | sum(repeated(paid ?? 0)), c: rows | max(price) }",
+        "sales as s | flatten (sales | where id == s.qty && price > s.price) as t | select { s.id, t.price }",
+        "sales as s | where shop == 4 | select { id, r: (sales | where qty == s.id | sum(rate)), p: (sales | where id == s.shop | select { price, paid }) }",
+        "sales as s | flatten (sales | where id == s.qty && shop < 3) as t | sort s.price desc, s.id | take 7 | select { s.id, s.price, t.paid }",
     ] {
         let want = run(&dir.join("wide"), false, q).await;
         assert!(want.as_ref().is_ok_and(|w| !w.is_empty()), "{q}: {want:?}");
@@ -188,4 +196,33 @@ async fn references_that_drop_most_rows_are_followed_first() {
         let at = |table: &str| plan.find(&format!("{table}.parquet")).unwrap();
         assert!(few == 100 || at("shops") < at("goods") && at("shops") < at("towns"), "{plan}");
     }
+}
+
+#[tokio::test]
+async fn joins_tell_the_larger_side_which_keys_there_are() {
+    let dir = std::env::temp_dir().join(format!("rustle-{}-told", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let all = rows(0, 5000, &DataType::Decimal128(15, 2), &DataType::Decimal128(4, 2));
+    write(&dir.join("sales.parquet"), all);
+    // `qty` is `id * 13 % 17`, so each of its 17 values has as many rows as the next, give or take one.
+    let many = |ids: &dyn Fn(i64) -> bool| (0..5000).filter(|i| ids(i * 13 % 17)).count();
+    let small = "sales as s | where id < 40 && shop == 3";
+    for (q, n) in [
+        (
+            format!("{small} | flatten (sales | where qty == s.id) as t | select {{ t.id }}"),
+            many(&|q| q == 3 || q == 14),
+        ),
+        (format!("{small} | where !(sales | where qty == s.id | empty) | select {{ id }}"), 2),
+        (format!("{small} | where (sales | where qty == s.id | empty) | select {{ id }}"), 2),
+    ] {
+        let (plan, rows) = explained(&dir, &q).await;
+        assert!(plan.contains("TellExec") && plan.contains("wanted("), "{q}: {plan}");
+        assert_eq!(rows.len(), n, "{q}");
+        assert_eq!(run(&dir, true, &q).await.unwrap(), rows, "{q}");
+    }
+    // Decimals are widened after joining.
+    let (plan, _) =
+        explained(&dir, &format!("{small} | flatten (sales | where qty == s.id) as t | select {{ t.price }}")).await;
+    let (wide, join) = (plan.find("Decimal128(15, 2)"), plan.find("HashJoinExec"));
+    assert!(wide.is_some() && wide < join, "{plan}");
 }

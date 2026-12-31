@@ -12,7 +12,6 @@ use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilde
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
-use datafusion::physical_expr::conjunction;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -55,15 +54,19 @@ fn retyped(s: &Schema, i: usize) -> Schema {
     Schema::new_with_metadata(s.fields().iter().enumerate().map(change).collect::<Vec<_>>(), s.metadata().clone())
 }
 
-/// The same scan keeping only rows that pass a test of its column `i`.
-pub fn with_filter(p: &Plan, i: usize, test: impl FnOnce(Phys, &SchemaRef) -> Phys) -> Result<Option<Plan>> {
+/// The same scan with another test, made from the one it has and its column `i`.
+pub fn with_filter(
+    p: &Plan,
+    i: usize,
+    test: impl FnOnce(Option<Phys>, Phys, &SchemaRef) -> Phys,
+) -> Result<Option<Plan>> {
     let Some(s) = down::<DataSourceExec>(p) else { return Ok(None) };
     let any: &dyn std::any::Any = s.data_source().as_ref();
     let Some(c) = any.downcast_ref::<FileScanConfig>() else { return Ok(None) };
     let any: &dyn std::any::Any = c.file_source().as_ref();
     let Some(old) = any.downcast_ref::<ParquetSource>() else { return Ok(None) };
     let Some(key) = old.projection().and_then(|p| p.iter().nth(i)).map(|e| e.expr.clone()) else { return Ok(None) };
-    let new = conjunction(old.filter().into_iter().chain([test(key, old.table_schema().table_schema())]));
+    let new = test(old.filter(), key, old.table_schema().table_schema());
     let new = old.with_predicate(new);
     let config = FileScanConfigBuilder::from(c.clone()).with_source(Arc::new(new)).build();
     Ok(Some(DataSourceExec::from_data_source(config)))

@@ -4,7 +4,7 @@
 //! finishes well after the others, which have nothing left to do. A thread that is done does take the next part that
 //! nobody has started, so all that's missing is more parts. They start large and get smaller towards the end, because
 //! only the last ones decide how long threads wait for each other.
-use super::group::{Phys, Plan, down, with_children};
+use super::group::{GroupExec, Phys, Plan, down, with_children};
 use super::keys::IsWanted;
 use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
@@ -14,6 +14,8 @@ use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanC
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 
 /// The smallest part worth opening a file for, in bytes.
 const LEAST: u64 = 1 << 20;
@@ -31,15 +33,16 @@ impl ShareFiles {
         ShareFiles { least: if eager { 1 } else { LEAST } }
     }
 
-    fn rewrite(&self, plan: Plan) -> Result<Plan> {
-        let children = plan.children().into_iter().cloned().map(|c| self.rewrite(c)).collect::<Result<Vec<_>>>()?;
+    fn rewrite(&self, plan: Plan, best: bool) -> Result<Plan> {
+        let below = plan.children().into_iter().cloned().zip(best_asked(&plan, best));
+        let children = below.map(|(c, best)| self.rewrite(c, best)).collect::<Result<Vec<_>>>()?;
         if !children.is_empty() {
             return with_children(plan, children);
         }
-        Ok(down::<DataSourceExec>(&plan).and_then(|s| self.share(s)).unwrap_or(plan))
+        Ok(down::<DataSourceExec>(&plan).and_then(|s| self.share(s, best)).unwrap_or(plan))
     }
 
-    fn share(&self, s: &DataSourceExec) -> Option<Plan> {
+    fn share(&self, s: &DataSourceExec, best: bool) -> Option<Plan> {
         let any: &dyn std::any::Any = s.data_source().as_ref();
         let c = any.downcast_ref::<FileScanConfig>()?;
         let source: &dyn std::any::Any = c.file_source().as_ref();
@@ -50,7 +53,7 @@ impl ShareFiles {
             || !c.output_ordering.is_empty()
             || c.output_partitioning.is_some()
             || c.limit.is_some()
-            || c.file_source().filter().is_some_and(|f| learns(&f))
+            || best && c.file_source().filter().is_some_and(|f| learns(&f))
         {
             return None;
         }
@@ -74,6 +77,19 @@ pub fn learns(filter: &Phys) -> bool {
     has(|e| e.is::<DynamicFilterPhysicalExpr>()) && !has(|e| e.is::<IsWanted>())
 }
 
+/// Whether each child of a step is asked for the best few rows only, and is told which ones still have a chance. `asked`
+/// says the same of the step.
+pub fn best_asked(p: &Plan, asked: bool) -> Vec<bool> {
+    let first = down::<SortExec>(p).is_some_and(|s| s.fetch().is_some())
+        || down::<AggregateExec>(p).is_some_and(|a| a.group_expr().is_empty());
+    let mut each = vec![asked || first; p.children().len()];
+    // What is known about groups says nothing about their rows.
+    if down::<GroupExec>(p).is_some() {
+        *each.last_mut().unwrap() = false;
+    }
+    each
+}
+
 /// Cuts ranges of bytes into parts for some threads: which range a part is of, and its own start and end.
 fn cut(ranges: &[(u64, u64)], threads: usize, least: u64) -> Vec<(usize, u64, u64)> {
     let mut left: u64 = ranges.iter().map(|r| r.1 - r.0).sum();
@@ -94,7 +110,7 @@ fn cut(ranges: &[(u64, u64)], threads: usize, least: u64) -> Vec<(usize, u64, u6
 
 impl PhysicalOptimizerRule for ShareFiles {
     fn optimize(&self, plan: Plan, _: &ConfigOptions) -> Result<Plan> {
-        self.rewrite(plan)
+        self.rewrite(plan, false)
     }
     fn name(&self) -> &str {
         "share_files"
