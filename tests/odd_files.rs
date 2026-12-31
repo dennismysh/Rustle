@@ -106,6 +106,24 @@ async fn durations_keep_their_unit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn moments_are_cut_to_microseconds() {
+    let d = folder("moments");
+    let fine = "2026-01-31T09:30:00.123456789Z";
+    put(&d, "c.csv", &format!("id,at\n1,{fine}\n"));
+    put(&d, "j.json", &format!("{{\"id\":1,\"at\":\"{fine}\",\"x\":{{\"at\":\"{fine}\"}}}}"));
+    let ns = TimestampNanosecondArray::from(vec![1_769_851_800_123_456_789]).with_timezone("UTC");
+    parquet(&d, "p.parquet", vec![("id", Arc::new(Int64Array::from(vec![1]))), ("at", Arc::new(ns))]);
+    let schema = Database::open(&d, Options::default()).unwrap().draft().await.unwrap();
+    assert_eq!(schema.matches("at: Instant").count(), 3, "{schema}");
+    let q = format!(
+        "{schema}j | select {{ at, c: c | max(at), p: p | max(at), x: x.at.instant(), t: instant(\"{fine}\") }}"
+    );
+    let at = "\"2026-01-31T09:30:00.123456Z\"";
+    let want = format!("{{\"at\":{at},\"c\":{at},\"p\":{at},\"x\":{at},\"t\":{at}}}\n");
+    assert_eq!(run(&d, &q).await.unwrap(), want);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_column_can_be_without_a_type() {
     let d = folder("null");
     parquet(&d, "t.parquet", vec![("id", Arc::new(Int64Array::from(vec![1]))), ("x", Arc::new(NullArray::new(1)))]);
