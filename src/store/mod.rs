@@ -1,4 +1,5 @@
 //! Opening files as tables: finding them, giving columns their Rustle types, and checking the data.
+mod csv_file;
 mod draft;
 pub mod passed;
 pub use draft::draft;
@@ -257,16 +258,14 @@ impl Store {
         }
         let (plan, text) = match p.extension().and_then(|x| x.to_str()) {
             Some("csv") => {
-                if p.exists() && unclosed(p)? {
-                    return Err(Error::Data(format!(
-                        "{path}: a value starts with a quote that nothing closes, so everything after it would be part of it"
-                    )));
-                }
+                let breaks = csv_file::check(e, p).await?;
                 let found = e.context().read_csv(path, CsvReadOptions::new().schema_infer_max_records(0)).await?;
                 let text: Vec<Field> =
                     found.schema().fields().iter().map(|f| Field::new(f.name(), DataType::Utf8, true)).collect();
                 let schema = ArrowSchema::new(text);
-                let df = e.context().read_csv(path, CsvReadOptions::new().schema(&schema)).await?;
+                // Large files are read in parts that start at a line, which has to be the start of a row.
+                let how = CsvReadOptions::new().schema(&schema).newlines_in_values(breaks);
+                let df = e.context().read_csv(path, how).await?;
                 (df.into_unoptimized_plan(), true)
             }
             #[cfg(not(target_family = "wasm"))]
@@ -645,43 +644,6 @@ async fn parquet(c: SessionContext, path: String) -> Result<LogicalPlan> {
         tokio::spawn(async move { table.scan(&c.state(), Some(&[]), &[], None).await.map(drop) });
     }
     Ok(plan)
-}
-
-/// Whether a CSV ends inside a value in quotes. Readers take that as the end of the value.
-fn unclosed(p: &Path) -> Result<bool> {
-    use std::io::BufRead;
-    let odd = |e: std::io::Error| Error::Data(format!("can't read {}: {e}", p.display()));
-    if p.is_dir() {
-        return Ok(false);
-    }
-    let mut file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(p).map_err(odd)?);
-    // Whether it stands inside of quotes, and whether a value starts here.
-    let (mut inside, mut fresh) = (false, true);
-    loop {
-        let b = file.fill_buf().map_err(odd)?;
-        if b.is_empty() {
-            return Ok(inside);
-        }
-        let mut i = 0;
-        while i < b.len() {
-            if inside {
-                // A quote written twice closes the value and opens it again.
-                match memchr::memchr(b'"', &b[i..]) {
-                    Some(n) => (i, inside, fresh) = (i + n + 1, false, true),
-                    None => i = b.len(),
-                }
-            } else if fresh && b[i] == b'"' {
-                (i, inside) = (i + 1, true);
-            } else {
-                match memchr::memchr3(b',', b'\n', b'\r', &b[i..]) {
-                    Some(n) => (i, fresh) = (i + n + 1, true),
-                    None => (i, fresh) = (b.len(), false),
-                }
-            }
-        }
-        let n = b.len();
-        file.consume(n);
-    }
 }
 
 /// Whether what a file holds can be read as a type without changing it.

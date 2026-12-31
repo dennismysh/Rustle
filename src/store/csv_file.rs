@@ -1,0 +1,131 @@
+//! Checks the quotes of CSV files. A quote that nothing closes makes the rows after it part of its value, and the reader
+//! doesn't mind: up to the end of the file, or up to the next value in quotes, those rows would be gone without a word.
+
+use crate::error::{Error, Result};
+use crate::exec::Engine;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
+use std::path::Path;
+
+/// Where the check stands in a file.
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    /// Before the first byte of a value.
+    Start,
+    /// In a value without quotes. A quote in it is text.
+    Plain,
+    Quoted,
+    /// Right after a quote inside of a value in quotes: it closes the value, or is the first of two.
+    Quote,
+    /// After the closing quote and spaces.
+    Closed,
+}
+
+/// Stops at a value in quotes that isn't closed, or that has text behind its closing quote. Says whether a value has a
+/// line break in it, since such a file can't be read in parts.
+pub async fn check(e: &Engine, p: &Path) -> Result<bool> {
+    if let Some(files) = e.given()
+        && let Some(bytes) = files.read(p).await?
+    {
+        return quotes(p, || Ok(&bytes[..]));
+    }
+    if p.exists() { on_disk(p) } else { Ok(false) }
+}
+
+/// A table can also be a folder of files.
+fn on_disk(p: &Path) -> Result<bool> {
+    if !p.is_dir() {
+        return quotes(p, || Ok(BufReader::with_capacity(1 << 20, File::open(p)?)));
+    }
+    let odd = |e: io::Error| Error::Data(format!("can't read {}: {e}", p.display()));
+    let mut breaks = false;
+    for f in std::fs::read_dir(p).map_err(odd)? {
+        let f = f.map_err(odd)?.path();
+        if f.is_dir() || f.extension().is_some_and(|x| x == "csv") {
+            breaks |= on_disk(&f)?;
+        }
+    }
+    Ok(breaks)
+}
+
+fn quotes<R: BufRead>(p: &Path, open: impl Fn() -> io::Result<R>) -> Result<bool> {
+    let odd = |e: io::Error| Error::Data(format!("can't read {}: {e}", p.display()));
+    let mut file = open().map_err(odd)?;
+    let (mut at, mut breaks) = (At::Start, false);
+    // Bytes before the buffer, and where the last value in quotes starts.
+    let (mut before, mut start) = (0, 0);
+    if file.fill_buf().map_err(odd)?.starts_with(b"\xef\xbb\xbf") {
+        file.consume(3);
+        before = 3;
+    }
+    let wrong = |start: u64, what: &str| {
+        let line = open().and_then(|f| line(f, start)).map_err(odd)?;
+        Err(Error::Data(format!("{}: the value in quotes that starts on line {line} {what}", p.display())))
+    };
+    loop {
+        let b = file.fill_buf().map_err(odd)?;
+        if b.is_empty() {
+            break;
+        }
+        let mut i = 0;
+        while i < b.len() {
+            match at {
+                At::Start if b[i] == b'"' => {
+                    start = before + i as u64;
+                    (i, at) = (i + 1, At::Quoted);
+                }
+                At::Start | At::Plain => match memchr::memchr3(b',', b'\n', b'\r', &b[i..]) {
+                    Some(n) => (i, at) = (i + n + 1, At::Start),
+                    None => (i, at) = (b.len(), At::Plain),
+                },
+                At::Quoted => {
+                    let end = memchr::memchr(b'"', &b[i..]).map_or(b.len(), |n| i + n);
+                    breaks = breaks || memchr::memchr2(b'\n', b'\r', &b[i..end]).is_some();
+                    if end < b.len() {
+                        at = At::Quote;
+                    }
+                    i = end + 1;
+                }
+                At::Quote | At::Closed => {
+                    at = match b[i] {
+                        b'"' if at == At::Quote => At::Quoted,
+                        b',' | b'\n' | b'\r' => At::Start,
+                        b' ' | b'\t' => At::Closed,
+                        _ => {
+                            return wrong(
+                                start,
+                                "has text after its closing quote. Is a quote missing before that? A quote that is \
+                                 part of a value is written twice",
+                            );
+                        }
+                    };
+                    i += 1;
+                }
+            }
+        }
+        let n = b.len();
+        file.consume(n);
+        before += n as u64;
+    }
+    if at == At::Quoted {
+        return wrong(start, "is never closed, so everything after it would be part of it");
+    }
+    Ok(breaks)
+}
+
+/// The line that a place in a file is on, from 1.
+fn line(file: impl BufRead, place: u64) -> io::Result<usize> {
+    let mut file = file.take(place);
+    // Old files end their lines in `\r` alone.
+    let (mut new, mut old) = (0, 0);
+    loop {
+        let b = file.fill_buf()?;
+        if b.is_empty() {
+            return Ok(1 + if new > 0 { new } else { old });
+        }
+        new += memchr::memchr_iter(b'\n', b).count();
+        old += memchr::memchr_iter(b'\r', b).count();
+        let n = b.len();
+        file.consume(n);
+    }
+}
