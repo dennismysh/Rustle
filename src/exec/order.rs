@@ -5,7 +5,8 @@
 //! the country of each customer is found once, and not again for each order. If only some countries count, then only
 //! their customers are looked up at all.
 use super::group::{
-    First, GroupExec, LEAST, MANY, Outer, Phys, Plan, Round, What, column, down, lookup, only_key, table, with_children,
+    First, GroupExec, LEAST, MANY, Outer, Phys, Plan, Round, What, column, down, is_key, keys, lookup, only_key, table,
+    with_children,
 };
 use super::keys::{Wanted, read_wanted};
 use super::only::is_unique;
@@ -104,36 +105,26 @@ impl Order<'_> {
             return Ok(None);
         };
         let mut sides = [j.left().clone(), j.right().clone()];
-        // The country of a supplier says more once its region is known.
-        let chain = |side| -> Result<Chain> {
-            let c = flat(side)?;
-            Ok(Chain { steps: self.nest(&c.from, c.steps, &c.fields)?, ..c })
-        };
-        let chains = [chain(j.left())?, chain(j.right())?];
         let mut any = false;
         for (from, to) in [(0, 1), (1, 0)] {
             for (l, r) in j.on() {
                 let (from_key, to_key) = if from == 0 { (l, r) } else { (r, l) };
                 let (Some(from_key), Some(to_key)) = (column(from_key), column(to_key)) else { continue };
-                // What each side already looks up by its key.
-                let of = |side: usize, key: usize| {
-                    let Chain { steps, out, .. } = &chains[side];
-                    let key = out[key];
-                    steps.iter().filter(move |s| s.inner && column(&s.key) == Some(key))
-                };
-                for s in of(from, from_key) {
-                    if of(to, to_key).any(|t| same::rows(&t.rows) == same::rows(&s.rows)) || !self.tells(s, &sides[to])
+                let there = self.tests([j.left(), j.right()][from], from_key)?;
+                let here = self.tests([j.left(), j.right()][to], to_key)?;
+                for t in there {
+                    if !self.tells(&t.rows, &sides[to])
+                        || here.iter().any(|h| same::rows(&h.rows) == same::rows(&t.rows))
                     {
                         continue;
                     }
                     let plan = sides[to].clone();
                     let full = plan.schema();
                     let key = Arc::new(Column::new(full.field(to_key).name(), to_key));
-                    let outer = Outer { plan, key, nulls: s.nulls, inner: true, first: None, tell: None };
-                    let what = only_key(&s.what)?;
+                    let outer = Outer { plan, key, nulls: t.nulls, inner: true, first: None, tell: None };
                     // A scan gives its rows only once, however often it is in the plan.
-                    let rows = reset_plan_states(s.rows.clone())?;
-                    sides[to] = Arc::new(GroupExec::new(Some(outer), rows, what, full, None)?);
+                    let rows = reset_plan_states(t.rows)?;
+                    sides[to] = Arc::new(GroupExec::new(Some(outer), rows, t.what, full, None)?);
                     any = true;
                 }
             }
@@ -141,13 +132,51 @@ impl Order<'_> {
         Ok(any.then_some(sides))
     }
 
-    /// Whether what a step finds is worth looking up again to drop some of these rows.
-    fn tells(&self, s: &Step, to: &Plan) -> bool {
-        if s.what.round != Round::Only || !same::is_short(&s.rows) || !same::is_short(to) {
+    /// The tables that rows need a match in to stay, going by this column.
+    fn tests(&self, plan: &Plan, key: usize) -> Result<Vec<Test>> {
+        let Chain { from, steps, fields, out } = flat(plan)?;
+        // The country of a supplier says more once its region is known.
+        let steps = self.nest(&from, steps, &fields)?;
+        let key = out[key];
+        let mut all = vec![];
+        for s in steps.iter().filter(|s| s.inner && column(&s.key) == Some(key) && s.what.round == Round::Only) {
+            all.push(Test { rows: s.rows.clone(), what: only_key(&s.what)?, nulls: s.nulls });
+        }
+        let Some(j) = down::<HashJoinExec>(&from) else { return Ok(all) };
+        // A column that a step added isn't in the tables below.
+        let own = key < from.schema().fields().len();
+        if !own || *j.join_type() != JoinType::Inner || j.contains_projection() {
+            return Ok(all);
+        }
+        let split = j.left().schema().fields().len();
+        // The column itself, and those that it has to be equal to.
+        let mut same = vec![if key < split { (j.left(), key) } else { (j.right(), key - split) }];
+        for (l, r) in j.on() {
+            let (Some(l), Some(r)) = (column(l), column(r)) else { continue };
+            if key == l || key == r + split {
+                same = vec![(j.left(), l), (j.right(), r)];
+                for (side, key) in &same {
+                    if is_key(side.schema().field(*key).data_type()) {
+                        all.push(Test { rows: (*side).clone(), what: keys(&side.schema(), *key)?, nulls: true });
+                    }
+                }
+                break;
+            }
+        }
+        for (side, key) in same {
+            all.extend(self.tests(side, key)?);
+        }
+        Ok(all)
+    }
+
+    /// Whether looking these up again to drop some of the others is worth it.
+    fn tells(&self, rows: &Plan, to: &Plan) -> bool {
+        if !same::is_short(rows) || !same::is_short(to) {
             return false;
         }
-        let (there, here) = (odds::rows(&s.rows, self.files), odds::rows(to, self.files));
-        self.eager || s.share(self.files) < 0.5 && there.zip(here).is_some_and(|(t, h)| t * 100.0 < h)
+        let share = odds::share(rows, self.files).unwrap_or(1.0);
+        let (there, here) = (odds::rows(rows, self.files), odds::rows(to, self.files));
+        self.eager || share < 0.5 && there.zip(here).is_some_and(|(t, h)| t * 10.0 < h)
     }
 
     /// Follows references from the table they are in, where that takes less work.
@@ -321,6 +350,13 @@ fn few(rows: f64, there: f64) -> bool {
 /// An expression with its columns replaced.
 pub fn moved(e: Phys, to: impl Fn(usize) -> Phys) -> Result<Phys> {
     Ok(e.transform(|e| Ok(column(&e).map_or(Transformed::no(e), |i| Transformed::yes(to(i)))))?.data)
+}
+
+/// Rows that drop others which have none of their keys.
+struct Test {
+    rows: Plan,
+    what: What,
+    nulls: bool,
 }
 
 /// References that are followed one after the other.

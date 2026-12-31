@@ -333,7 +333,8 @@ async fn what_follows_from_a_key_is_used() {
     );
     let tables = "table towns { key id: Id  size: Int }\ntable shops { key id: Id  town: towns }\n\
         table people { key id: Id  town: towns  age: Int }\n\
-        table visits { key id: Id  shop: shops  person: people?  host: people  paid: Int }\n";
+        table visits { key id: Id  shop: shops  person: people?  host: people  paid: Int }\n\
+        table regulars { key id: Id  shop: shops  person: people }\n";
 
     // Where the shop's town is small and the person lives there too, only people from small towns count.
     let q = format!(
@@ -348,6 +349,29 @@ async fn what_follows_from_a_key_is_used() {
     assert_eq!(got, want);
     // So the towns are read for the shops and for the people.
     assert_eq!(plan.matches("towns.parquet").count(), 2, "{plan}");
+    assert_eq!(run(&dir, true, &q).await.unwrap(), want);
+
+    // Regulars are only needed for the few people who are that young. Each row has the keys of the visit and of the
+    // regular in it, though under another name, so none comes up twice.
+    let (who, at) = (|r: i64| r % 20_000, |r: i64| (r % 20_000 * 7 + r / 20_000) % 500);
+    save("regulars", 80_000, &[("shop", &|r| Some(at(r))), ("person", &|r| Some(who(r)))]);
+    let q = format!(
+        "{tables}visits as v | flatten (people | where id == v.host.id && age < 3) as guest \
+        | flatten (regulars | where shop == v.shop && person == v.guest.id) as r | select {{ id, shop, person: guest.id, since: r.id }}"
+    );
+    let mut want = vec![];
+    let young: Vec<i64> = (0..VISITS).filter(|v| host(*v) % 90 < 3).collect();
+    for r in (0..80_000).filter(|r| who(*r) % 90 < 3) {
+        for v in young.iter().filter(|v| host(**v) == who(r) && shop(**v) == at(r)) {
+            want.push(format!("{{\"id\":{v},\"shop\":{},\"person\":{},\"since\":{r}}}", at(r), who(r)));
+        }
+    }
+    want.sort();
+    assert!(want.len() > 5);
+    let (plan, got) = explained(&dir, &q).await;
+    assert_eq!(got, want);
+    assert_eq!(plan.matches("people.parquet").count(), 2, "{plan}");
+    assert!(!plan.contains("AggregateExec"), "{plan}");
     assert_eq!(run(&dir, true, &q).await.unwrap(), want);
 
     // The age and the town are looked up once for each person, not for each visit. Some visits have no person.
