@@ -7,6 +7,7 @@
 
 use crate::error::{Error, Result};
 use crate::exec::{Budget, Engine};
+use datafusion::arrow::csv::reader::Format;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
@@ -46,15 +47,50 @@ fn on_disk(budget: &Budget, p: &Path) -> Result<bool> {
         }
         return quotes(budget, p, || Ok(BufReader::with_capacity(1 << 20, File::open(p)?)));
     }
-    let odd = |e: io::Error| Error::Data(format!("can't read {}: {e}", p.display()));
     let mut breaks = false;
-    for f in std::fs::read_dir(p).map_err(odd)? {
-        let f = f.map_err(odd)?.path();
-        if f.is_dir() || f.extension().is_some_and(|x| x == "csv") {
-            breaks |= on_disk(budget, &f)?;
-        }
+    for f in super::folder::files(p, "csv")?.all {
+        breaks |= on_disk(budget, &f)?;
     }
     Ok(breaks)
+}
+
+/// The files of a folder, which all need the same columns in the same order: the reader goes by their places, and would
+/// take the values of one column for another's.
+pub fn parts(dir: &Path) -> Result<Vec<String>> {
+    let names = |p: &Path| -> Result<Vec<String>> {
+        let odd = |e: &dyn std::fmt::Display| Error::Data(format!("can't read {}: {e}", p.display()));
+        let file = File::open(p).map_err(|e| odd(&e))?;
+        let (found, _) = Format::default().with_header(true).infer_schema(file, Some(0)).map_err(|e| odd(&e))?;
+        Ok(found.fields().iter().map(|f| f.name().clone()).collect())
+    };
+    let all = super::folder::files(dir, "csv")?.all;
+    let mut first: Option<(&Path, Vec<String>)> = None;
+    let mut out = vec![];
+    for p in &all {
+        let has = names(p)?;
+        // Tools that write in parts leave some of them empty.
+        if has.is_empty() {
+            continue;
+        }
+        match &first {
+            Some((other, had)) if *had != has => {
+                return Err(Error::Data(format!(
+                    "{} starts with the columns {}, and {} with {}; the files of a folder need the same ones in the same order",
+                    other.display(),
+                    had.join(","),
+                    p.display(),
+                    has.join(",")
+                )));
+            }
+            Some(_) => {}
+            None => first = Some((p, has)),
+        }
+        out.push(super::folder::exact(p).ok_or_else(|| Error::Data("file names must be valid text".into()))?);
+    }
+    if out.is_empty() {
+        return Err(Error::Data(format!("the .csv files in {} are empty", dir.display())));
+    }
+    Ok(out)
 }
 
 fn quotes<R: BufRead>(budget: &Budget, p: &Path, open: impl Fn() -> io::Result<R>) -> Result<bool> {

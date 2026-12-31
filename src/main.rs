@@ -60,7 +60,8 @@ Rustle: a typed relational query language
   --at-once N       for `ask`: how many to ask at the same time (default: 4)
   --json-errors     print a mistake as JSON, with its place and a suggested fix
   --no-check        skip checking keys, references and missing values, which runs once
-                    for each file, and again after it changes
+                    for each file, and again after it changes; also read files that change
+                    during the query
   --embed COMMAND   turn text given for a `Vector` parameter into one: the command gets the text on standard input
                     and prints a list of numbers
   --user.NAME VALUE say who is asking, for a schema with `asking user { … }` and rules about which rows they see
@@ -546,6 +547,29 @@ fn clean() {
     }
 }
 
+/// Waits until somebody stops the program, and leaves no half of a file behind.
+async fn stopped() {
+    #[cfg(unix)]
+    let ended = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => _ = s.recv().await,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let ended = std::future::pending::<()>();
+    let code = tokio::select! {
+        r = tokio::signal::ctrl_c() => match r {
+            Ok(()) => 130,
+            Err(_) => return,
+        },
+        _ = ended => 143,
+    };
+    clean();
+    std::process::exit(code);
+}
+
 /// Standard output, for a program that may stop reading, as `head` does. There is nothing left to do then.
 struct Screen(std::io::Stdout);
 
@@ -592,7 +616,7 @@ async fn write(
     // A link stays one, and what it leads to is written.
     let to = file.canonicalize().unwrap_or(file.clone());
     if let Some(t) = db.stored(&q.schema, &to) {
-        return Err(Error::Usage(format!("{} holds the table `{t}`; write to another file", file.display())));
+        return Err(Error::Usage(format!("{} holds {t}; write to another file", file.display())));
     }
     let old = std::fs::metadata(&to).ok();
     if old.as_ref().is_some_and(|m| !m.is_file()) {
@@ -602,6 +626,7 @@ async fn write(
     // Under another name until it is whole, so a query that fails halfway doesn't leave half a file, or replace one.
     let name = to.file_name().ok_or_else(|| usage("`--out` needs the name of a file"))?;
     let part = to.with_file_name(format!("{}.{}.part", name.to_string_lossy(), std::process::id()));
+    tokio::spawn(stopped());
     let out = std::fs::File::create(&part).map_err(wrong)?;
     *UNFINISHED.lock().unwrap() = Some(part.clone());
     drop(db.write(q, params, format, BufWriter::new(out), room).await?);

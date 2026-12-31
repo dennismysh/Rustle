@@ -293,3 +293,97 @@ fn parameters_get_named_types() {
     let text = translate(&shop, "SELECT id FROM customers WHERE city = $1 AND name = $2", Flavour::Any).unwrap().text;
     assert!(text.contains(": City\nparam") && text.contains(": Text\ncustomers"), "{text}");
 }
+
+/// With a schema that has a time.
+fn events(flavour: Flavour, sql: &str) -> std::result::Result<(String, String), String> {
+    let schema = "table events { key id: Int  name: Text  at: Instant  day: Date  price: Decimal  qty: Int }\n\
+                  table old { key id: Int  name: Text } from \"archive.events\"";
+    let t = translate(schema, sql, flavour).map_err(|e| e.to_string())?;
+    Ok((t.text.split_whitespace().collect::<Vec<_>>().join(" "), t.notes.join("\n")))
+}
+
+#[test]
+fn a_cast_to_a_smaller_type_leaves_something_out() {
+    let text = |f, sql: &str| events(f, sql).unwrap().0;
+    let sql = "SELECT id, CAST(price AS DECIMAL(10, 1)) AS p FROM events";
+    assert_eq!(text(Flavour::Postgres, sql), "events | select { id, p: divide(price, 1, 1) ?? 0 }");
+    // SQLite takes no notice of the digits.
+    assert_eq!(text(Flavour::Sqlite, sql), "events | select { id, p: price }");
+    let sql = "SELECT id, CAST(price AS DECIMAL) AS p FROM events";
+    assert_eq!(text(Flavour::MySql, sql), "events | select { id, p: divide(price, 1, 0) ?? 0 }");
+    assert_eq!(text(Flavour::Postgres, sql), "events | select { id, p: price }");
+    let sql = "SELECT id, CAST(name AS VARCHAR(3)) AS p FROM events";
+    assert_eq!(text(Flavour::Postgres, sql), "events | select { id, p: substring(name, 1, 3) }");
+    assert_eq!(text(Flavour::Sqlite, sql), "events | select { id, p: name }");
+    let sql = "SELECT id, CAST(qty AS CHAR(2)) AS p FROM events";
+    assert_eq!(text(Flavour::MySql, sql), "events | select { id, p: substring(text(qty), 1, 2) }");
+    let (query, notes) = events(Flavour::Postgres, "SELECT id FROM events WHERE name = $1::char(3)").unwrap();
+    assert!(query.contains("substring(the_value, 1, 3)") && notes.contains("fills a CHAR up"), "{query} {notes}");
+}
+
+#[test]
+fn the_time_of_day_is_never_lost() {
+    use Flavour::Sqlite;
+    let day = events(Sqlite, "SELECT id, substr(at, 1, 7) AS m FROM events WHERE at LIKE '2024-01-%'").unwrap().0;
+    assert!(day.contains("starts_with(") && day.contains("substring(text(date(at)), 1, 7)"), "{day}");
+    for x in ["substr(at, 12, 2)", "substr(at, 6)", "length(at)"] {
+        assert!(events(Sqlite, &format!("SELECT id, {x} AS h FROM events")).is_err(), "{x}");
+    }
+    assert!(events(Sqlite, "SELECT id FROM events WHERE at LIKE '% 10:%'").is_err());
+    let notes = events(Sqlite, "SELECT id FROM events WHERE at <= '2024-01-31'").unwrap().1;
+    assert!(notes.contains("compares times as texts"), "{notes}");
+    // In SQLite this is a text beside a number, which is never equal.
+    let e = events(Sqlite, "SELECT id FROM events WHERE strftime('%Y', day) = 2024").unwrap_err();
+    assert!(e.contains("gives a text"), "{e}");
+    for x in ["strftime('%Y', day) = '2024'", "CAST(strftime('%Y', day) AS INTEGER) = 2024"] {
+        let text = events(Sqlite, &format!("SELECT id FROM events WHERE {x}")).unwrap().0;
+        assert_eq!(text, "events | where year(day) == @2024-01-01 | select { id }");
+    }
+}
+
+#[test]
+fn what_a_database_does_its_own_way_is_said_or_refused() {
+    use Flavour::*;
+    // `||` is OR in MySQL.
+    assert!(events(MySql, "SELECT id, name || 'x' AS n FROM events").unwrap_err().contains("means OR in MySQL"));
+    for sql in [
+        "SELECT name, COUNT(*) AS n FROM events GROUP BY name",
+        "SELECT DISTINCT name FROM events",
+        "SELECT COUNT(DISTINCT name) AS n FROM events",
+        "SELECT id FROM events WHERE name LIKE 'a%'",
+        "SELECT name FROM events UNION SELECT name FROM old",
+        "SELECT id, COUNT(*) OVER (PARTITION BY name) AS n FROM events",
+    ] {
+        assert!(events(MySql, sql).unwrap().1.contains("capitals or accents"), "{sql}");
+        assert!(!events(Postgres, sql).unwrap().1.contains("capitals or accents"), "{sql}");
+    }
+    let sql = "SELECT id FROM events WHERE name = 'bo' COLLATE NOCASE";
+    assert!(events(Sqlite, sql).unwrap_err().contains("ignores capitals"));
+    assert!(events(Postgres, "SELECT id FROM events ORDER BY name COLLATE \"C\"").is_ok());
+    assert!(events(Sqlite, "SELECT id, upper(name) AS n FROM events").unwrap().1.contains("from A to Z"));
+    let (sql, note) = ("SELECT id, price / 3 AS p FROM events", "as the whole number 10");
+    assert!(events(Sqlite, sql).unwrap().1.contains(note));
+    assert!(!events(Sqlite, &sql.replace('3', "3.0")).unwrap().1.contains(note));
+}
+
+#[test]
+fn no_part_of_a_query_is_passed_over() {
+    use Flavour::*;
+    for (flavour, from) in [(Postgres, "events TABLESAMPLE BERNOULLI (10)"), (MySql, "events PARTITION (p0)")] {
+        let e = events(flavour, &format!("SELECT id FROM {from}"));
+        assert!(e.is_err(), "{from}: {e:?}");
+    }
+    let sql = "SELECT id FROM events WHERE id IN (SELECT DISTINCT ON (name) id FROM events ORDER BY name, at)";
+    assert!(events(Postgres, sql).unwrap_err().contains("DISTINCT ON"));
+    // The second highest, and not the highest again if two rows have it.
+    let sql = "SELECT id, (SELECT DISTINCT qty FROM events ORDER BY qty DESC LIMIT 1 OFFSET 1) AS q FROM old";
+    let text = events(Postgres, sql).unwrap().0;
+    assert!(text.contains("select { qty } | sort qty desc | skip 1 | take 1"), "{text}");
+    let sql = "SELECT id, (SELECT MAX(qty) FROM events OFFSET 1) AS q FROM old";
+    assert!(events(Postgres, sql).is_err());
+    // Two tables with the same name, in two places.
+    let from = |t: &str| events(Postgres, &format!("SELECT id FROM {t}")).unwrap().0;
+    assert_eq!(from("archive.events"), "old | select { id }");
+    assert_eq!(from("public.events"), "events | select { id }");
+    assert_eq!(from("events"), "events | select { id }");
+}

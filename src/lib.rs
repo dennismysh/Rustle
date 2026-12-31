@@ -62,6 +62,8 @@ pub struct Database {
     pub embed: Option<String>,
     /// The rows of every table, for a test.
     samples: Option<Arc<HashMap<String, store::Sample>>>,
+    /// The files that the last query opened.
+    seen: store::Seen,
 }
 
 /// Parses and checks a program without touching any data.
@@ -80,6 +82,7 @@ impl Database {
             asking: HashMap::new(),
             embed: None,
             samples: None,
+            seen: store::Seen::default(),
         })
     }
 
@@ -105,6 +108,7 @@ impl Database {
             asking: self.asking.clone(),
             embed: self.embed.clone(),
             samples: self.samples.clone(),
+            seen: store::Seen::default(),
         })
     }
 
@@ -120,7 +124,26 @@ impl Database {
     /// Plans a query, opening the tables it needs. Parameters are given as text.
     pub async fn plan(&self, q: &Checked, params: &HashMap<String, String>) -> Result<LogicalPlan> {
         let given = self.given(q, params).await?;
-        self.engine.budget.keep(self.planned(q, &given, (&q.main, &q.ty, &[]), self.check, None)).await
+        self.anew();
+        self.steady(self.engine.budget.keep(self.planned(q, &given, (&q.main, &q.ty, &[]), self.check, None)).await)
+    }
+
+    /// Forgets the files of an earlier query.
+    fn anew(&self) {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Refuses what came out of files that changed meanwhile. That also explains most other trouble with them.
+    fn steady<T>(&self, result: Result<T>) -> Result<T> {
+        match store::changed(&self.seen) {
+            Some(p) if self.check && matches!(result, Ok(_) | Err(Error::Data(_) | Error::Engine(_))) => {
+                Err(Error::Data(format!(
+                    "{} changed while this query read it, so the answer could mix the old and the new; run it again",
+                    p.display()
+                )))
+            }
+            _ => result,
+        }
     }
 
     /// Values for everything a query leaves open.
@@ -192,6 +215,7 @@ impl Database {
         let mut store = store::Store::new(self.places.clone(), self.engine.budget.clone());
         store.samples = self.samples.clone();
         store.remember = self.remember.clone();
+        store.seen = self.seen.clone();
         // Tables as they are stored, and what the rules leave of them. A query only ever gets the second.
         let (mut open, mut seen) = (HashMap::new(), HashMap::new());
         // Opening them together takes less time, and so does planning once.
@@ -255,7 +279,7 @@ impl Database {
             let max = self.engine.budget.limits.rows.unwrap();
             Err(Error::Limit(format!("this query gives more than {max} rows, the most it may; these are the first")))
         };
-        self.engine.budget.keep(self.engine.run(plan, counted)).await
+        self.steady(self.engine.budget.keep(self.engine.run(plan, counted)).await)
     }
 
     /// Runs a query and writes what it gives.
@@ -286,15 +310,36 @@ impl Database {
 
     /// The table that is stored in this file, if it's one of this schema.
     pub fn stored(&self, schema: &Schema, file: &std::path::Path) -> Option<String> {
-        let place = |p: &PathBuf| p.canonicalize().ok();
-        let folder = place(&file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(".".as_ref()).into())?;
-        if !store::ENDINGS.contains(&file.extension()?.to_str()?)
-            || !self.places.iter().any(|p| place(p).as_ref() == Some(&folder))
-        {
-            return None;
+        let real = |p: &std::path::Path| {
+            let folder = p.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(".".as_ref());
+            p.canonicalize().ok().or_else(|| Some(folder.canonicalize().ok()?.join(p.file_name()?)))
+        };
+        let file = real(file)?;
+        for p in &self.places {
+            if let Some(db) = p.to_str().filter(|p| store::remote::is_database(p)) {
+                let db = db.strip_prefix("sqlite:").unwrap_or(db);
+                let db = db.strip_prefix("//").unwrap_or(db).split('?').next().unwrap_or(db);
+                if real(db.as_ref()).as_ref() == Some(&file) {
+                    return Some("the database".into());
+                }
+                continue;
+            }
+            for t in &schema.tables {
+                let names = match &t.from {
+                    Some(f) => vec![f.clone()],
+                    None => store::ENDINGS.iter().map(|x| format!("{}.{x}", t.name)).chain([t.name.clone()]).collect(),
+                };
+                // A table can be a folder, and then a new file in it would be a part of it.
+                if names
+                    .iter()
+                    .filter_map(|n| real(&p.join(n)))
+                    .any(|at| file == at || at.is_dir() && file.starts_with(at))
+                {
+                    return Some(format!("the table `{}`", t.name));
+                }
+            }
         }
-        let name = file.file_stem()?.to_str()?;
-        schema.tables.iter().find(|t| t.name == name).map(|t| t.name.clone())
+        None
     }
 
     /// Runs a plan and returns its rows as one JSON object per line.

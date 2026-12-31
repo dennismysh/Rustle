@@ -16,6 +16,23 @@ pub fn place() -> Option<PathBuf> {
 
 /// A file as it is now. `None` if it was changed so recently that another change could look the same.
 pub fn print(p: &Path) -> Option<String> {
+    let (now, changed) = look(p)?;
+    let old = SystemTime::now().duration_since(changed).is_ok_and(|age| age > Duration::from_secs(2));
+    old.then_some(now)
+}
+
+/// A file as it is now, or all files in a folder.
+pub fn stamp(p: &Path) -> Option<String> {
+    if !p.is_dir() {
+        return look(p).map(|x| x.0);
+    }
+    let mut all: Vec<PathBuf> = std::fs::read_dir(p).ok()?.flatten().map(|f| f.path()).collect();
+    all.sort();
+    Some(all.iter().filter_map(|p| stamp(p)).collect::<Vec<_>>().join("\n"))
+}
+
+/// What stands for a file, and when it changed last.
+fn look(p: &Path) -> Option<(String, SystemTime)> {
     let at = p.canonicalize().ok()?;
     let m = std::fs::metadata(&at).ok().filter(|m| m.is_file())?;
     let changed = m.modified().ok()?;
@@ -28,8 +45,7 @@ pub fn print(p: &Path) -> Option<String> {
     };
     #[cfg(not(unix))]
     let id = ();
-    let old = SystemTime::now().duration_since(changed).is_ok_and(|age| age > Duration::from_secs(2));
-    old.then(|| format!("{at:?} {} {:?} {id:?}", m.len(), m.modified()))
+    Some((format!("{at:?} {} {:?} {id:?}", m.len(), m.modified()), changed))
 }
 
 /// The name of a check in the place where they are remembered.

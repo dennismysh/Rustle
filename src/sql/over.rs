@@ -101,6 +101,7 @@ impl Writer<'_> {
             if matches!(v.plain(), Ty::Json | Ty::Vector | Ty::Never) {
                 return cant(e, "it can't be grouped by");
             }
+            self.told_apart(&v.ty);
             keys.push(v);
         }
         let (mut listed, mut totals): (Vec<String>, Vec<String>) = (vec![], vec![]);
