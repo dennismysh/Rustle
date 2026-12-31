@@ -31,7 +31,7 @@ sha2 = { version = "0.11", default-features = false }
 # What a web page can't do: threads, databases, Parquet's compression, and talking to other programs.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 datafusion = { version = "=56.1.0", default-features = false, features = ["parquet", "recursive_protection"] }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
 mimalloc = "0.1"
 sqlparser = { version = "0.63", features = ["visitor"] }
 bson = { version = "3", features = ["serde_json-1"] }
