@@ -151,10 +151,10 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
         env.register_object_store(ObjectStoreUrl::parse(given::PLACE)?.as_ref(), files.0.clone());
     }
     #[cfg(not(target_family = "wasm"))]
-    if budget.limits.read.is_some() {
-        let files = counted::Counted::new(budget.clone());
-        env.register_object_store(ObjectStoreUrl::local_filesystem().as_ref(), Arc::new(files));
-    }
+    env.register_object_store(
+        ObjectStoreUrl::local_filesystem().as_ref(),
+        Arc::new(counted::Counted::new(budget.clone())),
+    );
     let mut rules = PhysicalOptimizer::new().rules;
     if mode == Mode::Hash {
         let files = env.cache_manager.get_file_metadata_cache();
