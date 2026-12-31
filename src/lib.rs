@@ -51,6 +51,8 @@ pub struct Database {
     places: Vec<PathBuf>,
     /// Look for repeated keys, missing values and broken references before the first query.
     pub check: bool,
+    /// A folder to remember in which files passed those checks, so that each is only checked again after a change.
+    pub remember: Option<PathBuf>,
     /// Who is asking, for a schema with rules about that: values by names such as `user.region`. They come from
     /// whoever opens the database, never from the query.
     pub asking: HashMap<String, String>,
@@ -73,6 +75,7 @@ impl Database {
             engine: exec::Engine::new(options)?,
             places: vec![dir.into()],
             check: true,
+            remember: None,
             asking: HashMap::new(),
             embed: None,
             samples: None,
@@ -97,6 +100,7 @@ impl Database {
             engine: self.engine.again()?,
             places: self.places.clone(),
             check: self.check,
+            remember: self.remember.clone(),
             asking: self.asking.clone(),
             embed: self.embed.clone(),
             samples: self.samples.clone(),
@@ -176,6 +180,7 @@ impl Database {
     ) -> Result<LogicalPlan> {
         let mut store = store::Store::new(self.places.clone(), self.engine.budget.clone());
         store.samples = self.samples.clone();
+        store.remember = self.remember.clone();
         // Tables as they are stored, and what the rules leave of them. A query only ever gets the second.
         let (mut open, mut seen) = (HashMap::new(), HashMap::new());
         loop {

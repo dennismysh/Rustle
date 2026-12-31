@@ -5,7 +5,8 @@ skip work nobody needs. The other way round is a bug.
 
 Checks that both accept or reject the same programs, and both give the same
 answer of the same type. With RULES=1, Rust gets every row and rules that hide some of them, while the simulator gets a
-shop without those rows. usage: random_queries.py [queries] [first seed]"""
+shop without those rows. With MATCH=1, the queries are ones that look up rows of one table for each row of another by
+comparing fields. usage: random_queries.py [queries] [first seed]"""
 import tempfile, time
 from common import *
 
@@ -269,7 +270,93 @@ def program(seed):
     return g.finish(g.coll(None, 2), 2)
 
 
+class Match:
+    """Queries that match rows by comparing their fields, rather than by a reference."""
+    def __init__(s, seed):
+        s.r, s.n = random.Random(seed), 0
+
+    def name(s):
+        s.n += 1
+        return f'm{s.n}'
+
+    def pick(s, outer, table, ops):
+        pairs = [(f, o, g) for f, t in FIELDS[table] for o, of in outer for g, u in FIELDS[of] if t == u and (f in ('sku', 'product')) == (g in ('sku', 'product'))]
+        if not pairs: return ('1', '==', '1')
+        f, o, g = s.r.choice([p for p in pairs if ops == ['=='] or not p[0].endswith('?')] or pairs)
+        t = dict(FIELDS[table])[f]
+        op = s.r.choice(ops if t in ('int', 'dec', 'date', 'text') else [x for x in ops if x in ('==', '!=')] or ['=='])
+        return (f, op, f'{o}.{g}') if s.r.random() < .6 or op not in ('==', '!=') else (f'{o}.{g}', op, f)
+
+    def own(s, table, of=''):
+        fields = [(f, t) for f, t in FIELDS[table] if t in LIT and '?' not in t and f != 'product']
+        if not fields: return 'true'
+        f, t = s.r.choice(fields)
+        f = of + f
+        if t == 'int' and s.r.random() < .3: return f'{f} * {s.r.choice(["2", "9223372036854775807"])} > 1'
+        return f'{f} {s.r.choice(["==", "!="] + (["<", ">="] if t != "status" else []))} {s.r.choice(LIT[t])}'
+
+    def tests(s, outer, table, depth):
+        out = [' '.join(s.pick(outer, table, ['==']))]
+        if s.r.random() < .3: out.append(' '.join(s.pick(outer, table, ['=='])))
+        if s.r.random() < .5: out.append(' '.join(s.pick(outer, table, ['!=', '<', '>=', '>', '<='])))
+        if s.r.random() < .5: out.append(s.own(table))
+        if s.r.random() < .15: out = out[1:] or out
+        if depth and s.r.random() < .3: out.append(s.test(outer, depth - 1))
+        s.r.shuffle(out)
+        return out
+
+    def rows(s, outer, depth):
+        table, v = s.r.choice(list(FIELDS)), s.name()
+        tests = s.tests(outer, table, depth)
+        cut = s.r.randint(1, len(tests))
+        q = f'db.{table} as {v} | where {" && ".join(tests[:cut])}' + (f' | where {" && ".join(tests[cut:])}' if tests[cut:] else '')
+        if depth and s.r.random() < .3: q += f' | where {s.test(outer + [(v, table)], depth - 1)}'
+        return table, v, q
+
+    def test(s, outer, depth):
+        table, v, q = s.rows(outer, depth)
+        k = s.r.random()
+        if k < .35: t = f'({q} | empty)'
+        elif k < .5: t = f'({q} | any({" ".join(s.pick(outer, table, ["==", "!=", "<", ">"]))}))'
+        elif k < .65: t = f'({q} | any({s.own(table)}))'
+        elif k < .8: t = f'({q} | all({s.own(table)}))'
+        else: t = f'({q} | all({" ".join(s.pick(outer, table, ["==", "!=", "<"]))}))'
+        if s.r.random() < .4: t = '!' + t
+        return t if s.r.random() < .8 else f'({t} || {s.own(outer[-1][1], outer[-1][0] + ".")})'
+
+    def total(s, outer, depth):
+        table, v, q = s.rows(outer, depth)
+        nums = [f for f, t in FIELDS[table] if t in ('int', 'dec')]
+        if not nums or s.r.random() < .3: return f'({q} | count)'
+        return f'({q} | {s.r.choice(["sum", "min", "max", "avg"])}({s.r.choice(nums)}))'
+
+    def program(s):
+        table, k = s.r.choice(list(FIELDS)), s.r.random()
+        key = {'customers': 'id', 'products': 'sku', 'orders': 'id', 'order_items': 'order, line', 'payments': 'id'}[table]
+        q = f'{table} as o'
+        if s.r.random() < .7: q += f' | where {s.test([("o", table)], 1)}'
+        if k < .35:
+            return q + f' | select {{ {key}, a: {s.total([("o", table)], 1)}, b: {s.total([("o", table)], 0)} }}'
+        if k < .5:
+            inner, v, rows = s.rows([('o', table)], 1)
+            f = s.r.choice([f for f, t in FIELDS[inner] if '.' not in f])
+            return q + f' | select {{ {key}, some: {rows} | select {{ x: {f} }} }}'
+        if k < .7:
+            inner, v, rows = s.rows([('o', table)], 1)
+            f = s.r.choice([f for f, t in FIELDS[inner] if '.' not in f])
+            return q + f' | flatten ({rows}) as inner | select {{ {key}, x: inner.{f} }}'
+        f = s.r.choice([f for f, t in FIELDS[table] if '.' not in f])
+        q += f' | group {f} as g'
+        nums = [n for n, t in FIELDS[table] if t in ('int', 'dec')]
+        total = lambda: f'(rows | {s.r.choice(["sum", "min", "max"])}({s.r.choice(nums)}))' if nums and s.r.random() < .6 else '(rows | count)'
+        some = lambda: f'(rows | where {s.own(table)} | count)'
+        if s.r.random() < .5: q += f' | where {some()} > {s.r.randint(0, 2)}'
+        if s.r.random() < .3: q += f' | where (rows as w | any({s.own(table)}))'
+        return q + f' | select {{ g, a: {total()}, b: {some()}, c: (rows as w | where {s.test([("w", table)], 0)} | count), d: {total()} }}'
+
+
 if __name__ == '__main__':
+    if 'MATCH' in os.environ: program = lambda seed: Match(seed).program()
     n, base = int(sys.argv[1]) if len(sys.argv) > 1 else 2000, int(sys.argv[2]) if len(sys.argv) > 2 else 0
     t0, tally, seen = time.time(), collections.Counter(), collections.Counter()
     with tempfile.TemporaryDirectory() as tmp:

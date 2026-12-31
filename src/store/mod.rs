@@ -1,5 +1,6 @@
 //! Opening files as tables: finding them, giving columns their Rustle types, and checking the data.
 mod draft;
+pub mod passed;
 pub use draft::draft;
 pub mod json_file;
 #[cfg_attr(target_family = "wasm", path = "no_link.rs")]
@@ -44,6 +45,8 @@ struct Raw {
     /// Whether it's a file of JSON, which has read its values as their types already.
     json: bool,
     remote: Option<(Arc<Remote>, Arc<Promises>)>,
+    /// The file as it was before anything was read of it, if its checks can be remembered.
+    file: Option<(PathBuf, String)>,
 }
 
 /// Rows given for a table instead of stored ones.
@@ -63,6 +66,8 @@ pub struct Store {
     ids: HashMap<String, DataType>,
     /// Every table, if they are given.
     pub samples: Option<Arc<HashMap<String, Sample>>>,
+    /// The folder that remembers which files passed their checks, if any does.
+    pub remember: Option<PathBuf>,
 }
 
 /// What a table's file can end in.
@@ -93,7 +98,7 @@ fn is_int(e: &Expr) -> Expr {
 
 impl Store {
     pub fn new(places: Vec<PathBuf>, budget: Arc<Budget>) -> Store {
-        Store { places, budget, ready: vec![], raw: HashMap::new(), ids: HashMap::new(), samples: None }
+        Store { places, budget, ready: vec![], raw: HashMap::new(), ids: HashMap::new(), samples: None, remember: None }
     }
 
     pub fn find(dir: &Path, t: &Table) -> Option<PathBuf> {
@@ -146,7 +151,7 @@ impl Store {
         if let Some(s) = self.samples.as_ref().and_then(|s| s.get(&t.name)) {
             let rows = MemTable::try_new(s.rows.schema(), vec![vec![s.rows.clone()]])?;
             let plan = LogicalPlanBuilder::scan(&t.name, provider_as_source(Arc::new(rows)), None)?.build()?;
-            let raw = Raw { plan, text: false, json: false, remote: None };
+            let raw = Raw { plan, text: false, json: false, remote: None, file: None };
             self.raw.insert(t.name.clone(), raw.clone());
             return Ok(Some(raw));
         }
@@ -168,14 +173,19 @@ impl Store {
                 Place::Folder(dir) => match Self::find(dir, t) {
                     Some(p) => {
                         Self::twice(dir, t)?;
-                        (Self::file(e, t, &p).await?, p.display().to_string())
+                        let print = self.remember.as_ref().and_then(|_| passed::print(&p));
+                        (
+                            Raw { file: print.map(|x| (p.clone(), x)), ..Self::file(e, t, &p).await? },
+                            p.display().to_string(),
+                        )
                     }
                     None => continue,
                 },
                 Place::Database(r) => match r.table(t).await? {
-                    Some((plan, p)) => {
-                        (Raw { plan, text: false, json: false, remote: Some((r.clone(), p.into())) }, r.place.clone())
-                    }
+                    Some((plan, p)) => (
+                        Raw { plan, text: false, json: false, remote: Some((r.clone(), p.into())), file: None },
+                        r.place.clone(),
+                    ),
                     None => continue,
                 },
             };
@@ -192,7 +202,13 @@ impl Store {
     async fn file(e: &Engine, t: &Table, p: &Path) -> Result<Raw> {
         let path = p.to_str().ok_or_else(|| Error::Data("file names must be valid text".into()))?;
         if json_file::is(p) {
-            return Ok(Raw { plan: json_file::table(e, t, p).await?, text: false, json: true, remote: None });
+            return Ok(Raw {
+                plan: json_file::table(e, t, p).await?,
+                text: false,
+                json: true,
+                remote: None,
+                file: None,
+            });
         }
         let (plan, text) = match p.extension().and_then(|x| x.to_str()) {
             Some("csv") => {
@@ -222,7 +238,7 @@ impl Store {
         if let Some(n) = stored().find(|n| !has(t.column(n))) {
             return Err(Error::Data(format!("table `{}` has no column `{}` in its file", t.name, t.column(n))));
         }
-        let mut raw = Raw { plan, text, json: false, remote: None };
+        let mut raw = Raw { plan, text, json: false, remote: None, file: None };
         if !t.columns.is_empty() {
             let cols = stored().map(|n| col(t.column(n)).alias(n));
             raw.plan = LogicalPlanBuilder::from(raw.plan).project(cols.collect::<Vec<_>>())?.build()?;
@@ -267,7 +283,7 @@ impl Store {
     /// Opens a table. Its plan has one column per stored field, named after it.
     pub async fn open(&mut self, e: &Engine, schema: &Schema, table: &str, check: bool) -> Result<Source> {
         let t = schema.table(table).unwrap();
-        let Some(Raw { plan: raw, text, json, remote }) = self.raw(e, t).await? else {
+        let Some(Raw { plan: raw, text, json, remote, file }) = self.raw(e, t).await? else {
             let places = self.shown(e).join(" or ");
             let files = self.ready.iter().any(|p| !matches!(p, Place::Database(_)));
             let name = match &t.from {
@@ -278,6 +294,22 @@ impl Store {
             let hint = if t.asked { "; `rustle ask` makes it, from a model's answers" } else { "" };
             return Err(Error::Data(format!("no data for table `{}`: looked for {name} in {places}{hint}", t.name)));
         };
+        let passed = match file {
+            Some((_, print)) if check => {
+                // Everything the checks below depend on.
+                let mut what = format!("rows of {print} as {t:?}");
+                for (_, ty) in &t.fields {
+                    match plain(ty).0 {
+                        Ty::Enum(n) => what += &format!(" {:?}", schema.cases(n)),
+                        Ty::Id(to) | Ty::Loose(to) => what += &format!(" {:?}", self.id_type(e, schema, to).await?),
+                        _ => {}
+                    }
+                }
+                self.passed(what)
+            }
+            _ => None,
+        };
+        let check = check && !passed.as_ref().is_some_and(|p| p.1);
         let widths = if text { decimal_widths(e, t, &raw).await? } else { HashMap::new() };
         let (mut cols, mut tests, mut broken) = (vec![], vec![], vec![]);
         for (n, ty) in &t.fields {
@@ -472,7 +504,34 @@ impl Store {
                 return Err(Error::Data(format!("`{table}`: more than one row has the key {}", k.join(", "))));
             }
         }
+        if check && let Some((name, _)) = passed {
+            self.note(table, &name);
+        }
         Ok(Source { plan })
+    }
+
+    /// The name to remember a check by, and whether it is known already.
+    fn passed(&self, what: String) -> Option<(String, bool)> {
+        let place = self.remember.as_ref()?;
+        let name = passed::name(&what);
+        let known = passed::knows(place, &name);
+        Some((name, known))
+    }
+
+    /// Remembers a check, unless the file of the table changed while it ran.
+    fn note(&self, table: &str, name: &str) {
+        if let Some(place) = &self.remember
+            && self.same(table)
+        {
+            passed::remember(place, name);
+        }
+    }
+
+    /// Whether the file of a table is still the one that was opened.
+    fn same(&self, table: &str) -> bool {
+        self.raw
+            .get(table)
+            .is_some_and(|r| r.file.as_ref().is_some_and(|(p, was)| passed::print(p).as_ref() == Some(was)))
     }
 
     /// Whether a database already makes sure that a reference finds its row.
@@ -495,6 +554,14 @@ impl Store {
                 if self.promised(name, n, to, schema.table(to).unwrap().column(key)) {
                     continue;
                 }
+                let print = |t: &str| self.raw.get(t).and_then(|r| r.file.as_ref()).map(|f| &f.1);
+                let passed = print(name).zip(print(to)).and_then(|(a, b)| {
+                    let (t, to) = (schema.table(name).unwrap(), schema.table(to).unwrap());
+                    self.passed(format!("{n} of {a} as {t:?} in {key} of {b} as {to:?}"))
+                });
+                if passed.as_ref().is_some_and(|p| p.1) {
+                    continue;
+                }
                 let left = LogicalPlanBuilder::from(src.plan.clone())
                     .project(vec![col(n).alias("#from")])?
                     .filter(col("#from").is_not_null())?;
@@ -509,6 +576,11 @@ impl Store {
                     return Err(Error::Data(format!(
                         "`{name}.{n}` refers to {v}, which isn't in `{to}`; declare it `loose {to}` if rows may be missing"
                     )));
+                }
+                if let Some((known, _)) = passed
+                    && self.same(to)
+                {
+                    self.note(name, &known);
                 }
             }
         }

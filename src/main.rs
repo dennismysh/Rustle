@@ -59,7 +59,8 @@ Rustle: a typed relational query language
   --at-most N       for `ask`: how many questions to ask at most (needed if there are more than 1000)
   --at-once N       for `ask`: how many to ask at the same time (default: 4)
   --json-errors     print a mistake as JSON, with its place and a suggested fix
-  --no-check        skip checking keys, references and missing values
+  --no-check        skip checking keys, references and missing values, which runs once
+                    for each file, and again after it changes
   --embed COMMAND   turn text given for a `Vector` parameter into one: the command gets the text on standard input
                     and prints a list of numbers
   --user.NAME VALUE say who is asking, for a schema with `asking user { … }` and rules about which rows they see
@@ -110,6 +111,7 @@ fn open(data: Vec<PathBuf>, otherwise: PathBuf, options: Options) -> Result<Data
     let mut data = data.into_iter();
     let mut db = Database::open(data.next().unwrap_or(otherwise), options)?;
     data.for_each(|p| db.also(p));
+    db.remember = rustle_lang::store::passed::place();
     Ok(db)
 }
 

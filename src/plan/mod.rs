@@ -80,6 +80,18 @@ pub struct Planner<'a> {
     checks: usize,
     /// How long the columns from `once` are when written out.
     written: HashMap<String, usize>,
+    /// Groups made so far, by the columns that hold their keys.
+    groups: Vec<Groups>,
+}
+
+/// Groups, and the rows they were made from.
+struct Groups {
+    keys: Vec<Expr>,
+    rows: LogicalPlan,
+    /// The node that computes the groups. With totals in it, it reads the rows only once.
+    node: LogicalPlan,
+    /// Once there are totals: what is grouped, by what, and the totals.
+    totals: Option<(LogicalPlan, Vec<Expr>, Vec<Expr>)>,
 }
 
 /// Whether a plan is the single row that a program starts from.
@@ -89,6 +101,107 @@ fn one_row(p: &LogicalPlan) -> bool {
         LogicalPlan::EmptyRelation(e) => e.produce_one_row,
         _ => false,
     }
+}
+
+/// Whether a plan is a total over everything, which has a single row.
+fn single(p: &LogicalPlan) -> bool {
+    match p {
+        LogicalPlan::Projection(p) => single(&p.input),
+        LogicalPlan::Aggregate(a) => a.group_expr.is_empty(),
+        _ => false,
+    }
+}
+
+/// A plan with the node `old` replaced by `new`, and the new columns passed on to the top. `None` if something on the way
+/// could give a row of `old` more or less than once. With `drops`, rows may be left out.
+fn graft(plan: &LogicalPlan, old: &LogicalPlan, new: &LogicalPlan, drops: bool) -> R<Option<LogicalPlan>> {
+    if plan == old {
+        return Ok(Some(new.clone()));
+    }
+    let passes = match plan {
+        LogicalPlan::Projection(_) => true,
+        LogicalPlan::Join(j) => match j.join_type {
+            // Only made by following a reference, which finds one row.
+            JoinType::Left | JoinType::LeftMark => true,
+            JoinType::LeftSemi | JoinType::LeftAnti => drops,
+            JoinType::Inner => drops && j.on.is_empty() && single(&j.right),
+            _ => false,
+        },
+        LogicalPlan::Filter(_) => drops,
+        LogicalPlan::Extension(e) => drops && e.node.as_any().is::<Checked>(),
+        _ => false,
+    };
+    if !passes {
+        return Ok(None);
+    }
+    let mut inputs: Vec<LogicalPlan> = plan.inputs().into_iter().cloned().collect();
+    let Some(input) = graft(&inputs[0], old, new, drops)? else { return Ok(None) };
+    if let LogicalPlan::Projection(p) = plan {
+        let mut all = p.expr.clone();
+        // Without the column that a join adds under a name of its own.
+        let more = input.schema().columns().into_iter().filter(|c| c.name.starts_with('#') && !p.schema.has_column(c));
+        all.extend(more.map(Expr::Column));
+        return Ok(Some(LogicalPlanBuilder::from(input).project(all)?.build()?));
+    }
+    inputs[0] = input;
+    Ok(Some(plan.with_new_exprs(plan.expressions(), inputs)?))
+}
+
+/// The parts of a condition joined by `&&`.
+fn conditions<'c>(c: &'c Core, out: &mut Vec<&'c Core>) {
+    if let Core::Bin(Op::And, a, b) = c {
+        conditions(a, out);
+        return conditions(b, out);
+    }
+    out.push(c);
+}
+
+/// The variable that a path of fields and references starts from.
+fn root(c: &Core) -> Option<Slot> {
+    match c {
+        Core::Var(s) => Some(*s),
+        Core::Get(x, _) | Core::Deref(x, _) => root(x),
+        _ => None,
+    }
+}
+
+/// Whether working out a condition can't stop the query, though it may still be unknown.
+fn harmless(c: &Core) -> bool {
+    match c {
+        Core::Lit(_) | Core::Case(..) | Core::Param(_) | Core::Var(_) => true,
+        Core::Get(x, _) | Core::Deref(x, _) | Core::DerefLoose(x, _) | Core::Not(x) | Core::Some(x) => harmless(x),
+        Core::Bin(_, a, b) => harmless(a) && harmless(b),
+        Core::Func(_, xs) => xs.iter().all(harmless),
+        _ => false,
+    }
+}
+
+/// Whether any row passes some tests, or whether none does.
+struct Exists<'c> {
+    none: bool,
+    from: &'c Core,
+    tests: Vec<(Slot, &'c Core)>,
+    /// A test that a row has to fail.
+    fails: Option<(Slot, &'c Core)>,
+}
+
+fn exists(c: &Core) -> Option<Exists<'_>> {
+    let (agg, src, slot, body) = match c {
+        Core::Not(x) => return exists(x).map(|e| Exists { none: !e.none, ..e }),
+        Core::Fold(agg @ (Agg::Empty | Agg::Any | Agg::All), src, slot, body) => (agg, src, *slot, body.as_deref()),
+        _ => return None,
+    };
+    let (mut from, mut tests) = (&**src, vec![]);
+    if let (Agg::Any, Some(p)) = (agg, body) {
+        tests.push((slot, p));
+    }
+    while let Core::Where(x, slot, p) = from {
+        tests.push((*slot, &**p));
+        from = x;
+    }
+    tests.reverse();
+    let fails = if *agg == Agg::All { body.map(|p| (slot, p)) } else { None };
+    Some(Exists { none: *agg != Agg::Any, from, tests, fails })
 }
 
 /// What the elements of a list are.
@@ -177,6 +290,7 @@ impl<'a> Planner<'a> {
             names: 0,
             checks: 0,
             written: HashMap::new(),
+            groups: vec![],
         };
         let unit = LogicalPlanBuilder::empty(true).build()?;
         p.push(
@@ -924,11 +1038,165 @@ impl Planner<'_> {
         Val::Nested(Nested { rel: Rc::new(rel), out })
     }
 
+    /// The two sides of a comparison between a row of the top frame and a row further out, that one last.
+    fn sides<'c>(&self, c: &'c Core) -> Option<(Op, &'c Core, &'c Core)> {
+        let Core::Bin(op @ (Op::Eq | Op::Ne | Op::Lt | Op::Gt | Op::Le | Op::Ge), a, b) = c else { return None };
+        let top = self.frames.len() - 1;
+        // The lowest frame has a single row, whose values are better compared than joined.
+        match (self.env.get(&root(a)?)?.0, self.env.get(&root(b)?)?.0) {
+            (x, y) if x == top && (1..top).contains(&y) => Some((*op, a, b)),
+            (x, y) if y == top && (1..top).contains(&x) => {
+                let op = match op {
+                    Op::Lt => Op::Gt,
+                    Op::Gt => Op::Lt,
+                    Op::Le => Op::Ge,
+                    Op::Ge => Op::Le,
+                    op => *op,
+                };
+                Some((op, b, a))
+            }
+            _ => None,
+        }
+    }
+
+    /// A value for each row of the frame below the top one.
+    fn below(&mut self, c: &Core) -> R<Val> {
+        let top = self.frames.pop().unwrap();
+        let v = self.ev(c)?;
+        self.frames.push(top);
+        Ok(v)
+    }
+
+    /// Takes `row.a == outer.b` as saying which outer rows a row belongs to. That is a join on two columns, where
+    /// joining the outer row in to test it would first pair every row with every other.
+    fn link(&mut self, c: &Core) -> R<bool> {
+        let Some((Op::Eq, a, b)) = self.sides(c) else { return Ok(false) };
+        let (a, b) = (self.ev(a)?, self.below(b)?);
+        let (a, b) = match (&a, &b) {
+            (Val::S(a), Val::S(b)) => (a, b),
+            (Val::Opt(i, a), Val::Opt(j, b)) => match (&**a, &**b) {
+                (Val::S(a), Val::S(b)) if simple(i, a) && simple(j, b) => (a, b),
+                _ => return Ok(false),
+            },
+            _ => return Ok(false),
+        };
+        let (a, b) = align(a, b, true);
+        let n = self.frames.len();
+        let x = a.e.get_type(self.frames[n - 1].rel.plan.schema())?;
+        let y = b.e.get_type(self.frames[n - 2].rel.plan.schema())?;
+        if a.risky || b.risky || x != y {
+            return Ok(false);
+        }
+        let top = self.top();
+        top.rel.link.push(a.e);
+        top.out.push(b.e);
+        Ok(true)
+    }
+
+    /// Joins the top frame to the one below to find whether anything in it passes. `None` if that takes totals.
+    fn meet(&mut self, x: &Exists, how: JoinType) -> R<Option<()>> {
+        let from = self.coll(x.from)?;
+        self.push(from.0, from.1);
+        let row = (self.frames.len() - 1, self.top().rel.row.clone());
+        // Comparisons left for the join, which has both rows at hand.
+        let mut late: Vec<(&Core, Expr)> = vec![];
+        for (slot, test) in &x.tests {
+            self.env.insert(*slot, row.clone());
+            let mut all = vec![];
+            conditions(test, &mut all);
+            let (joined, own): (Vec<_>, Vec<_>) = all.into_iter().partition(|c| self.sides(c).is_some());
+            let mut calm = own.iter().all(|c| harmless(c));
+            for c in &own {
+                calm = calm && !self.scalar(c)?.risky;
+            }
+            if !calm {
+                // A row that an earlier test refuses mustn't stop the query, so those go first.
+                late.drain(..).try_for_each(|(c, _)| self.filter(c, true))?;
+                self.filter(test, true)?;
+                continue;
+            }
+            for c in own {
+                self.filter(c, true)?;
+            }
+            for c in joined {
+                if self.link(c)? {
+                    continue;
+                }
+                let (op, a, b) = self.sides(c).unwrap();
+                let (a, b) = (self.ev(a)?, self.below(b)?);
+                let s = match (op, &a, &b) {
+                    (Op::Eq, ..) => equal(&a, &b)?,
+                    (Op::Ne, ..) => {
+                        let s = equal(&a, &b)?;
+                        Scalar { e: negate(s.e), ..s }
+                    }
+                    (_, Val::S(a), Val::S(b)) => compare(op, a, b),
+                    _ => return not_scalar(),
+                };
+                if s.risky {
+                    late.drain(..).try_for_each(|(c, _)| self.filter(c, true))?;
+                    self.filter(c, true)?;
+                } else {
+                    late.push((c, s.e));
+                }
+            }
+        }
+        if let Some((slot, test)) = x.fails {
+            self.env.insert(slot, row);
+            late.drain(..).try_for_each(|(c, _)| self.filter(c, true))?;
+            self.filter(test, false)?;
+        }
+        if self.top().rel.link.is_empty() {
+            late.drain(..).try_for_each(|(c, _)| self.filter(c, true))?;
+        }
+        if self.top().rel.link.is_empty() {
+            return Ok(None);
+        }
+        let (rel, out) = self.pop();
+        let (mut a, mut b) = (self.top().rel.plan.clone(), rel.plan);
+        let cols = |v: Vec<Expr>| -> Vec<Column> {
+            v.into_iter().map(|e| if let Expr::Column(c) = e { c } else { unreachable!() }).collect()
+        };
+        let on = (cols(self.extend(&mut a, &out)?), cols(self.extend(&mut b, &rel.link)?));
+        let test = late.into_iter().map(|x| x.1).reduce(Expr::and);
+        self.top().rel.plan =
+            LogicalPlanBuilder::from(a).join_detailed(b, how, on, test, NullEquality::NullEqualsNull)?.build()?;
+        Ok(Some(()))
+    }
+
+    /// Whether there is anything in a collection, for each row of the top frame.
+    fn any(&mut self, x: &Exists) -> R<Scalar> {
+        let any = if self.meet(x, JoinType::LeftMark)?.is_some() {
+            let name = self.fresh();
+            let plan = self.top().rel.plan.clone();
+            let mark = plan.schema().columns().pop().unwrap();
+            let mut cols: Vec<Expr> = plan.schema().columns().into_iter().map(Expr::Column).collect();
+            cols.pop();
+            cols.push(Expr::Column(mark).is_true().alias(&name));
+            self.top().rel.plan = LogicalPlanBuilder::from(plan).project(cols)?.build()?;
+            col(&name)
+        } else {
+            self.aggregate(vec![])?.1
+        };
+        Ok(Scalar::bool(if x.none { negate(any) } else { any }, false))
+    }
+
     /// The parts of a condition joined by `&&`.
     fn parts(&mut self, c: &Core, out: &mut Vec<Scalar>) -> R<()> {
         if let Core::Bin(Op::And, a, b) = c {
             self.parts(a, out)?;
             return self.parts(b, out);
+        }
+        if self.link(c)? {
+            return Ok(());
+        }
+        if let Some(x) = exists(c) {
+            let how = if x.none { JoinType::LeftAnti } else { JoinType::LeftSemi };
+            if self.meet(&x, how)?.is_none() {
+                let any = self.aggregate(vec![])?.1;
+                out.push(Scalar::bool(if x.none { negate(any) } else { any }, false));
+            }
+            return Ok(());
         }
         let s = self.scalar(c)?;
         out.push(s);
@@ -1160,6 +1428,9 @@ impl Planner<'_> {
     /// test for whether there was anything to compute them from.
     fn aggregate(&mut self, aggs: Vec<Expr>) -> R<(Vec<Expr>, Expr)> {
         let (rel, out) = self.pop();
+        if let Some(names) = self.with_groups(&rel, &out, &aggs)? {
+            return Ok((names, lit(true)));
+        }
         let n = self.fresh();
         let keys: Vec<Expr> = rel.link.clone();
         let mut b = LogicalPlanBuilder::from(rel.plan);
@@ -1196,6 +1467,49 @@ impl Planner<'_> {
         Ok((names, any))
     }
 
+    /// Computes totals over the rows of a group where the groups themselves are made, so the rows are only read once.
+    /// `None` if these aren't all the rows of the group, or something else than groups.
+    fn with_groups(&mut self, rel: &Rel, out: &[Expr], aggs: &[Expr]) -> R<Option<Vec<Expr>>> {
+        let Some(i) = self.groups.iter().position(|g| !out.is_empty() && g.keys == out) else { return Ok(None) };
+        let g = &self.groups[i];
+        // Totals that are there already need columns of their own.
+        let (rows, by, before) = match &g.totals {
+            Some((rows, by, before)) => (rows, by.clone(), before.clone()),
+            None => (&g.rows, rel.link.clone(), vec![]),
+        };
+        let wide = |rows: &LogicalPlan| graft(&rel.plan, &g.rows, rows, false);
+        let Some(input) = wide(rows)? else { return Ok(None) };
+        let mut totals = before;
+        let mut names = vec![];
+        for a in aggs {
+            let x = self.fresh();
+            names.push(col(&x));
+            totals.push(a.clone().alias(x));
+        }
+        let g = &self.groups[i];
+        let mut cols: Vec<Expr> = vec![];
+        for (k, name) in by.iter().zip(&g.keys) {
+            let Expr::Column(c) = name else { return Ok(None) };
+            let e = k.clone().alias(&c.name);
+            if !cols.contains(&e) {
+                cols.push(e);
+            }
+        }
+        cols.extend(totals.iter().map(|a| col(&a.schema_name().to_string())));
+        let b = LogicalPlanBuilder::from(input.clone());
+        let b = if totals.is_empty() {
+            b.project(dedup(&by))?.distinct()?
+        } else {
+            b.aggregate(dedup(&by), totals.clone())?
+        };
+        let node = b.project(cols)?.build()?;
+        let Some(plan) = graft(&self.frames.last().unwrap().rel.plan, &g.node, &node, true)? else { return Ok(None) };
+        self.top().rel.plan = plan;
+        let g = &mut self.groups[i];
+        (g.node, g.totals) = (node, Some((input, by, totals)));
+        Ok(Some(names))
+    }
+
     fn fold(&mut self, agg: Agg, src: &Core, slot: Slot, body: Option<&Core>) -> R<Val> {
         if let Some((level, v)) = self.done.get(&slot)
             && level + 1 == self.frames.len()
@@ -1204,14 +1518,6 @@ impl Planner<'_> {
         }
         let from = self.coll(src)?;
         self.enter(from, slot);
-        if matches!(agg, Agg::Empty | Agg::Any | Agg::All) {
-            if let Some(p) = body {
-                self.filter(p, agg == Agg::Any)?;
-            }
-            let (_, any) = self.aggregate(vec![])?;
-            let e = if agg == Agg::Any { any } else { negate(any) };
-            return Ok(Scalar::bool(e, false).into());
-        }
         let s = body.map(|x| self.scalar(x)).transpose()?;
         let (v, any) = self.aggregate(totals(agg, s.as_ref(), None)?)?;
         total_of(agg, s, &v, any)
@@ -1226,10 +1532,14 @@ impl Planner<'_> {
             let from = format!("{:?}", first.from);
             let (same, rest): (Vec<_>, Vec<_>) = folds.into_iter().partition(|f| format!("{:?}", f.from) == from);
             folds = rest;
-            if same.len() < 2 {
+            // One total that skips rows is still worth it for groups, which then don't need to be made apart.
+            if same.len() < 2 && (same[0].keep.is_empty() || !matches!(same[0].from, Core::Get(_, n) if n == "rows")) {
                 continue;
             }
             let rows = self.coll(same[0].from)?;
+            if same.len() < 2 && !self.groups.iter().any(|g| g.keys == rows.1) {
+                continue;
+            }
             self.enter(rows, same[0].slot);
             let row = self.env[&same[0].slot].clone();
             let (mut aggs, mut parts): (Vec<Expr>, _) = (vec![], vec![]);
@@ -1276,9 +1586,13 @@ impl Planner<'_> {
         match c {
             Core::Fold(agg, src, slot, body) if !matches!(agg, Agg::Empty | Agg::Any | Agg::All) => {
                 let (mut from, mut keep) = (&**src, vec![]);
-                // A sum or a count can skip rows by adding nothing for them.
+                // A sum or a count can skip rows by adding nothing for them. A query inside the test or the value would
+                // still see those rows though, and could stop because of one.
                 while let Core::Where(x, slot, p) = from
                     && matches!(agg, Agg::Sum | Agg::Count)
+                    && !self.linked(*slot, p)
+                    && body.as_ref().is_none_or(|b| !nests(b))
+                    && (!nests(p) || !matches!(**x, Core::Where(..)))
                 {
                     keep.push((*slot, &**p));
                     from = x;
@@ -1297,6 +1611,20 @@ impl Planner<'_> {
             Core::Json(x, ..) => self.find_folds(x, out),
             _ => {}
         }
+    }
+
+    /// Whether a test has a part that `link` turns into a join, which is worth more than sharing the rows.
+    fn linked(&self, slot: Slot, test: &Core) -> bool {
+        let mut all = vec![];
+        conditions(test, &mut all);
+        let outer = |s: Slot| self.env.get(&s).is_some_and(|x| x.0 > 0);
+        all.iter().any(|c| match c {
+            Core::Bin(Op::Eq, a, b) => match (root(a), root(b)) {
+                (Some(a), Some(b)) => a == slot && outer(b) || b == slot && outer(a),
+                _ => false,
+            },
+            _ => false,
+        })
     }
 
     fn is_path(&self, c: &Core) -> bool {
@@ -1567,6 +1895,7 @@ impl Planner<'_> {
                 }
             }
 
+            Core::Fold(Agg::Empty | Agg::Any | Agg::All, ..) => self.any(&exists(c).unwrap())?.into(),
             Core::Fold(agg, src, slot, body) => self.fold(*agg, src, *slot, body.as_deref())?,
             Core::First(src) => {
                 let (mut rel, out) = self.coll(src)?;
@@ -1746,6 +2075,7 @@ impl Planner<'_> {
                 let mut by = rel.link.clone();
                 by.extend(stored);
                 rel.order = None;
+                let rows_of = rel.plan.clone();
                 let groups = self.copy(&Rel { row: k, link: by.clone(), ident: vec![], ..rel.clone() })?;
                 let links = groups.link.clone();
                 let n_links = rel.link.len();
@@ -1758,8 +2088,10 @@ impl Planner<'_> {
                     Field { name: "rows".into(), val: rows, virt: false },
                 ];
                 let (link, ident) = links.split_at(n_links);
+                let plan = plan.build()?;
+                self.groups.push(Groups { keys: links.clone(), rows: rows_of, node: plan.clone(), totals: None });
                 let rel = Rel {
-                    plan: plan.build()?,
+                    plan,
                     row: Val::Rec(fields),
                     link: link.to_vec(),
                     ident: ident.to_vec(),
@@ -2123,6 +2455,13 @@ fn common(a: &DataType, b: &DataType) -> R<DataType> {
     let zero = |t: &DataType| Scalar::new(lit(0i64), t.clone());
     let (x, _) = align(&zero(a), &zero(b), false);
     Ok(x.dt)
+}
+
+/// Whether an expression has a query of its own inside.
+fn nests(c: &Core) -> bool {
+    // Finding one in a text by mistake does no harm.
+    let text = format!("{c:?}");
+    text.contains("Fold(") || text.contains("First(")
 }
 
 fn mentions(c: &Core, slot: Slot) -> bool {
