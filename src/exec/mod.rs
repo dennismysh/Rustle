@@ -192,7 +192,6 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
             eager: o.eager,
         }));
     }
-    rules.push(Arc::new(turns::TakeTurns));
     let mut steps = Optimizer::new().rules;
     steps.retain(|r| !NEVER.contains(&r.name()));
     Ok(SessionStateBuilder::new()
@@ -343,7 +342,7 @@ impl Engine {
             )
         };
         let mut physical = ctx.state().create_physical_plan(plan).await?;
-        physical = sort_everything(physical, mode)?;
+        physical = turns::take(sort_everything(physical, mode)?, &self.budget)?;
         Ok(execute_stream(physical, ctx.task_ctx())?)
     }
 
