@@ -102,3 +102,58 @@ async fn time_runs_out() {
     let (n, r) = run(&d, "n | count", Limits { time, ..Limits::default() }).await;
     assert!(n == 1 && r.is_ok(), "{r:?}");
 }
+
+/// Short queries that would fill any memory in one step.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_step_cannot_take_all_memory() {
+    let d = folder("memory");
+    let doubled = |x: &str, last: &str| {
+        let more: String = (0..30).map(|i| format!(" | with x{} = x{i} + x{i}", i + 1)).collect();
+        format!("n | with x0 = {x}{more} | {last}")
+    };
+    let queries = [
+        doubled("t", "select { id, size: length(x30) } | sort size desc, id | take 1"),
+        doubled("t", "where length(x30) > 3 | count"),
+        doubled("\"ab\"", "select { id, size: length(x30) } | sort size desc, id | take 1"),
+        "n | flatten every 1.minute from @2020-01-01T00:00:00Z to @2036-01-01T00:00:00Z as m | count".into(),
+        "n | select { id, all: every 1.day from @1990-01-01 to @2036-01-01 } | sort id | take 1".into(),
+    ];
+    let start = Instant::now();
+    for q in &queries {
+        let db = Database::open(&d, Options { memory: Some(200 << 20), ..Options::default() }).unwrap();
+        let r = async { db.json(db.plan(&compile(&format!("{N}{q}"))?, &Default::default()).await?).await }.await;
+        let e = r.expect_err(q).to_string();
+        assert!(e.contains("needs more than the 200 MB it was given") || e.contains("a text of"), "{q}\n{e}");
+    }
+    assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
+    // What fits still works.
+    let (n, r) =
+        run(&d, "n | with x = t + \" and \" + t | where x == \"some text 7 and some text 7\"", Limits::default()).await;
+    assert!(n == 1 && r.is_ok(), "{r:?}");
+}
+
+/// The command that turns text into a vector is part of the run.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_slow_command_runs_out_of_time_too() {
+    let d = folder("embed");
+    let q = compile("table n { key id: Id  a: Int  t: Text }\nparam v: Vector\nn | count").unwrap();
+    let given = [("v".to_string(), "some words".to_string())].into();
+    let time = Some(Duration::from_millis(300));
+    let mut db =
+        Database::open(&d, Options { limits: Limits { time, ..Limits::default() }, ..Options::default() }).unwrap();
+    db.embed = Some("sleep 20".into());
+    let start = Instant::now();
+    // One thread can still do other things meanwhile.
+    let mut ticks = 0;
+    let other = async {
+        while ticks < 5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ticks += 1;
+        }
+        start.elapsed()
+    };
+    let (r, took) = tokio::join!(db.plan(&q, &given), other);
+    assert!(stopped(&r.map(drop), "the longest it may"));
+    assert!(took < Duration::from_millis(280) && start.elapsed() < Duration::from_secs(5), "{took:?}");
+}

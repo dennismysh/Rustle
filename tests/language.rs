@@ -716,3 +716,17 @@ async fn optional_values_are_compared_with_other_rows() {
         | where (people as p | where some(name) == m.by?.city && id != o.id | any(m.by?.name == city)) | empty) | select { id }";
     assert_eq!(run(&d, &format!("{schema}{q}")).await, rows(&["{\"id\":1}", "{\"id\":2}", "{\"id\":3}", "{\"id\":4}"]));
 }
+
+/// Dates that don't fit in 64 bits of nanoseconds.
+#[tokio::test]
+async fn months_and_years_of_far_dates() {
+    let days = "id,d,at\n1,9999-12-31,1969-12-31T23:59:59Z\n2,0001-01-01,1969-01-01T00:00:00Z\n";
+    let d = folder("far", &[("days.csv", days)]);
+    let q = "table days { key id: Id  d: Date  at: Instant }\n\
+        days | select { m: month(d), y: year(d), am: month(at), ay: year(at) }";
+    let want = [
+        r#"{"m":"9999-12-01","y":"9999-01-01","am":"1969-12-01","ay":"1969-01-01"}"#,
+        r#"{"m":"0001-01-01","y":"0001-01-01","am":"1969-01-01","ay":"1969-01-01"}"#,
+    ];
+    assert_eq!(run(&d, q).await.unwrap(), want);
+}

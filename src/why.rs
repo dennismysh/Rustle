@@ -477,7 +477,7 @@ impl Database {
         at: &[(String, String)],
         most: usize,
     ) -> Result<Why> {
-        let given = self.given(q, params)?;
+        let given = self.given(q, params).await?;
         // A query that gives one value, or one row, becomes one that gives a row.
         let (mut main, mut ty) = (q.main.clone(), q.ty.clone());
         if let Ty::Option(t) = &ty

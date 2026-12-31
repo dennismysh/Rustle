@@ -1,12 +1,13 @@
 //! Steps in time: `every 1.day from a to b`.
+use super::room::Room;
 use crate::error::{Error, OVERFLOW};
 use crate::syntax::ast::Unit;
 use crate::syntax::literal::{civil, days};
-use datafusion::arrow::array::{Array, ArrayRef, ListArray, PrimitiveArray, StructArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray, PrimitiveArray, StructArray};
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, Fields, Int64Type};
-use datafusion::common::{Result, exec_err};
+use datafusion::common::{Result, ScalarValue, exec_err};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::*;
 use std::sync::Arc;
@@ -94,6 +95,8 @@ impl ScalarUDFImpl for StepsFn {
                 }
             }
             lengths.push(starts.len() - before);
+            // A start and a next one, here and in the answer.
+            Room::check(&args.config_options, starts.len() * 32)?;
         }
         let write = |v: Vec<i64>| -> Result<ArrayRef> {
             let all = PrimitiveArray::<Int64Type>::from(v);
@@ -109,6 +112,44 @@ impl ScalarUDFImpl for StepsFn {
         let offsets = OffsetBuffer::<i32>::from_lengths(lengths);
         Ok(ColumnarValue::Array(Arc::new(ListArray::try_new(item, offsets, Arc::new(rows), None)?)))
     }
+}
+
+/// The first day of the month or the year that a day is in.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct FirstDayFn {
+    year: bool,
+    sig: Signature,
+}
+
+impl ScalarUDFImpl for FirstDayFn {
+    fn name(&self) -> &str {
+        if self.year { "first_of_year" } else { "first_of_month" }
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Date32)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let fixed = matches!(args.args[0], ColumnarValue::Scalar(_));
+        let a = cast(&args.args[0].to_array(if fixed { 1 } else { args.number_rows })?, &DataType::Date32)?;
+        // A day next to the very first one that fits has to stay.
+        let first = |d: i32| {
+            let (y, m, _) = civil(d as i64);
+            days(y, if self.year { 1 } else { m }, 1).max(i32::MIN as i64) as i32
+        };
+        let out: PrimitiveArray<Date32Type> = a.as_primitive::<Date32Type>().unary(first);
+        if fixed {
+            return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?));
+        }
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
+/// Unlike the engine's `date_trunc`, which counts nanoseconds, this knows every day that a `Date` can hold.
+pub fn first_day(day: Expr, year: bool) -> Expr {
+    ScalarUDF::from(FirstDayFn { year, sig: Signature::any(1, Volatility::Immutable) }).call(vec![day])
 }
 
 pub fn steps(from: Expr, to: Expr, count: u32, unit: Unit) -> Expr {

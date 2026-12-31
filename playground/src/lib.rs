@@ -22,8 +22,11 @@ fn start() {
 /// Rows and text enough to look at.
 const BYTES: usize = 2_000_000;
 
+/// A page can have 4 GB at most. Running out of it ends the engine without a word.
+const MEMORY: usize = 2 << 30;
+
 fn options() -> Options {
-    Options { threads: Some(1), eager: false, ..Options::default() }
+    Options { threads: Some(1), eager: false, memory: Some(MEMORY), ..Options::default() }
 }
 
 fn wait<T>(work: impl Future<Output = Result<T>>) -> Result<T> {

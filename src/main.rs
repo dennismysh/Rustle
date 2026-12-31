@@ -64,7 +64,9 @@ Rustle: a typed relational query language
   --embed COMMAND   turn text given for a `Vector` parameter into one: the command gets the text on standard input
                     and prints a list of numbers
   --user.NAME VALUE say who is asking, for a schema with `asking user { … }` and rules about which rows they see
-  --NAME VALUE      set the parameter NAME; min_total can be written --min-total";
+  --NAME VALUE      set the parameter NAME; min_total can be written --min-total
+
+  Every option can also be written as --NAME=VALUE. `rustle --version` prints the version.";
 
 fn usage(m: impl std::fmt::Display) -> Error {
     Error::Usage(format!("{m}; run `rustle --help` for the options"))
@@ -75,7 +77,22 @@ fn usage(m: impl std::fmt::Display) -> Error {
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn read(p: &Path) -> Result<String> {
-    std::fs::read_to_string(p).map_err(|e| Error::Data(format!("can't read {}: {e}", p.display())))
+    let text = std::fs::read_to_string(p).map_err(|e| Error::Data(format!("can't read {}: {e}", p.display())))?;
+    // Some editors on Windows start a file with a mark that nobody sees.
+    Ok(text.strip_prefix('\u{feff}').map(String::from).unwrap_or(text))
+}
+
+/// What the program was started with. `--name=value` is the same as `--name value`.
+fn arguments() -> Result<Vec<String>> {
+    let mut out = vec![];
+    for a in std::env::args_os().skip(1) {
+        let a = a.into_string().map_err(|a| usage(format!("{a:?} isn't text in UTF-8")))?;
+        match a.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => out.extend([name.to_string(), value.to_string()]),
+            _ => out.push(a),
+        }
+    }
+    Ok(out)
 }
 
 fn size(s: &str) -> Result<usize> {
@@ -130,9 +147,13 @@ fn watch(db: &Database) {
     }
 }
 
+fn json_errors() -> bool {
+    std::env::args_os().any(|a| a == "--json-errors")
+}
+
 fn fail(p: &Problem) -> ! {
     clean();
-    if std::env::args().any(|a| a == "--json-errors") {
+    if json_errors() {
         eprintln!("{}", p.json());
     } else {
         eprintln!("{p}");
@@ -203,7 +224,7 @@ fn several<T>(
             continue;
         }
         let checked = Program::new(&schema, &text).compile().inspect_err(|p| {
-            if files.len() > 1 && !p.in_schema && !std::env::args().any(|a| a == "--json-errors") {
+            if files.len() > 1 && !p.in_schema && !json_errors() {
                 eprintln!("in {}:", f.display());
             }
         })?;
@@ -247,13 +268,8 @@ async fn tests(queries: Queries) -> std::result::Result<(), Box<Problem>> {
 fn from_sql(mut args: impl Iterator<Item = String>) -> Result<()> {
     let (mut query, mut schema, mut flavour) = (None, None, Flavour::Any);
     while let Some(a) = args.next() {
-        let (name, value) = match a.split_once('=') {
-            Some((n, v)) if a.starts_with("--") => (n.to_string(), Some(v.to_string())),
-            _ => (a, None),
-        };
-        let mut value =
-            || value.clone().or_else(|| args.next()).ok_or_else(|| usage(format!("`{name}` needs a value")));
-        match name.as_str() {
+        let mut value = || args.next().ok_or_else(|| usage(format!("`{a}` needs a value")));
+        match a.as_str() {
             "--schema" => schema = Some(PathBuf::from(value()?)),
             "--from" => {
                 let v = value()?;
@@ -262,7 +278,7 @@ fn from_sql(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             n if n.starts_with("--") => return Err(usage("`from-sql` only takes `--schema` and `--from`")),
             _ if query.is_some() => return Err(usage("give one SQL file at a time")),
-            _ => query = Some(name),
+            _ => query = Some(a),
         }
     }
     let sql = match query.as_deref() {
@@ -282,8 +298,12 @@ fn from_sql(mut args: impl Iterator<Item = String>) -> Result<()> {
 async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     let mut args = args.into_iter();
     let command = args.next().unwrap_or("--help".into());
-    if matches!(command.as_str(), "--help" | "-h" | "help") {
+    if matches!(command.as_str(), "--help" | "-h" | "help") || args.as_slice().iter().any(|a| a == "--help") {
         println!("{HELP}");
+        return Ok(());
+    }
+    if matches!(command.as_str(), "--version" | "-V" | "version") {
+        println!("rustle {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if command == "lsp" {
@@ -387,8 +407,9 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
                 options.limits.rows = limit(&v, rows)?;
             }
             "threads" => {
-                let n = v.parse().ok().filter(|n| *n > 0);
-                options.threads = Some(n.ok_or_else(|| usage("`--threads` needs a number above zero"))?);
+                // Each one takes memory, so far more than any machine can use would end the program.
+                let n = v.parse().ok().filter(|n| (1..=1024).contains(n));
+                options.threads = Some(n.ok_or_else(|| usage("`--threads` needs a number from 1 to 1024"))?);
             }
             "model" if ask => model = Some(v),
             "at-most" if ask => {
@@ -491,7 +512,11 @@ async fn go(args: Vec<String>) -> std::result::Result<(), Box<Problem>> {
     if run {
         let show = match rows.as_deref() {
             Some("all") => None,
-            Some(n) => Some(n.parse().map_err(|_| usage("`--show` needs a whole number, or `all`"))?),
+            // The engine counts rows in numbers with a sign.
+            Some(n) => {
+                let n: usize = n.parse().map_err(|_| usage("`--show` needs a whole number, or `all`"))?;
+                Some(n.min(i64::MAX as usize - 1))
+            }
             None if out.is_none() => Some(100),
             None => None,
         };
@@ -610,7 +635,7 @@ fn main() {
     // Planning recurses once per nested stage, so give it room. It is only used where it is needed.
     let work = || {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(256 << 20).build();
-        rt.expect("can't start threads").block_on(go(std::env::args().skip(1).collect()))
+        rt.expect("can't start threads").block_on(async { go(arguments()?).await })
     };
     big_pages(false);
     let (done, wait) = mpsc::channel::<()>();

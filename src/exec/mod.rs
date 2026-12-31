@@ -29,6 +29,7 @@ mod order;
 #[cfg(not(target_family = "wasm"))]
 mod pairs;
 pub mod reading;
+pub mod room;
 mod same;
 #[cfg(not(target_family = "wasm"))]
 mod share;
@@ -141,6 +142,7 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
         config = config.with_target_partitions(2);
     }
     let opts = config.options_mut();
+    opts.extensions.insert(room::Room::new(o));
     // DataFusion's two planners disagree on whether `if x > y then x else 1` can be missing, and stop at that. It can't.
     opts.execution.skip_physical_aggregate_schema_check = true;
     opts.optimizer.prefer_hash_join = mode == Mode::Hash;

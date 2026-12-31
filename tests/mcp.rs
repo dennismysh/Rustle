@@ -202,6 +202,15 @@ fn odd_requests_leave_the_server_running() {
         );
     }
     assert_eq!(c.run(json!({ "query": deep("(", ")", 5_000) }))["rows"], json!([{ "value": 1 }]));
+    // The text "null" is a text, and JSON's null is no value.
+    for (query, value, want) in [
+        ("param t: Text\nt", json!("null"), json!("null")),
+        ("param t: Text? = \"x\"\nt", json!("null"), json!("null")),
+        ("param t: Text?\nt", json!(null), json!(null)),
+    ] {
+        let r = c.run(json!({ "query": query, "params": { "t": value } }));
+        assert_eq!(r["rows"], json!([{ "value": want }]), "{query} {r}");
+    }
     assert!(c.ask("tools/call", json!({ "name": "drop" })).is_null());
     assert_eq!(c.run(json!({ "query": "orders | count" }))["more"], false);
 }

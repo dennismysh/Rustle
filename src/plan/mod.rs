@@ -16,7 +16,7 @@ use crate::exec::functions::{self as f, Math};
 use crate::exec::only::UNIQUE;
 use crate::exec::total;
 use crate::exec::{Checked, Expand as ExpandNode};
-use crate::exec::{arrange, every, json, reading, vector};
+use crate::exec::{arrange, every, json, reading, room, vector};
 use crate::syntax::ast::{Agg, Lit, Op, SetOp};
 use datafusion::arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use datafusion::common::metadata::FieldMetadata;
@@ -1446,13 +1446,12 @@ impl Planner<'_> {
                 Scalar { risky: a[0].risky, ..Scalar::new(reading::read(a[0].e.clone(), *read), json::arrow(*read)) };
             return Ok(Val::nullable(s));
         }
-        let risky = a.iter().any(|x| x.risky);
+        // `near` stops the query at vectors of different lengths, so it must not see rows that aren't part of it either.
+        let risky = a.iter().any(|x| x.risky) || *func == Func::Near;
         let x = |i: usize| a[i].e.clone();
         let (e, dt) = match func {
-            Func::Month | Func::Year => {
-                let part = if *func == Func::Month { "month" } else { "year" };
-                (cast(sf::date_trunc(lit(part), x(0)), DataType::Date32), DataType::Date32)
-            }
+            Func::Month => (every::first_day(x(0), false), DataType::Date32),
+            Func::Year => (every::first_day(x(0), true), DataType::Date32),
             Func::Date => (cast(x(0), DataType::Date32), DataType::Date32),
             Func::Text => (cast(x(0), DataType::Utf8), DataType::Utf8),
             Func::Length => (cast(sf::character_length(x(0)), DataType::Int64), DataType::Int64),
@@ -1894,8 +1893,7 @@ impl Planner<'_> {
             }
             (DataType::Int64, DataType::Int64) => Scalar { e: f::math(m, a.e, b.e), risky: true, ..a },
             (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, _) => {
-                Scalar { e: binary_expr(a.e, Operator::StringConcat, b.e), dt: DataType::Utf8, risky, ..a }
-                    .cast_to_text()
+                Scalar { e: room::join_texts(a.e, b.e), dt: DataType::Utf8, risky, ..a }.cast_to_text()
             }
             _ => {
                 let both = digits(&to_decimal(&a).dt).zip(digits(&to_decimal(&b).dt));

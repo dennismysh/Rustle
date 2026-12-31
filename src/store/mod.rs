@@ -153,6 +153,7 @@ impl Store {
         }
         let given = e.given().iter().len();
         while let Some(p) = self.places.get(self.ready.len() - given) {
+            remote::known(p)?;
             self.ready.push(match p.to_str().filter(|p| remote::is_database(p)) {
                 Some(p) => Place::Database(Remote::connect(p, &self.budget).await?.into()),
                 None => Place::Folder(p.clone()),
