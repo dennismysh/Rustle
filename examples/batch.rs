@@ -1,6 +1,7 @@
 //! Runs many queries in one process, for the comparison tests in `tests/differential`.
 //! With `EAGER` set, small tables are treated like large ones.
 //! Each line of input is a JSON object with `src`, `data`, `params` and perhaps `asking`, or `why` with `field` and `at`,
+//! `check` as `false` to trust the data,
 //! or a `format` to write it in, perhaps to the file `out`, or else a SQL query to translate as `sql`, with its `schema` and `flavour`; each line of output has `rows` or `error`.
 use rustle_lang::output::{Format, Room};
 use rustle_lang::sql::{Flavour, translate};
@@ -26,6 +27,7 @@ async fn one(job: &serde_json::Value) -> rustle_lang::error::Result<String> {
             ..Options::default()
         },
     )?;
+    db.check = job["check"].as_bool().unwrap_or(true);
     if let Some(who) = job.get("asking") {
         db.asking = serde_json::from_value(who.clone()).unwrap();
     }

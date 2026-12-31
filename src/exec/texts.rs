@@ -25,9 +25,9 @@ const ENTRY: usize = 16 + 8 + 6;
 
 /// Where a short text goes among the last ones.
 #[inline]
-fn place(view: u128) -> usize {
+fn place(view: u128, shift: u32) -> usize {
     let mixed = (view as u64 ^ ((view >> 64) as u64).rotate_left(29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (mixed >> (64 - QUICK.ilog2())) as usize
+    (mixed >> shift) as usize
 }
 
 /// Each distinct text once, in the order they appear.
@@ -111,10 +111,22 @@ pub struct Texts {
 pub struct Seen {
     /// Short texts and their numbers, each in the one place its view points to. The last one there wins.
     quick: Vec<(u128, i64)>,
+    shift: u32,
     list: List,
     numbers: Vec<i64>,
     /// The texts behind the last codes, and the numbers of those that came up.
     coded: Option<(ArrayRef, Vec<i64>)>,
+}
+
+impl Seen {
+    /// Clearing all places takes longer than looking up a few texts, so that waits until there are many.
+    fn make_room(&mut self, texts: usize) {
+        let size = if texts < QUICK / 16 { QUICK / 64 } else { QUICK };
+        if self.quick.len() < size {
+            self.quick = vec![EMPTY; size];
+            self.shift = 64 - size.ilog2();
+        }
+    }
 }
 
 /// Marks a code whose number isn't known yet, or that stands for nothing.
@@ -214,14 +226,14 @@ impl Texts {
         let Some(texts) = texts.as_string_opt::<i32>() else {
             return self.some_codes(texts, codes, seen, Self::number);
         };
-        seen.quick.resize(QUICK, EMPTY);
+        seen.make_room(codes.len());
         let one = |c: &i32| {
             let text = texts.value(*c as usize).as_bytes();
             if text.len() > SHORT {
                 return self.number_one(Text::long(text, &self.state), seen);
             }
             let view = make_view(text, 0, 0);
-            let at = place(view);
+            let at = place(view, seen.shift);
             if seen.quick[at].0 != view {
                 seen.quick[at] = (view, self.number_one(Text::short(view), seen));
             }
@@ -232,10 +244,10 @@ impl Texts {
 
     #[inline]
     fn each(&self, a: &StringViewArray, seen: &mut Seen, one: impl Fn(&Self, Text, &mut Seen) -> i64) -> Int64Array {
-        seen.quick.resize(QUICK, EMPTY);
+        seen.make_room(a.len());
         let mut out = Vec::with_capacity(a.len());
         for (i, view) in a.views().iter().enumerate() {
-            let at = place(*view);
+            let at = place(*view, seen.shift);
             let (known, n) = seen.quick[at];
             if known == *view {
                 out.push(n);
