@@ -99,6 +99,8 @@ async fn decimals_are_the_same_in_any_width() {
         "sales | where price > 100 | sort price | take 9 | select { id, price }",
         "sales | where price == 1.00 || price == 2.5 || rate == 0.05 | select { id, price }",
         "sales | where price < -99999 | count",
+        // The sort leaves out the column with a single value, and each window checks that the rows are in order.
+        "sales | where rate == 0.05 | sort rate desc, qty | scan n = 0 then n + qty | take 5 | lag as a | lag as b | select { id, n, was: b?.a?.id }",
         // Joins pass decimals on, and drop rows by their keys.
         "sales as s | where id < 17 && rate > 0.02 | flatten (sales | where qty == s.id) as t | select { s.id, t: t.id, t.price, s.paid, x: t.price * (1 - s.rate) }",
         "sales as s | where price > 900 && id < 12 | where !(sales | where shop == s.id && price < 5 | empty) | select { id, price, paid }",
