@@ -124,6 +124,12 @@ async fn groups_that_are_used_twice_are_made_once() {
         ("sales | where day < @1971-01-01 | group shop | select { x: rows | sum(qty) } | max(x)", false),
         ("sales | where day < @1971-01-02 | group shop | select { x: rows | count } | max(x)", false),
         ("sales | where day < @1971-01-01 | group qty | select { x: rows | count } | max(x)", false),
+        // Totals of everything come from those of the groups.
+        ("sales | where day < @1971-01-01 | sum(rate)", true),
+        ("(sales | where day < @1971-01-01 | max(rate)) ?? 0", true),
+        ("sales | where day < @1971-01-01 | count", true),
+        ("sales | where day < @1971-01-01 | sum(qty)", false),
+        ("sales | where day < @1971-01-02 | count", false),
     ] {
         let both = format!("{{ a: {shops}, b: {other} }}");
         let (plan, got) = explained(&dir, &both).await;
@@ -138,5 +144,48 @@ async fn groups_that_are_used_twice_are_made_once() {
         want.sort();
         assert_eq!(rows, want, "{both}");
         assert_eq!(got["b"], serde_json::from_str::<serde_json::Value>(&b[0]).unwrap()["b"], "{both}");
+    }
+}
+
+#[tokio::test]
+async fn references_that_drop_most_rows_are_followed_first() {
+    let dir = std::env::temp_dir().join(format!("rustle-{}-order", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    const TOWNS: i64 = 100;
+    const SHOPS: i64 = 5000;
+    const GOODS: i64 = 40_000;
+    let save = |name: &str, n: i64, cols: &[(&str, &dyn Fn(i64) -> i64)]| {
+        let all = [("id", &(|i| i) as &dyn Fn(i64) -> i64)].into_iter().chain(cols.iter().copied());
+        let cols =
+            all.map(|(name, f)| (name, Arc::new(Int64Array::from_iter_values((0..n).map(f))) as ArrayRef, false));
+        write(&dir.join(format!("{name}.parquet")), RecordBatch::try_from_iter_with_nullable(cols).unwrap());
+    };
+    let (town, shop, good) = (|s: i64| s * 7 % TOWNS, |v: i64| v * 31 % SHOPS, |v: i64| v * 17 % GOODS);
+    save("towns", TOWNS, &[("size", &|t| t)]);
+    save("shops", SHOPS, &[("town", &town)]);
+    save("goods", GOODS, &[("price", &|g| g % 1000)]);
+    save("visits", 100_000, &[("shop", &shop), ("good", &good)]);
+    let tables = "table towns { key id: Id  size: Int }\ntable shops { key id: Id  town: towns }\n\
+        table goods { key id: Id  price: Int }\ntable visits { key id: Id  shop: shops  good: goods }\n";
+    for few in [1, 30, 100] {
+        let q = format!(
+            "{tables}visits | where good.price >= 0 && shop.town.size < {few} | group shop.town | select {{ t: this.town.size, n: rows | count, p: rows | sum(repeated(good.price)) }}"
+        );
+        let mut totals = std::collections::BTreeMap::new();
+        for v in (0..100_000).filter(|v| town(shop(*v)) < few) {
+            let t = totals.entry(town(shop(v))).or_insert((0, 0));
+            (t.0, t.1) = (t.0 + 1, t.1 + good(v) % 1000);
+        }
+        let mut want: Vec<String> =
+            totals.into_iter().map(|(t, (n, p))| format!("{{\"t\":{t},\"n\":{n},\"p\":{p}}}")).collect();
+        want.sort();
+        for eager in [false, true] {
+            assert_eq!(run(&dir, eager, &q).await.unwrap(), want, "{few} {eager}");
+        }
+        let (plan, _) = explained(&dir, &q).await;
+        // Few towns have few shops, and few goods are sold there.
+        assert_eq!(plan.contains("outer rows first"), few == 1, "{plan}");
+        let at = |table: &str| plan.find(&format!("{table}.parquet")).unwrap();
+        assert!(few == 100 || at("shops") < at("goods") && at("shops") < at("towns"), "{plan}");
     }
 }

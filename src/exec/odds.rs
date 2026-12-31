@@ -1,5 +1,5 @@
 //! Guessing how many rows of a file pass a filter, going by what the file says about itself.
-use super::group::{Phys, Plan, column, down};
+use super::group::{GroupExec, Phys, Plan, column, down};
 use super::keys::IsWanted;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::common::{JoinType, ScalarValue, Statistics};
@@ -12,8 +12,8 @@ use datafusion::logical_expr::Operator;
 use datafusion::parquet::basic::Type;
 use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::physical_expr::expressions::{BinaryExpr, InListExpr, LikeExpr, Literal};
-use datafusion::physical_expr::split_conjunction;
 use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_expr::{ScalarFunctionExpr, split_conjunction};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -36,8 +36,13 @@ pub struct Facts(Vec<Fact>);
 
 /// The share of rows that pass when nothing is known about a text search.
 const SEARCH: f64 = 0.05;
+/// The share that is found among other rows when nothing is known about those. It takes something to look for a few rows
+/// first and find many, but far less than it takes to miss that there are few.
+const AMONG: f64 = 0.005;
 /// The same for a range of values that could be anything.
 const RANGE: f64 = 0.3;
+/// The same for two values of a row where one has to be larger.
+const EITHER: f64 = 0.5;
 
 impl Facts {
     pub fn new(table: &Schema, stats: &Statistics, files: &[Arc<ParquetMetaData>]) -> Facts {
@@ -100,6 +105,8 @@ impl Facts {
                 let Some((i, op, x)) = compared(b) else {
                     if *b.op() == Operator::Or {
                         odds *= (self.odds(b.left()) + self.odds(b.right())).min(1.0);
+                    } else if matches!(b.op(), Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq) {
+                        odds *= EITHER;
                     }
                     continue;
                 };
@@ -120,7 +127,10 @@ impl Facts {
                 if let Some(i) = column(l.expr()) {
                     odds *= (l.len() as f64 / self.0[i].distinct).min(1.0);
                 }
-            } else if e.downcast_ref::<LikeExpr>().is_some_and(|l| !l.negated()) {
+            } else if e.downcast_ref::<LikeExpr>().is_some_and(|l| !l.negated())
+                || e.downcast_ref::<ScalarFunctionExpr>()
+                    .is_some_and(|f| matches!(f.name(), "contains" | "starts_with" | "ends_with"))
+            {
                 odds *= SEARCH;
             } else if let Some(w) = e.downcast_ref::<IsWanted>()
                 && let Some((keys, i)) = w.keys().zip(column(w.key()))
@@ -162,6 +172,11 @@ pub fn rows(p: &Plan, files: &FileMetadataCache) -> Option<f64> {
     guess(p, files).map(|g| g.rows)
 }
 
+/// The share of a table's rows that a plan gives.
+pub fn share(p: &Plan, files: &FileMetadataCache) -> Option<f64> {
+    guess(p, files).map(|g| g.rows / g.all.max(1.0))
+}
+
 fn guess(p: &Plan, files: &FileMetadataCache) -> Option<Guess> {
     if let Some(s) = down::<DataSourceExec>(p) {
         let any: &dyn std::any::Any = s.data_source().as_ref();
@@ -189,13 +204,34 @@ fn guess(p: &Plan, files: &FileMetadataCache) -> Option<Guess> {
         return Some(Guess { rows: g.rows, all: g.all, facts: g.facts.of(p.expr().iter().map(|e| &e.expr)) });
     }
     if let Some(j) = down::<HashJoinExec>(p)
-        && j.on().len() == 1
         && (*j.join_type(), j.contains_projection()) == (JoinType::Inner, false)
     {
-        // Rows that refer to rows of another table, by its key. What drops some of those drops as many of these.
+        // Rows of the larger table refer to rows of the other, by its key. What drops some of those drops as many of
+        // these.
         let (l, r) = (guess(j.left(), files)?, guess(j.right(), files)?);
         let facts = Facts([l.facts.0, r.facts.0].concat());
-        return Some(Guess { rows: l.rows * r.rows / r.all.max(1.0), all: l.all, facts });
+        return Some(Guess { rows: l.rows * r.rows / l.all.min(r.all).max(1.0), all: l.all.max(r.all), facts });
+    }
+    if let Some(j) = down::<HashJoinExec>(p)
+        && matches!(j.join_type(), JoinType::LeftSemi | JoinType::RightSemi)
+        && !j.contains_projection()
+    {
+        let (from, only) =
+            if *j.join_type() == JoinType::LeftSemi { (j.left(), j.right()) } else { (j.right(), j.left()) };
+        let g = guess(from, files)?;
+        return Some(Guess { rows: g.rows * share(only, files).unwrap_or(AMONG), ..g });
+    }
+    if let Some(g) = down::<GroupExec>(p)
+        && let Some(o) = g.outer.as_ref().filter(|_| g.projection.is_none())
+    {
+        let mut l = guess(&o.plan, files)?;
+        if o.inner {
+            let r = guess(&g.rows, files)?;
+            l.rows *= r.rows / r.all.max(1.0);
+        }
+        // What is found could be anything.
+        l.facts.0.resize(g.full.fields().len(), Fact { distinct: 1.0, ..Fact::default() });
+        return Some(l);
     }
     None
 }

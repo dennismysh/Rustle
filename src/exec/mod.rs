@@ -18,6 +18,8 @@ mod late;
 #[cfg(not(target_family = "wasm"))]
 mod odds;
 pub mod only;
+#[cfg(not(target_family = "wasm"))]
+mod order;
 pub mod reading;
 mod same;
 #[cfg(not(target_family = "wasm"))]
