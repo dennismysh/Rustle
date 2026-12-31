@@ -1,5 +1,7 @@
 //! Reading dates, instants and decimals from text.
 
+use std::borrow::Cow;
+
 /// Days since 1970-01-01.
 pub fn parse_date(s: &str) -> Option<i32> {
     let mut p = s.split('-');
@@ -52,6 +54,13 @@ pub fn parse_instant(s: &str) -> Option<i64> {
     }
     let us: i64 = if frac.is_empty() { 0 } else { format!("{frac:0<6}").parse().ok()? };
     Some((parse_date(date)? as i64 * 86400 + h * 3600 + m * 60 + sec) * 1_000_000 + us)
+}
+
+/// Data can be finer than a microsecond. What is left of it is cut off, as it is when a file holds nanoseconds.
+pub fn coarse(s: &str) -> Cow<'_, str> {
+    let Some(from) = s.find('.').map(|i| i + 1) else { return s.into() };
+    let digits = s[from..].bytes().take_while(u8::is_ascii_digit).count();
+    if digits <= 6 { s.into() } else { format!("{}{}", &s[..from + 6], &s[from + digits..]).into() }
 }
 
 pub fn parse_decimal(s: &str) -> Option<(i128, u8)> {
