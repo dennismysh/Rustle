@@ -657,6 +657,9 @@ values and layout. Where two repairs would mean different things, it offers neit
 - **A set that many rows share is in memory once.** With `orders as o | select { id, all: products }`, rows carry the
   number of their set through joins, sorts and filters. The sets are written out at the end, for as many rows at a time
   as there is room for (`sets.rs`).
+- **A row can hold everything.** For `{ all: orders }` the pieces are put together at the end, which needs their size
+  again, so that is set aside before (`whole.rs`). Such a row takes up to half of `--memory`. Its JSON is written a piece
+  at a time (`pieces.rs`).
 
 ## Not there yet
 

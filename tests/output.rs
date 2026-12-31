@@ -84,7 +84,7 @@ Ann   Durham  Cancelled             32.99
 2 rows
 ";
     assert_eq!(written(d, &q, Format::Table, Room::default()).await.unwrap(), want);
-    let first = written(d, &q, Format::Table, Room { rows: Some(1), width: None }).await.unwrap();
+    let first = written(d, &q, Format::Table, Room { rows: Some(1), ..Room::default() }).await.unwrap();
     assert!(first.contains("the first 1 row,") && !first.contains("Durham"), "{first}");
 }
 
@@ -98,7 +98,11 @@ async fn a_table_is_safe_to_look_at() {
     }
     let day = "notes | sort id | take 1 | select { long: \"0123456789012345678901234567890\", n: 123456789012345678, \
                t: @2026-01-03T04:00:00.5Z - @2026-01-01T00:00:00Z }";
-    let cut = written(&d, &format!("{NOTES}{day}"), Format::Table, Room { rows: None, width: Some(40) }).await.unwrap();
+    let cut = written(&d, &format!("{NOTES}{day}"), Format::Table, Room { width: Some(40), ..Room::default() })
+        .await
+        .unwrap();
+    let small = written(&d, &q, Format::Table, Room { memory: Some(1000), ..Room::default() }).await.unwrap_err();
+    assert!(small.contains("--format json"), "{small}");
     // Numbers are never cut.
     assert!(cut.contains("01234567890…  123456789012345678  2d 4h 0.5s"), "{cut}");
 }

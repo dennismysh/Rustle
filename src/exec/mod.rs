@@ -40,6 +40,7 @@ mod texts;
 pub mod total;
 mod turns;
 pub mod vector;
+mod whole;
 mod within;
 
 pub use budget::{Budget, Limits};
@@ -320,6 +321,10 @@ impl Engine {
         Ok(out)
     }
 
+    pub fn memory_limit(&self) -> Option<usize> {
+        self.options.memory
+    }
+
     /// Runs a plan, handing over each batch as it arrives. A run that hits the memory limit before
     /// producing anything starts again in a mode that needs less.
     pub async fn run(&self, plan: LogicalPlan, mut each: impl FnMut(RecordBatch) -> Result<()>) -> Result<()> {
@@ -400,7 +405,7 @@ impl Engine {
             // Threads have to be brought together in order, and nothing above here does that.
             debug_assert_eq!(physical.output_partitioning().partition_count(), 1);
         }
-        let physical = turns::take(sets::share(physical, &self.options)?, &self.budget)?;
+        let physical = turns::take(whole::count(sets::share(physical, &self.options)?)?, &self.budget)?;
         Ok(execute_stream(physical, ctx.task_ctx())?)
     }
 
