@@ -69,12 +69,17 @@ struct Frame {
     imports: HashMap<Expr, Expr>,
 }
 
+/// Is given the tables found so far.
+type Tell<'a> = &'a mut dyn FnMut(&[String]);
+
 pub struct Planner<'a> {
     schema: &'a Schema,
     sources: &'a HashMap<String, Source>,
     params: HashMap<String, Val>,
     /// Every table asked for so far, in that order.
     asked: Vec<String>,
+    /// Hears about each new one.
+    tell: Option<Tell<'a>>,
     frames: Vec<Frame>,
     env: HashMap<Slot, (usize, Val)>,
     /// Totals computed ahead of time, by the slot of their row.
@@ -323,6 +328,7 @@ impl<'a> Planner<'a> {
             sources,
             params: HashMap::new(),
             asked: vec![],
+            tell: None,
             frames: vec![],
             env: HashMap::new(),
             done: HashMap::new(),
@@ -354,8 +360,8 @@ impl<'a> Planner<'a> {
 }
 
 /// The tables a query needs, found by planning it as if they were empty. A few can be left out, if something goes wrong
-/// on the way: planning the query with its real tables will say so.
-pub fn tables(schema: &Schema, params: &HashMap<String, Core>, main: &Core, ty: &Ty) -> Vec<String> {
+/// on the way: planning the query with its real tables will say so. `tell` hears of the tables as soon as they are found.
+pub fn tables(schema: &Schema, params: &HashMap<String, Core>, main: &Core, ty: &Ty, tell: Tell) -> Vec<String> {
     let empty = |t: &Table| {
         let stored = |ty: &Ty| match ty {
             Ty::Bool => DataType::Boolean,
@@ -378,6 +384,7 @@ pub fn tables(schema: &Schema, params: &HashMap<String, Core>, main: &Core, ty: 
     };
     let sources: HashMap<String, Source> = schema.tables.iter().filter_map(empty).collect();
     let Ok(mut p) = Planner::new(schema, &sources, params) else { return vec![] };
+    p.tell = Some(tell);
     // What goes wrong here goes wrong again later.
     let _ = if matches!(ty, Ty::Coll(_)) { p.coll(main).map(|_| ()) } else { p.ev(main).map(|_| ()) };
     p.asked
@@ -918,6 +925,9 @@ impl Planner<'_> {
     fn scan(&mut self, table: &str) -> R<Rel> {
         if !self.asked.iter().any(|t| t == table) {
             self.asked.push(table.into());
+            if let Some(tell) = &mut self.tell {
+                tell(&self.asked);
+            }
         }
         let Some(src) = self.sources.get(table) else { return Err(Failure::Open(table.into())) };
         let t = self.schema.table(table).unwrap().clone();

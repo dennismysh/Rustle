@@ -219,13 +219,16 @@ impl Store {
         Ok(Some(raw))
     }
 
-    /// Starts to open Parquet files that will be needed, on other threads. Problems wait until the table is opened.
+    /// Starts to open Parquet files that will be needed, on other threads: call it for each table that is found, with
+    /// all of them so far. Problems wait until the table is opened.
     #[cfg(not(target_family = "wasm"))]
     pub fn warm(&mut self, e: &Engine, schema: &Schema, tables: &[String]) {
         if self.samples.is_some() || tables.len() < 2 {
             return;
         }
-        for t in tables.iter().filter_map(|t| schema.table(t)) {
+        // It's called again for each table, so only the last one is new, but the first had to wait for a second.
+        let new = if tables.len() == 2 { tables } else { &tables[tables.len() - 1..] };
+        for t in new.iter().filter_map(|t| schema.table(t)) {
             for dir in self.places.iter().filter(|p| !p.to_str().is_some_and(remote::is_database)) {
                 if let Some(p) = Self::find(dir, t)
                     && p.extension().is_some_and(|x| x == "parquet")
