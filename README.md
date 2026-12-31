@@ -675,6 +675,7 @@ python3 tests/differential/formats.py 1000 1       # CSV, Parquet and tables aga
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 python3 tests/differential/named.py 1000 1      # named types: the same answers as plain ones, or a message with the name
 python3 tests/differential/hidden.py 1000 1     # what hidden rows hold changes nothing that a query says
+python3 tests/differential/twice.py 3000 1      # totals that count a stored number twice: refused, every one
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 JSON=1 python3 tests/differential/random_queries.py               # the same from JSON files, written in many ways
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables
