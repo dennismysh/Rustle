@@ -3,6 +3,7 @@ name = "rustle-lang"
 version = "0.0.1"
 edition = "2024"
 description = "A typed relational query language that runs on Apache DataFusion"
+license = "MIT"
 repository = "https://github.com/dennismysh/Rustle"
 publish = false
 
