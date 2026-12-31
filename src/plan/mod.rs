@@ -216,10 +216,19 @@ enum Listed {
 struct Fold<'c> {
     agg: Agg,
     from: &'c Core,
-    /// The rows that count: the variable each test uses, and the test.
-    keep: Vec<(Slot, &'c Core)>,
+    /// The rows that count: the variable each test uses, the test, and the rows that passed up to here.
+    keep: Vec<(Slot, &'c Core, &'c Core)>,
     slot: Slot,
     body: Option<&'c Core>,
+}
+
+/// How many tests all totals start with.
+fn shared_tests(folds: &[Fold]) -> usize {
+    // The same test has a variable of its own in each total.
+    let text =
+        |f: &Fold, i: usize| f.keep.get(i).map(|k| format!("{:?}", k.1).replace(&format!("Var({})", k.0), "Var"));
+    let least = folds.iter().map(|f| f.keep.len()).min().unwrap_or(0);
+    (0..least).take_while(|i| folds.iter().all(|f| text(f, *i) == text(&folds[0], *i))).count()
 }
 
 /// What the engine has to compute for a total of `s`, over the rows `keep` accepts.
@@ -1536,9 +1545,15 @@ impl Planner<'_> {
             if same.len() < 2 && (same[0].keep.is_empty() || !matches!(same[0].from, Core::Get(_, n) if n == "rows")) {
                 continue;
             }
-            let rows = self.coll(same[0].from)?;
-            if same.len() < 2 && !self.groups.iter().any(|g| g.keys == rows.1) {
+            let mut rows = self.coll(same[0].from)?;
+            let grouped = self.groups.iter().any(|g| g.keys == rows.1);
+            if same.len() < 2 && !grouped {
                 continue;
+            }
+            // Rows that no total counts needn't be there. Groups are made of all their rows, so those stay.
+            let shared = if grouped { 0 } else { shared_tests(&same) };
+            if shared > 0 {
+                rows = self.coll(same[0].keep[shared - 1].2)?;
             }
             self.enter(rows, same[0].slot);
             let row = self.env[&same[0].slot].clone();
@@ -1547,7 +1562,7 @@ impl Planner<'_> {
                 self.env.insert(f.slot, row.clone());
                 let mut keep: Option<Expr> = None;
                 let mut risky = false;
-                for (slot, p) in &f.keep {
+                for (slot, p, _) in &f.keep[shared..] {
                     self.env.insert(*slot, row.clone());
                     let p = self.scalar(p)?;
                     risky |= p.risky;
@@ -1594,7 +1609,7 @@ impl Planner<'_> {
                     && body.as_ref().is_none_or(|b| !nests(b))
                     && (!nests(p) || !matches!(**x, Core::Where(..)))
                 {
-                    keep.push((*slot, &**p));
+                    keep.push((*slot, &**p, from));
                     from = x;
                 }
                 keep.reverse();

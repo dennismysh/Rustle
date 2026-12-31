@@ -145,7 +145,8 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
     }
     let mut rules = PhysicalOptimizer::new().rules;
     if mode == Mode::Hash {
-        rules.insert(1, Arc::new(group::UseGroupExec { eager: o.eager }));
+        let files = env.cache_manager.get_file_metadata_cache();
+        rules.insert(1, Arc::new(group::UseGroupExec { eager: o.eager, files }));
         rules.insert(2, Arc::new(within::UseWithinExec));
         #[cfg(not(target_family = "wasm"))]
         rules.push(Arc::new(codes::UseCodes { files: env.cache_manager.get_file_metadata_cache(), eager: o.eager }));

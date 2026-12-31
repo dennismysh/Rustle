@@ -18,12 +18,13 @@ use datafusion::arrow::compute::{cast, concat, interleave, take};
 use datafusion::arrow::datatypes::*;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
-use datafusion::common::tree_node::TreeNode;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{JoinType, NullEquality, Result, ScalarValue, Statistics};
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{JoinSide, JoinType, NullEquality, Result, ScalarValue, Statistics};
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::DataFusionError;
+use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{ColumnarValue, EmitTo, GroupsAccumulator};
@@ -35,7 +36,7 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::execution_plan::{
     Boundedness, ChildrenPropertiesMode, EmissionType, ReplaceChildrenOptions,
 };
-use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::{EmbeddedProjection, ProjectionExec, ProjectionExpr, try_embed_projection};
@@ -47,6 +48,7 @@ use datafusion::physical_plan::*;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use hashbrown::HashTable;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::task::JoinSet;
@@ -812,6 +814,8 @@ pub struct GroupExec {
     pub projection: Option<Vec<usize>>,
     props: Arc<PlanProperties>,
     groups: Arc<OnceLock<Building>>,
+    /// Whether other steps use the same groups. Those have the same `what`, and rows that are equal to these.
+    shared: bool,
 }
 
 impl GroupExec {
@@ -830,11 +834,23 @@ impl GroupExec {
             if outer.is_some() { EmissionType::Incremental } else { EmissionType::Final },
             Boundedness::Bounded,
         );
-        Ok(GroupExec { outer, rows, what, full, projection, props: props.into(), groups: Default::default() })
+        Ok(GroupExec {
+            outer,
+            rows,
+            what,
+            full,
+            projection,
+            props: props.into(),
+            groups: Default::default(),
+            shared: false,
+        })
     }
 
     pub fn with(&self, outer: Option<Outer>, rows: Plan, full: SchemaRef) -> Result<GroupExec> {
-        GroupExec::new(outer, rows, self.what.clone(), full, self.projection.clone())
+        let new = GroupExec::new(outer, rows, self.what.clone(), full, self.projection.clone())?;
+        // Whoever shared the groups before still does.
+        let groups = if self.shared { self.groups.clone() } else { new.groups };
+        Ok(GroupExec { groups, shared: self.shared, ..new })
     }
 
     /// The wanted columns of the outer rows, and of the groups.
@@ -865,6 +881,9 @@ impl DisplayAs for GroupExec {
         if let Some(o) = &self.outer {
             write!(f, ", {} on={}", if o.inner { "inner" } else { "left" }, o.key)?;
         }
+        if self.shared {
+            write!(f, ", shared")?;
+        }
         Ok(())
     }
 }
@@ -888,13 +907,14 @@ impl ExecutionPlan for GroupExec {
     fn replace_children(self: Arc<Self>, mut c: Vec<Plan>, _: ReplaceChildrenOptions) -> Result<Plan> {
         let rows = c.pop().unwrap();
         let outer = self.outer.clone().map(|o| Outer { plan: c.pop().unwrap(), ..o });
-        Ok(Arc::new(GroupExec::new(outer, rows, self.what.clone(), self.full.clone(), self.projection.clone())?))
+        Ok(Arc::new(self.with(outer, rows, self.full.clone())?))
     }
     fn with_new_children(self: Arc<Self>, c: Vec<Plan>) -> Result<Plan> {
         self.replace_children(c, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))
     }
     fn try_swapping_with_projection(&self, p: &ProjectionExec) -> Result<Option<Plan>> {
-        try_embed_projection(p, self)
+        // Those who share groups have to agree on their columns.
+        if self.shared { Ok(None) } else { try_embed_projection(p, self) }
     }
     /// A join above may find out which outer rows it needs. Their groups stay the same without the others.
     fn gather_filters_for_pushdown(
@@ -992,15 +1012,23 @@ impl ExecutionPlan for GroupExec {
 }
 
 /// Puts [`GroupExec`] wherever it can stand in for grouping, or for grouping and then joining.
-#[derive(Debug)]
 pub struct UseGroupExec {
     /// Act as if every table were large.
     pub eager: bool,
+    /// What Parquet files say about themselves, which web pages can't read.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub files: Arc<FileMetadataCache>,
+}
+
+impl fmt::Debug for UseGroupExec {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("UseGroupExec")
+    }
 }
 
 impl PhysicalOptimizerRule for UseGroupExec {
     fn optimize(&self, plan: Plan, _: &ConfigOptions) -> Result<Plan> {
-        total_before_following(rewrite(plan, self.eager)?, self.eager)
+        share_groups(total_before_following(rewrite(plan, self)?, self.eager)?)
     }
     fn name(&self) -> &str {
         "use_group_exec"
@@ -1030,7 +1058,7 @@ pub fn down<T: 'static>(p: &Plan) -> Option<&T> {
     any.downcast_ref::<T>()
 }
 
-fn rewrite(plan: Plan, eager: bool) -> Result<Plan> {
+fn rewrite(plan: Plan, how: &UseGroupExec) -> Result<Plan> {
     // The best few rows by a stored column: DataFusion tells the scan which rows still have a chance, and passes
     // their keys on to the joins below. That reads next to nothing, which grouping everything can't beat.
     if let Some(s) = down::<SortExec>(&plan)
@@ -1040,12 +1068,21 @@ fn rewrite(plan: Plan, eager: bool) -> Result<Plan> {
         return Ok(plan);
     }
     if let Some(j) = down::<HashJoinExec>(&plan)
-        && matches!(j.join_type(), JoinType::Left | JoinType::Inner)
-        && few_outer_rows(j.left(), j.right(), eager)?
+        && let Some((all, test, out)) = beside_group(j)?
     {
-        let left = rewrite(j.left().clone(), eager)?;
+        let all = rewrite(all, how)?;
+        if down::<GroupExec>(&all).is_some() {
+            let rows = FilterExecBuilder::new(test, all).apply_projection(Some(out))?.build()?;
+            return Ok(Arc::new(rows));
+        }
+    }
+    if let Some(j) = down::<HashJoinExec>(&plan)
+        && matches!(j.join_type(), JoinType::Left | JoinType::Inner)
+        && few_outer_rows(j.left(), j.right(), how)?
+    {
+        let left = rewrite(j.left().clone(), how)?;
         if bottom(&left).is_some() {
-            let whole = with_children(plan.clone(), vec![left.clone(), rewrite(j.right().clone(), eager)?])?;
+            let whole = with_children(plan.clone(), vec![left.clone(), rewrite(j.right().clone(), how)?])?;
             if let Some(p) = down::<HashJoinExec>(&whole).map(join).transpose()?.flatten()
                 && bottom(&p).is_some()
             {
@@ -1058,7 +1095,7 @@ fn rewrite(plan: Plan, eager: bool) -> Result<Plan> {
             && let Some(key) = key.downcast_ref::<Column>()
             && let Some(right) = read_wanted(j.right(), key.index(), &wanted)?
             && let Some(j) =
-                down::<HashJoinExec>(&with_children(plan.clone(), vec![left.clone(), rewrite(right, eager)?])?)
+                down::<HashJoinExec>(&with_children(plan.clone(), vec![left.clone(), rewrite(right, how)?])?)
             && let Some(p) = join(j)?
             && let Some(g) = down::<GroupExec>(&p)
             && let Some(o) = &g.outer
@@ -1068,7 +1105,7 @@ fn rewrite(plan: Plan, eager: bool) -> Result<Plan> {
         }
         return with_children(plan.clone(), vec![left, j.right().clone()]);
     }
-    let children = plan.children().into_iter().cloned().map(|c| rewrite(c, eager)).collect::<Result<Vec<_>>>()?;
+    let children = plan.children().into_iter().cloned().map(|c| rewrite(c, how)).collect::<Result<Vec<_>>>()?;
     let plan = if children.is_empty() { plan } else { with_children(plan, children)? };
     if let Some(a) = down::<AggregateExec>(&plan) {
         return Ok(group(a)?.unwrap_or(plan));
@@ -1077,6 +1114,32 @@ fn rewrite(plan: Plan, eager: bool) -> Result<Plan> {
         return Ok(join(j)?.unwrap_or(plan));
     }
     Ok(plan)
+}
+
+/// Rows that are kept if a test together with their group's totals says so. There is one group for each row at most, so
+/// this can put the totals beside the rows and test them after that: gives that join, the test, and the columns to keep.
+fn beside_group(j: &HashJoinExec) -> Result<Option<(Plan, Phys, Vec<usize>)>> {
+    let (JoinType::LeftSemi, [(_, key)], Some(f)) = (j.join_type(), j.on(), j.filter()) else { return Ok(None) };
+    let (mut groups, mut key) = (j.right(), column(key));
+    while let Some(p) = down::<ProjectionExec>(groups) {
+        (groups, key) = (p.input(), key.and_then(|i| column(&p.expr()[i].expr)));
+    }
+    let single = |a: &AggregateExec| a.group_expr().is_single() && a.group_expr().expr().len() == 1;
+    let last = |a: &AggregateExec| *a.mode() != AggregateMode::Partial && *a.mode() != AggregateMode::PartialReduce;
+    if key != Some(0) || !down::<AggregateExec>(groups).is_some_and(|a| single(a) && last(a)) {
+        return Ok(None);
+    }
+    let split = j.left().schema().fields().len();
+    let test = f.expression().clone().transform(|e| {
+        let Some(at) = column(&e).map(|i| &f.column_indices()[i]) else { return Ok(Transformed::no(e)) };
+        let i = if at.side == JoinSide::Left { at.index } else { split + at.index };
+        Ok(Transformed::yes(Arc::new(Column::new(f.schema().field(column(&e).unwrap()).name(), i)) as Phys))
+    })?;
+    let (left, right, on) = (j.left().clone(), j.right().clone(), j.on().to_vec());
+    let (mode, nulls) = (*j.partition_mode(), j.null_equality());
+    let all = HashJoinExec::try_new(left, right, on, None, &JoinType::Inner, None, mode, nulls, false)?;
+    let out = j.projection.as_ref().map_or_else(|| (0..split).collect(), |p| p.to_vec());
+    Ok(Some((Arc::new(all), test.data, out)))
 }
 
 pub fn with_children(plan: Plan, children: Vec<Plan>) -> Result<Plan> {
@@ -1094,7 +1157,7 @@ pub fn row_count(p: &Plan) -> Result<Option<usize>> {
 
 /// With few outer rows, an ordinary join skips most of the inner ones by their keys. That takes a filter or a limit:
 /// a small table, or the distinct values of a large one, usually has every key.
-fn few_outer_rows(outer: &Plan, inner: &Plan, eager: bool) -> Result<bool> {
+fn few_outer_rows(outer: &Plan, inner: &Plan, how: &UseGroupExec) -> Result<bool> {
     fn selects(p: &Plan) -> bool {
         p.fetch().is_some()
             || down::<FilterExec>(p).is_some()
@@ -1104,7 +1167,7 @@ fn few_outer_rows(outer: &Plan, inner: &Plan, eager: bool) -> Result<bool> {
     if !selects(outer) {
         return Ok(false);
     }
-    if eager || reads_wanted(outer) {
+    if how.eager || reads_wanted(outer) {
         return Ok(true);
     }
     let mut inner = inner;
@@ -1112,6 +1175,12 @@ fn few_outer_rows(outer: &Plan, inner: &Plan, eager: bool) -> Result<bool> {
         down::<ProjectionExec>(inner).map(|p| p.input()).or_else(|| down::<AggregateExec>(inner).map(|a| a.input()))
     {
         inner = next;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let (Some(o), Some(i)) = (super::odds::rows(outer, &*how.files), super::odds::rows(inner, &*how.files))
+        && o * 20.0 < i
+    {
+        return Ok(true);
     }
     // A database can look rows up by key, and sending the others is slow.
     Ok(down::<RemoteExec>(inner).is_some()
@@ -1301,6 +1370,101 @@ fn two_rounds(g: &GroupExec, eager: bool) -> Result<Option<Plan>> {
     let second = What { key, round: Round::Second, ..g.what.clone() };
     let new = GroupExec::new(g.outer.clone(), Arc::new(followed), second, g.full.clone(), g.projection.clone())?;
     Ok(Some(Arc::new(new)))
+}
+
+/// Makes groups only once when different parts of a query want totals of the same ones.
+fn share_groups(plan: Plan) -> Result<Plan> {
+    fn find(p: &Plan, all: &mut HashMap<String, Vec<Plan>>) {
+        if let Some(g) = down::<GroupExec>(p).filter(|g| g.outer.is_none() && g.projection.is_none())
+            && g.what.is_plain()
+            && g.what.round == Round::Only
+            && !g.what.aggs.is_empty()
+            && same::as_often(&g.rows)
+        {
+            let name = format!("{} by {}", same::rows(&g.rows), same::value(&g.what.key, &g.rows));
+            all.entry(name).or_default().push(p.clone());
+        }
+        p.children().into_iter().for_each(|c| find(c, all));
+    }
+    let mut all = HashMap::new();
+    find(&plan, &mut all);
+    let mut new: Vec<(Plan, Plan)> = vec![];
+    for group in all.into_values().filter(|g| g.len() > 1) {
+        new.extend(shared(&group)?.unwrap_or_default());
+    }
+    if new.is_empty() {
+        return Ok(plan);
+    }
+    let to = |p: Plan| {
+        Ok(match new.iter().find(|n| Arc::ptr_eq(&n.0, &p)) {
+            Some((_, new)) => Transformed::new(new.clone(), true, TreeNodeRecursion::Jump),
+            None => Transformed::no(p),
+        })
+    };
+    Ok(plan.transform_down(to)?.data)
+}
+
+/// Each of these steps, and what to put in its place so that they share their groups.
+fn shared(steps: &[Plan]) -> Result<Option<Vec<(Plan, Plan)>>> {
+    let steps: Vec<(&Plan, &GroupExec)> = steps.iter().map(|p| (p, down::<GroupExec>(p).unwrap())).collect();
+    // One that reads more columns can stand in for one that reads fewer.
+    let first = steps.iter().map(|s| s.1).max_by_key(|g| g.rows.schema().fields().len()).unwrap();
+    let here = first.rows.schema();
+    let col = |i: usize| Arc::new(Column::new(here.field(i).name(), i)) as Phys;
+    let names: Vec<String> = (0..here.fields().len()).map(|i| same::value(&col(i), &first.rows)).collect();
+    let (mut aggs, mut known, mut fields) = (vec![], vec![], vec![first.what.schema.fields()[0].clone()]);
+    let mut places = vec![];
+    for (_, g) in &steps {
+        let mut at = vec![0];
+        for (i, a) in g.what.aggs.iter().enumerate() {
+            // The same total over the columns of the first step's rows.
+            let mut missing = false;
+            let to = |e: Phys| {
+                if column(&e).is_none() {
+                    return Ok(Transformed::no(e));
+                }
+                let name = same::value(&e, &g.rows);
+                let Some(i) = names.iter().position(|n| *n == name) else {
+                    missing = true;
+                    return Ok(Transformed::no(e));
+                };
+                Ok(Transformed::yes(col(i)))
+            };
+            let mut to = to;
+            let args =
+                a.expressions().into_iter().map(|e| Ok(e.transform(&mut to)?.data)).collect::<Result<Vec<_>>>()?;
+            if missing {
+                return Ok(None);
+            }
+            let name = format!("{} {args:?} {}", a.fun().name(), a.field());
+            let j = known.iter().position(|k| *k == name).unwrap_or(known.len());
+            if j == known.len() {
+                let Some(a) = a.with_new_expressions(args, vec![]) else { return Ok(None) };
+                aggs.push(Arc::new(a));
+                fields.push(Arc::new(g.what.schema.field(i + 1).clone().with_name(format!("#{j}"))));
+                known.push(name);
+            }
+            at.push(j + 1);
+        }
+        places.push(at);
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let field = |i: usize| Arc::new(Column::new(schema.field(i).name(), i)) as Phys;
+    let out = (0..schema.fields().len()).map(field).collect();
+    let what = What { aggs, schema: schema.clone(), out, ..first.what.clone() };
+    let groups = GroupExec::new(None, first.rows.clone(), what, schema.clone(), None)?;
+    let groups = GroupExec { shared: true, ..groups };
+    let mut new = vec![];
+    for ((old, g), at) in steps.iter().zip(places) {
+        let mut exprs = vec![];
+        for (e, f) in g.what.out.iter().zip(g.full.fields()) {
+            let to = |e: Phys| Ok(column(&e).map_or(Transformed::no(e), |i| Transformed::yes(field(at[i]))));
+            exprs.push(ProjectionExpr { expr: e.clone().transform(to)?.data, alias: f.name().clone() });
+        }
+        let groups = groups.with(None, first.rows.clone(), schema.clone())?;
+        new.push(((*old).clone(), Arc::new(ProjectionExec::try_new(exprs, Arc::new(groups))?) as Plan));
+    }
+    Ok(Some(new))
 }
 
 /// Treats a table as groups of one row, when column `c` is its key.
