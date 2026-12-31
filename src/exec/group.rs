@@ -1803,7 +1803,7 @@ fn shared(steps: &[Plan], all: Vec<Plan>) -> Result<Vec<(Plan, Plan)>> {
             if missing {
                 return Ok(None);
             }
-            let name = format!("{} {args:?} {}", a.fun().name(), a.field());
+            let name = (a.fun().clone(), args.clone(), a.field());
             let Some(a) = a.with_new_expressions(args, vec![]) else { return Ok(None) };
             new.push((name, Arc::new(a), field.clone()));
         }

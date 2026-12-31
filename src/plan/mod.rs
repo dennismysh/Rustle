@@ -21,7 +21,9 @@ use crate::syntax::ast::{Agg, Lit, Op, SetOp};
 use datafusion::arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, JoinType, NullEquality, NullHandling, ScalarValue, ToDFSchema, UnnestOptions};
+use datafusion::common::{
+    Column, Dependency, JoinType, NullEquality, NullHandling, ScalarValue, ToDFSchema, UnnestOptions,
+};
 use datafusion::functions::expr_fn as sf;
 use datafusion::functions_aggregate::expr_fn as af;
 use datafusion::functions_window::expr_fn as wf;
@@ -32,6 +34,51 @@ use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::Arc;
 use value::*;
+
+/// The different rows of these columns. DataFusion's `Distinct` becomes the same groups later on, but until then
+/// [`independent`] couldn't see what they decide.
+fn one_of_each(plan: LogicalPlan, cols: Vec<Expr>) -> datafusion::error::Result<LogicalPlanBuilder> {
+    let cols = independent(&plan, cols);
+    let rows = LogicalPlanBuilder::from(plan).project(cols)?;
+    let schema = rows.schema();
+    let unique = schema.functional_dependencies().iter().any(|d| {
+        d.mode == Dependency::Single
+            && d.is_valid_across_nulls(schema)
+            && d.source_indices.len() == schema.fields().len()
+    });
+    let all = schema.columns();
+    if unique { Ok(rows) } else { rows.aggregate(all.into_iter().map(Expr::Column), Vec::<Expr>::new()) }
+}
+
+/// Columns to group by. DataFusion remembers what a grouped column decides about the other ones, also after a join
+/// where its values repeat. Grouping by it and by a column that it doesn't decide makes DataFusion take the first one as
+/// unique in the result (`aggregate_functional_dependencies`), and leave out later steps that merge its equal values.
+/// Such a column is hidden from it here.
+fn independent(plan: &LogicalPlan, mut cols: Vec<Expr>) -> Vec<Expr> {
+    let known = plan.schema().functional_dependencies();
+    if known.is_empty() {
+        return cols;
+    }
+    let place = |e: &Expr| match e.clone().unalias() {
+        Expr::Column(c) => plan.schema().maybe_index_of_column(&c),
+        _ => None,
+    };
+    let mut places: Vec<Option<usize>> = cols.iter().map(place).collect();
+    for d in known.iter() {
+        let whole = d.source_indices.iter().all(|i| places.contains(&Some(*i)));
+        if !whole || places.iter().all(|p| p.is_some_and(|p| d.target_indices.contains(&p))) {
+            continue;
+        }
+        for (e, p) in cols.iter_mut().zip(&mut places) {
+            if p.is_some_and(|p| d.source_indices.contains(&p)) {
+                let name = e.schema_name().to_string();
+                *e = f::same(e.clone().unalias()).alias(name);
+                *p = None;
+            }
+        }
+    }
+    cols
+}
 
 /// What a table looks like once its file has been opened: one column per stored field.
 #[derive(Clone)]
@@ -171,7 +218,7 @@ fn covers(plan: &LogicalPlan, rows: &LogicalPlan) -> bool {
     plan == rows
         || match plan {
             LogicalPlan::Projection(p) => covers(&p.input, rows),
-            LogicalPlan::Distinct(d) => covers(d.input(), rows),
+            LogicalPlan::Aggregate(a) if a.aggr_expr.is_empty() => covers(&a.input, rows),
             LogicalPlan::Join(j) => j.join_type == JoinType::Left && covers(&j.left, rows),
             _ => false,
         }
@@ -1441,7 +1488,7 @@ impl Planner<'_> {
         }
         let top = self.top();
         top.rel = Rel {
-            plan: LogicalPlanBuilder::from(rel.plan).project(group)?.distinct()?.build()?,
+            plan: one_of_each(rel.plan, group)?.build()?,
             row: row.map(&mut |e| rename(e, &names)),
             link: rel.link.iter().map(|e| names[e].clone()).collect(),
             ident,
@@ -1469,8 +1516,7 @@ impl Planner<'_> {
         let x = |i: usize| a[i].e.clone();
         let (e, dt) = match func {
             Func::Month | Func::Year => {
-                let part = if *func == Func::Month { "month" } else { "year" };
-                (cast(sf::date_trunc(lit(part), x(0)), DataType::Date32), DataType::Date32)
+                (f::first_day(cast(x(0), DataType::Date32), *func == Func::Year), DataType::Date32)
             }
             Func::Date => (cast(x(0), DataType::Date32), DataType::Date32),
             Func::Text => (cast(x(0), DataType::Utf8), DataType::Utf8),
@@ -1568,7 +1614,6 @@ impl Planner<'_> {
         }
         let n = self.fresh();
         let keys: Vec<Expr> = rel.link.clone();
-        let mut b = LogicalPlanBuilder::from(rel.plan);
         let mut cols = vec![];
         let mut link = vec![];
         let mut names = vec![];
@@ -1581,7 +1626,12 @@ impl Planner<'_> {
                 a.alias(x)
             })
             .collect();
-        b = if aggs.is_empty() { b.project(dedup(&keys))?.distinct()? } else { b.aggregate(dedup(&keys), aggs)? };
+        let b = if aggs.is_empty() {
+            one_of_each(rel.plan, dedup(&keys))?
+        } else {
+            let by = independent(&rel.plan, dedup(&keys));
+            LogicalPlanBuilder::from(rel.plan).aggregate(by, aggs)?
+        };
         for k in &keys {
             let x = self.fresh();
             cols.push(k.clone().alias(&x));
@@ -1635,11 +1685,10 @@ impl Planner<'_> {
             }
         }
         cols.extend(totals.iter().map(|a| col(&a.schema_name().to_string())));
-        let b = LogicalPlanBuilder::from(input.clone());
         let b = if totals.is_empty() {
-            b.project(dedup(&by))?.distinct()?
+            one_of_each(input.clone(), dedup(&by))?
         } else {
-            b.aggregate(dedup(&by), totals.clone())?
+            LogicalPlanBuilder::from(input.clone()).aggregate(independent(&input, dedup(&by)), totals.clone())?
         };
         let node = b.project(cols)?.build()?;
         let Some(plan) = graft(&self.frames.last().unwrap().rel.plan, &g.node, &node, true)? else { return Ok(None) };
@@ -2250,15 +2299,19 @@ impl Planner<'_> {
             Core::Lag(src, n) => {
                 let (mut rel, out) = self.coll(src)?;
                 let order = sort_exprs(rel.order.as_ref().unwrap());
+                let read: Vec<Expr> = rel.row.leaves().into_iter().filter(has_columns).collect();
+                let read = dedup(&read);
+                // DataFusion works out what several windows in a row have in common below all of them, also when it needs
+                // a column that one of them makes. So windows here only read plain columns.
+                let mut plain = self.extend(&mut rel.plan, &read)?;
+                plain.push(lit(true));
                 let mut prev: HashMap<Expr, Expr> = HashMap::new();
                 let mut windows = vec![];
-                for e in rel.row.leaves().into_iter().chain([lit(true)]) {
-                    if (has_columns(&e) || yes(&e)) && !prev.contains_key(&e) {
-                        let name = self.fresh();
-                        let w = wf::lag(e.clone(), Some(1), None).partition_by(rel.link.clone());
-                        windows.push(w.order_by(order.clone()).build()?.alias(&name));
-                        prev.insert(e, col(&name));
-                    }
+                for (e, c) in read.into_iter().chain([lit(true)]).zip(plain) {
+                    let name = self.fresh();
+                    let w = wf::lag(c, Some(1), None).partition_by(rel.link.clone());
+                    windows.push(w.order_by(order.clone()).build()?.alias(&name));
+                    prev.insert(e, col(&name));
                 }
                 rel.plan = LogicalPlanBuilder::from(rel.plan).window(windows)?.build()?;
                 let there = prev.remove(&lit(true)).unwrap().is_not_null();
@@ -2316,8 +2369,11 @@ impl Planner<'_> {
         let n_links = rel.link.len();
         rel.link = by;
         let rows = Val::Nested(Nested { rel: Rc::new(rel), out: links.clone() });
-        let plan = LogicalPlanBuilder::from(groups.plan);
-        let plan = if links.is_empty() { plan } else { plan.project(dedup(&links))?.distinct()? };
+        let plan = if links.is_empty() {
+            LogicalPlanBuilder::from(groups.plan)
+        } else {
+            one_of_each(groups.plan, dedup(&links))?
+        };
         let fields = vec![
             Field { name: n.to_string(), val: groups.row, virt: false },
             Field { name: "rows".into(), val: rows, virt: false },
@@ -2498,7 +2554,13 @@ impl Planner<'_> {
             return unsupported("a `scan` over anything but numbers");
         }
         let (w, first) = (self.wide(&s), to_decimal(&start));
-        let rel = self.top().rel.clone();
+        let mut rel = self.top().rel.clone();
+        // Windows only read plain columns, as for `lag`.
+        let mut read = vec![w.e.clone()];
+        if s.risky {
+            read.push(when(s.e.clone().is_null(), lit(1i64)).otherwise(lit(0i64))?);
+        }
+        let read = self.extend(&mut rel.plan, &read)?;
         let order = sort_exprs(rel.order.as_ref().unwrap());
         let running = |e: Expr| -> R<Expr> {
             let frame = WindowFrame::new_bounds(
@@ -2511,9 +2573,9 @@ impl Planner<'_> {
             Ok(e.window_frame(frame).build()?)
         };
         let (total, lost) = (self.fresh(), self.fresh());
-        let mut windows = vec![running(w.e.clone())?.alias(&total)];
-        if s.risky {
-            windows.push(running(when(s.e.clone().is_null(), lit(1i64)).otherwise(lit(0i64))?)?.alias(&lost));
+        let mut windows = vec![running(read[0].clone())?.alias(&total)];
+        if let Some(e) = read.get(1) {
+            windows.push(running(e.clone())?.alias(&lost));
         }
         let plan = LogicalPlanBuilder::from(rel.plan).window(windows)?.build()?;
         // Both parts have room to spare, so only the last step can overflow.
