@@ -1891,6 +1891,14 @@ pub fn only_key(what: &What) -> Result<What> {
     Ok(What { key: what.key.clone(), aggs: vec![], round: what.round, schema, out: vec![] })
 }
 
+/// Only the distinct values of a column.
+#[cfg(not(target_family = "wasm"))]
+pub fn keys(rows: &SchemaRef, c: usize) -> Result<What> {
+    let key = Arc::new(Column::new(rows.field(c).name(), c));
+    let schema = Arc::new(rows.project(&[c])?);
+    Ok(What { key, aggs: vec![], round: Round::Only, schema, out: vec![] })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

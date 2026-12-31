@@ -78,6 +78,22 @@ pub struct Rel {
     pub asked: usize,
     /// References already followed, so each is joined once.
     pub followed: HashMap<(String, Expr), Val>,
+    /// What rows were joined by, which is the same on both sides.
+    pub equal: Vec<(Expr, Expr)>,
+}
+
+impl Rel {
+    /// Whether no two rows can be the same in all of these columns.
+    pub fn is_told_apart(&self, by: &[Expr]) -> bool {
+        let mut known = by.to_vec();
+        loop {
+            let new = self.equal.iter().flat_map(|(a, b)| [(a, b), (b, a)]);
+            let new = new.filter(|(a, b)| known.contains(a) && !known.contains(b)).map(|x| x.1.clone()).next();
+            let Some(e) = new else { break };
+            known.push(e);
+        }
+        self.ident.iter().all(|k| known.contains(k))
+    }
 }
 
 impl Scalar {

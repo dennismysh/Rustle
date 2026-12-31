@@ -341,6 +341,7 @@ impl<'a> Planner<'a> {
                 order: None,
                 asked: 0,
                 followed: HashMap::new(),
+                equal: vec![],
             },
             vec![],
         );
@@ -898,6 +899,10 @@ impl Planner<'_> {
             cols.push(lit(true).alias(self.fresh()));
         }
         let go = |v: &[Expr]| v.iter().map(|e| rename(e, &names)).collect();
+        // Columns that weren't copied would be those of the other rows.
+        let copied = |e: &Expr| e.column_refs().iter().all(|c| names.contains_key(&Expr::Column((*c).clone())));
+        let equal = r.equal.iter().filter(|(a, b)| copied(a) && copied(b));
+        let equal = equal.map(|(a, b)| (rename(a, &names), rename(b, &names))).collect();
         Ok(Rel {
             plan: LogicalPlanBuilder::from(r.plan.clone()).project(cols)?.build()?,
             row: r.row.map(&mut |e| rename(e, &names)),
@@ -906,6 +911,7 @@ impl Planner<'_> {
             asked: r.asked,
             order: r.order.as_ref().map(|o| o.iter().map(|(e, d)| (rename(e, &names), *d)).collect()),
             followed: HashMap::new(),
+            equal,
         })
     }
 
@@ -950,6 +956,7 @@ impl Planner<'_> {
             order: None,
             asked: 0,
             followed: HashMap::new(),
+            equal: vec![],
         })
     }
 
@@ -1412,6 +1419,7 @@ impl Planner<'_> {
             order: None,
             asked: 0,
             followed: HashMap::new(),
+            equal: vec![],
         };
         top.imports.clear();
         Ok(())
@@ -1467,7 +1475,7 @@ impl Planner<'_> {
         (rel.order, rel.asked) = (None, 0);
         let mut seen = vec![];
         rel.row.visible(&mut seen);
-        if !rel.ident.iter().all(|k| seen.contains(k)) {
+        if !rel.is_told_apart(&seen) {
             self.distinct()?;
         }
         Ok(self.pop())
@@ -2154,7 +2162,8 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// Stages that turn a collection into a collection.
+    /// Stages that turn a collection into a collection. Nested queries come through here once for each level, so the
+    /// longer ones have functions of their own, which keeps this one from taking much of the stack.
     fn stage(&mut self, c: &Core) -> R<(Rel, Vec<Expr>)> {
         match c {
             Core::Where(src, slot, p) => {
@@ -2181,7 +2190,7 @@ impl Planner<'_> {
                 let rel = &mut self.top().rel;
                 rel.row = row;
                 // A list keeps equal rows. A set merges them, unless the key shows there are none.
-                if rel.order.is_none() && !rel.ident.iter().all(|k| seen.contains(k)) {
+                if rel.order.is_none() && !rel.is_told_apart(&seen) {
                     self.distinct()?;
                 }
                 Ok(self.pop())
@@ -2190,175 +2199,10 @@ impl Planner<'_> {
                 let from = self.coll(src)?;
                 self.unlisted(from)
             }
-            Core::Group(src, slot, k, n) => {
-                let from = self.coll(src)?;
-                self.enter(from, *slot);
-                let k = self.ev(k)?;
-                let mut cols = vec![];
-                let k = self.store(&k, lit(true), &mut cols)?;
-                let (mut rel, out) = self.pop();
-                let stored = self.extend(&mut rel.plan, &cols)?;
-                let names: HashMap<Expr, Expr> = cols.into_iter().zip(stored.iter().cloned()).collect();
-                let k = k.map(&mut |e| rename(e, &names));
-                // One row per key, which finds its rows again by link and key.
-                let mut by = rel.link.clone();
-                by.extend(stored);
-                rel.order = None;
-                let rows_of = rel.plan.clone();
-                let groups = self.copy(&Rel { row: k, link: by.clone(), ident: vec![], ..rel.clone() })?;
-                let links = groups.link.clone();
-                let n_links = rel.link.len();
-                rel.link = by;
-                let rows = Val::Nested(Nested { rel: Rc::new(rel), out: links.clone() });
-                let plan = LogicalPlanBuilder::from(groups.plan);
-                let plan = if links.is_empty() { plan } else { plan.project(dedup(&links))?.distinct()? };
-                let fields = vec![
-                    Field { name: n.clone(), val: groups.row, virt: false },
-                    Field { name: "rows".into(), val: rows, virt: false },
-                ];
-                let (link, ident) = links.split_at(n_links);
-                let plan = plan.build()?;
-                self.groups.push(Groups { keys: links.clone(), rows: rows_of, node: plan.clone(), totals: None });
-                let rel = Rel {
-                    plan,
-                    row: Val::Rec(fields),
-                    link: link.to_vec(),
-                    ident: ident.to_vec(),
-                    order: None,
-                    asked: 0,
-                    followed: HashMap::new(),
-                };
-                Ok((rel, out))
-            }
-            Core::Flatten(src, slot, e, n, opt) => {
-                let from = self.coll(src)?;
-                self.enter(from, *slot);
-                if *opt {
-                    let Val::Opt(is, val) = self.ev(e)? else { return not_scalar() };
-                    let rel = &mut self.top().rel;
-                    rel.plan = LogicalPlanBuilder::from(rel.plan.clone()).filter(is)?.build()?;
-                    let Val::Rec(fs) = &mut rel.row else { return not_scalar() };
-                    fs.push(Field { name: n.clone(), val: *val, virt: false });
-                    return Ok(self.pop());
-                }
-                if let Some((e, of)) = self.list(e)? {
-                    // No need to look up the row again, as `coll` would.
-                    let (mut rel, out) = self.pop();
-                    let (plan, val, place) = self.unfold(rel.plan, e, &of)?;
-                    rel.plan = plan;
-                    rel.ident.push(place);
-                    let Val::Rec(fs) = &mut rel.row else { return not_scalar() };
-                    fs.push(Field { name: n.clone(), val, virt: false });
-                    return Ok((rel, out));
-                }
-                let (inner, on) = self.coll(e)?;
-                let (mut rel, out) = self.pop();
-                rel.plan = self.join(rel.plan, inner.plan, JoinType::Inner, &on, &inner.link)?;
-                for k in inner.ident {
-                    // A linking column equals the outer value it was matched with.
-                    let k = inner.link.iter().position(|l| *l == k).map_or(k, |i| on[i].clone());
-                    if !rel.ident.contains(&k) {
-                        rel.ident.push(k);
-                    }
-                }
-                let Val::Rec(fs) = &mut rel.row else { return not_scalar() };
-                fs.push(Field { name: n.clone(), val: inner.row, virt: false });
-                Ok((rel, out))
-            }
-            Core::Set(op, a, b) => {
-                let mut sides = vec![];
-                let (mut a, mut b) = (self.coll(a)?, self.coll(b)?);
-                a.0.row.fill(&b.0.row);
-                b.0.row.fill(&a.0.row);
-                for (rel, out) in [a, b] {
-                    self.push(rel, out);
-                    if self.frames.len() > 2 {
-                        // Both sides have to name the enclosing row the same way.
-                        self.correlate(&[])?;
-                    }
-                    self.distinct()?;
-                    sides.push(self.pop());
-                }
-                let (b, _) = sides.pop().unwrap();
-                let (mut a, out) = sides.pop().unwrap();
-                let columns = |r: &Rel| -> Vec<Expr> {
-                    let mut cols = vec![];
-                    r.row.visible_columns(&mut cols);
-                    r.link.iter().cloned().chain(cols).collect()
-                };
-                let (l, r) = (columns(&a), columns(&b));
-                if l.len() != r.len() || a.row.has_arrays() {
-                    return unsupported("set operations on rows that hold other sets");
-                }
-                let how = match op {
-                    SetOp::Union => {
-                        let (mut left, mut right) = (vec![], vec![]);
-                        let mut names = vec![];
-                        for (x, y) in l.iter().zip(&r) {
-                            let n = self.fresh();
-                            let dt = common(&x.get_type(a.plan.schema())?, &y.get_type(b.plan.schema())?)?;
-                            left.push(cast(x.clone(), dt.clone()).alias(&n));
-                            right.push(cast(y.clone(), dt).alias(&n));
-                            names.push(col(&n));
-                        }
-                        let right = LogicalPlanBuilder::from(b.plan).project(right)?.build()?;
-                        a.plan = LogicalPlanBuilder::from(a.plan).project(left)?.union_distinct(right)?.build()?;
-                        // By place: two fields can be one column on the left and still differ on the right.
-                        a.ident = names.split_off(a.link.len());
-                        a.link = names;
-                        let whole = l[a.link.len()..].iter().cloned().zip(a.ident.iter().cloned()).collect();
-                        a.row = a.row.renamed(&mut a.ident.iter().cloned(), &whole);
-                        a.row.retype(&a.plan)?;
-                        return Ok((a, out));
-                    }
-                    SetOp::Minus => JoinType::LeftAnti,
-                    SetOp::Intersect => JoinType::LeftSemi,
-                };
-                a.plan = self.join(a.plan, b.plan, how, &l, &r)?;
-                Ok((a, out))
-            }
-            Core::Sort(src, slot, keys) => {
-                let from = self.coll(src)?;
-                self.enter(from, *slot);
-                let mut order: Vec<(Expr, bool)> = vec![];
-                for (k, desc) in keys {
-                    let v = self.ev(k)?;
-                    self.order_by(&v, lit(true), *desc, &mut order)?;
-                }
-                let asked = order.iter().filter(|x| has_columns(&x.0)).count();
-                // Ties go to the row's plain fields by name, until the key has settled them. Comparing nested
-                // sets would mean computing them, so they come last, by way of `ident`.
-                let rel = self.top().rel.clone();
-                let settled = |o: &[(Expr, bool)]| rel.ident.iter().all(|k| o.iter().any(|x| x.0 == *k));
-                if let Val::Rec(fs) = &rel.row {
-                    let mut fs: Vec<&Field> = fs.iter().filter(|x| !x.virt).collect();
-                    fs.sort_by(|a, b| a.name.cmp(&b.name));
-                    for x in fs {
-                        if settled(&order) {
-                            break;
-                        }
-                        if matches!(x.val, Val::Nested(_) | Val::Array(_)) {
-                            continue;
-                        }
-                        self.order_by(&x.val, lit(true), false, &mut order)?;
-                    }
-                }
-                for k in &rel.ident {
-                    if !order.iter().any(|x| x.0 == *k) {
-                        order.push((k.clone(), false));
-                    }
-                }
-                order.retain(|x| has_columns(&x.0));
-                if order.is_empty() {
-                    order.push((lit(1i64), false));
-                }
-                let (exprs, desc): (Vec<Expr>, Vec<bool>) = order.into_iter().unzip();
-                let (mut rel, out) = self.pop();
-                let exprs = self.extend(&mut rel.plan, &exprs)?;
-                rel.order = Some(exprs.into_iter().zip(desc).collect());
-                rel.asked = asked;
-                Ok((rel, out))
-            }
+            Core::Group(src, slot, k, n) => self.grouped(src, slot, k, n),
+            Core::Flatten(src, slot, e, n, opt) => self.flattened(src, slot, e, n, opt),
+            Core::Set(op, a, b) => self.combined(op, a, b),
+            Core::Sort(src, slot, keys) => self.sorted(src, slot, keys),
             Core::Take(src, n) => {
                 let n = self.constant(n, "take")?;
                 let (mut rel, out) = self.coll(src)?;
@@ -2394,60 +2238,7 @@ impl Planner<'_> {
                 fs.push(Field { name: n.clone(), val: Val::Opt(there, before.into()), virt: false });
                 Ok((rel, out))
             }
-            Core::Scan(src, slot, acc, n, start, step) => {
-                let from = self.coll(src)?;
-                self.enter(from, *slot);
-                let start = self.scalar(start)?;
-                let me = |c: &Core| matches!(c, Core::Var(s) if s == acc);
-                let add = match step.as_ref() {
-                    Core::Bin(Op::Add, a, b) if me(a) && !mentions(b, *acc) => b,
-                    Core::Bin(Op::Add, a, b) if me(b) && !mentions(a, *acc) => a,
-                    _ => return unsupported("a `scan` that does more than add to its running value"),
-                };
-                let s = self.scalar(add)?;
-                if !matches!(s.dt, DataType::Int64 | DataType::Decimal128(..)) {
-                    return unsupported("a `scan` over anything but numbers");
-                }
-                let (w, first) = (self.wide(&s), to_decimal(&start));
-                let rel = self.top().rel.clone();
-                let order = sort_exprs(rel.order.as_ref().unwrap());
-                let running = |e: Expr| -> R<Expr> {
-                    let frame = WindowFrame::new_bounds(
-                        WindowFrameUnits::Rows,
-                        WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
-                        WindowFrameBound::CurrentRow,
-                    );
-                    let sum = expr::WindowFunction::new(datafusion::functions_aggregate::sum::sum_udaf(), vec![e]);
-                    let e = Expr::from(sum).partition_by(rel.link.clone()).order_by(order.clone());
-                    Ok(e.window_frame(frame).build()?)
-                };
-                let (total, lost) = (self.fresh(), self.fresh());
-                let mut windows = vec![running(w.e.clone())?.alias(&total)];
-                if s.risky {
-                    windows.push(running(when(s.e.clone().is_null(), lit(1i64)).otherwise(lit(0i64))?)?.alias(&lost));
-                }
-                let plan = LogicalPlanBuilder::from(rel.plan).window(windows)?.build()?;
-                // Both parts have room to spare, so only the last step can overflow.
-                let (_, s1) = digits(&first.dt).unwrap();
-                let s2 = digits(&to_decimal(&s).dt).unwrap().1;
-                let big = DataType::Decimal256(76, s1.max(s2));
-                let sum = cast(col(&total), big.clone()) + cast(first.e, big);
-                let dt = if start.dt == DataType::Int64 && s.dt == DataType::Int64 {
-                    DataType::Int64
-                } else {
-                    DataType::Decimal128(38, s1.max(s2))
-                };
-                let mut e = try_cast(sum, dt.clone());
-                if s.risky {
-                    e = when(col(&lost).eq(lit(0i64)), e).end()?;
-                }
-                let val = Scalar { e, dt, tag: s.tag, risky: true }.into();
-                let top = self.top();
-                top.rel.plan = plan;
-                let Val::Rec(fs) = &mut top.rel.row else { return not_scalar() };
-                fs.push(Field { name: n.clone(), val, virt: false });
-                Ok(self.pop())
-            }
+            Core::Scan(src, slot, acc, n, start, step) => self.carried(src, slot, acc, n, start, step),
             Core::Expand(x) => self.expand(x),
             Core::Parts(..) | Core::Every(..) => {
                 let (e, of) = self.list(c)?.unwrap();
@@ -2461,6 +2252,7 @@ impl Planner<'_> {
                     order: None,
                     asked: 0,
                     followed: HashMap::new(),
+                    equal: vec![],
                 };
                 let own = self.copy(&own)?;
                 let Val::S(s) = own.row else { return not_scalar() };
@@ -2472,6 +2264,250 @@ impl Planner<'_> {
                 Ok((self.copy(&n.rel)?, n.out))
             }
         }
+    }
+
+    /// Rows that are the same in `k`, as a set in each group.
+    fn grouped(&mut self, src: &Core, slot: &Slot, k: &Core, n: &str) -> R<(Rel, Vec<Expr>)> {
+        let from = self.coll(src)?;
+        self.enter(from, *slot);
+        let k = self.ev(k)?;
+        let mut cols = vec![];
+        let k = self.store(&k, lit(true), &mut cols)?;
+        let (mut rel, out) = self.pop();
+        let stored = self.extend(&mut rel.plan, &cols)?;
+        let names: HashMap<Expr, Expr> = cols.into_iter().zip(stored.iter().cloned()).collect();
+        let k = k.map(&mut |e| rename(e, &names));
+        // One row per key, which finds its rows again by link and key.
+        let mut by = rel.link.clone();
+        by.extend(stored);
+        rel.order = None;
+        let rows_of = rel.plan.clone();
+        let groups = self.copy(&Rel { row: k, link: by.clone(), ident: vec![], ..rel.clone() })?;
+        let links = groups.link.clone();
+        let n_links = rel.link.len();
+        rel.link = by;
+        let rows = Val::Nested(Nested { rel: Rc::new(rel), out: links.clone() });
+        let plan = LogicalPlanBuilder::from(groups.plan);
+        let plan = if links.is_empty() { plan } else { plan.project(dedup(&links))?.distinct()? };
+        let fields = vec![
+            Field { name: n.to_string(), val: groups.row, virt: false },
+            Field { name: "rows".into(), val: rows, virt: false },
+        ];
+        let (link, ident) = links.split_at(n_links);
+        let plan = plan.build()?;
+        self.groups.push(Groups { keys: links.clone(), rows: rows_of, node: plan.clone(), totals: None });
+        let rel = Rel {
+            plan,
+            row: Val::Rec(fields),
+            link: link.to_vec(),
+            ident: ident.to_vec(),
+            order: None,
+            asked: 0,
+            followed: HashMap::new(),
+            equal: vec![],
+        };
+        Ok((rel, out))
+    }
+
+    /// Each row with each of the rows it has in `e`.
+    fn flattened(&mut self, src: &Core, slot: &Slot, e: &Core, n: &str, opt: &bool) -> R<(Rel, Vec<Expr>)> {
+        let from = self.coll(src)?;
+        self.enter(from, *slot);
+        if *opt {
+            let Val::Opt(is, val) = self.ev(e)? else { return not_scalar() };
+            let rel = &mut self.top().rel;
+            rel.plan = LogicalPlanBuilder::from(rel.plan.clone()).filter(is)?.build()?;
+            let Val::Rec(fs) = &mut rel.row else { return not_scalar() };
+            fs.push(Field { name: n.to_string(), val: *val, virt: false });
+            return Ok(self.pop());
+        }
+        if let Some((e, of)) = self.list(e)? {
+            // No need to look up the row again, as `coll` would.
+            let (mut rel, out) = self.pop();
+            let (plan, val, place) = self.unfold(rel.plan, e, &of)?;
+            rel.plan = plan;
+            rel.ident.push(place);
+            let Val::Rec(fs) = &mut rel.row else { return not_scalar() };
+            fs.push(Field { name: n.to_string(), val, virt: false });
+            return Ok((rel, out));
+        }
+        let (inner, on) = self.coll(e)?;
+        let (mut rel, out) = self.pop();
+        rel.plan = self.join(rel.plan, inner.plan, JoinType::Inner, &on, &inner.link)?;
+        rel.equal.extend(inner.equal);
+        rel.equal.extend(inner.link.iter().cloned().zip(on.iter().cloned()));
+        for k in inner.ident {
+            // A linking column equals the outer value it was matched with.
+            let k = inner.link.iter().position(|l| *l == k).map_or(k, |i| on[i].clone());
+            if !rel.ident.contains(&k) {
+                rel.ident.push(k);
+            }
+        }
+        let Val::Rec(fs) = &mut rel.row else { return not_scalar() };
+        fs.push(Field { name: n.to_string(), val: inner.row, virt: false });
+        Ok((rel, out))
+    }
+
+    /// Rows of two sets, by whether each has them.
+    fn combined(&mut self, op: &SetOp, a: &Core, b: &Core) -> R<(Rel, Vec<Expr>)> {
+        let mut sides = vec![];
+        let (mut a, mut b) = (self.coll(a)?, self.coll(b)?);
+        a.0.row.fill(&b.0.row);
+        b.0.row.fill(&a.0.row);
+        for (rel, out) in [a, b] {
+            self.push(rel, out);
+            if self.frames.len() > 2 {
+                // Both sides have to name the enclosing row the same way.
+                self.correlate(&[])?;
+            }
+            self.distinct()?;
+            sides.push(self.pop());
+        }
+        let (b, _) = sides.pop().unwrap();
+        let (mut a, out) = sides.pop().unwrap();
+        let columns = |r: &Rel| -> Vec<Expr> {
+            let mut cols = vec![];
+            r.row.visible_columns(&mut cols);
+            r.link.iter().cloned().chain(cols).collect()
+        };
+        let (l, r) = (columns(&a), columns(&b));
+        if l.len() != r.len() || a.row.has_arrays() {
+            return unsupported("set operations on rows that hold other sets");
+        }
+        let how = match op {
+            SetOp::Union => {
+                let (mut left, mut right) = (vec![], vec![]);
+                let mut names = vec![];
+                for (x, y) in l.iter().zip(&r) {
+                    let n = self.fresh();
+                    let dt = common(&x.get_type(a.plan.schema())?, &y.get_type(b.plan.schema())?)?;
+                    left.push(cast(x.clone(), dt.clone()).alias(&n));
+                    right.push(cast(y.clone(), dt).alias(&n));
+                    names.push(col(&n));
+                }
+                let right = LogicalPlanBuilder::from(b.plan).project(right)?.build()?;
+                a.plan = LogicalPlanBuilder::from(a.plan).project(left)?.union_distinct(right)?.build()?;
+                // By place: two fields can be one column on the left and still differ on the right.
+                a.ident = names.split_off(a.link.len());
+                a.link = names;
+                let whole = l[a.link.len()..].iter().cloned().zip(a.ident.iter().cloned()).collect();
+                a.row = a.row.renamed(&mut a.ident.iter().cloned(), &whole);
+                a.row.retype(&a.plan)?;
+                return Ok((a, out));
+            }
+            SetOp::Minus => JoinType::LeftAnti,
+            SetOp::Intersect => JoinType::LeftSemi,
+        };
+        a.plan = self.join(a.plan, b.plan, how, &l, &r)?;
+        Ok((a, out))
+    }
+
+    /// A set as a list.
+    fn sorted(&mut self, src: &Core, slot: &Slot, keys: &[(Core, bool)]) -> R<(Rel, Vec<Expr>)> {
+        let from = self.coll(src)?;
+        self.enter(from, *slot);
+        let mut order: Vec<(Expr, bool)> = vec![];
+        for (k, desc) in keys {
+            let v = self.ev(k)?;
+            self.order_by(&v, lit(true), *desc, &mut order)?;
+        }
+        let asked = order.iter().filter(|x| has_columns(&x.0)).count();
+        // Ties go to the row's plain fields by name, until the key has settled them. Comparing nested
+        // sets would mean computing them, so they come last, by way of `ident`.
+        let rel = self.top().rel.clone();
+        let settled = |o: &[(Expr, bool)]| rel.ident.iter().all(|k| o.iter().any(|x| x.0 == *k));
+        if let Val::Rec(fs) = &rel.row {
+            let mut fs: Vec<&Field> = fs.iter().filter(|x| !x.virt).collect();
+            fs.sort_by(|a, b| a.name.cmp(&b.name));
+            for x in fs {
+                if settled(&order) {
+                    break;
+                }
+                if matches!(x.val, Val::Nested(_) | Val::Array(_)) {
+                    continue;
+                }
+                self.order_by(&x.val, lit(true), false, &mut order)?;
+            }
+        }
+        for k in &rel.ident {
+            if !order.iter().any(|x| x.0 == *k) {
+                order.push((k.clone(), false));
+            }
+        }
+        order.retain(|x| has_columns(&x.0));
+        if order.is_empty() {
+            order.push((lit(1i64), false));
+        }
+        let (exprs, desc): (Vec<Expr>, Vec<bool>) = order.into_iter().unzip();
+        let (mut rel, out) = self.pop();
+        let exprs = self.extend(&mut rel.plan, &exprs)?;
+        rel.order = Some(exprs.into_iter().zip(desc).collect());
+        rel.asked = asked;
+        Ok((rel, out))
+    }
+
+    /// Rows with a value that is worked out from the row before.
+    fn carried(
+        &mut self,
+        src: &Core,
+        slot: &Slot,
+        acc: &Slot,
+        n: &str,
+        start: &Core,
+        step: &Core,
+    ) -> R<(Rel, Vec<Expr>)> {
+        let from = self.coll(src)?;
+        self.enter(from, *slot);
+        let start = self.scalar(start)?;
+        let me = |c: &Core| matches!(c, Core::Var(s) if s == acc);
+        let add = match step {
+            Core::Bin(Op::Add, a, b) if me(a) && !mentions(b, *acc) => b,
+            Core::Bin(Op::Add, a, b) if me(b) && !mentions(a, *acc) => a,
+            _ => return unsupported("a `scan` that does more than add to its running value"),
+        };
+        let s = self.scalar(add)?;
+        if !matches!(s.dt, DataType::Int64 | DataType::Decimal128(..)) {
+            return unsupported("a `scan` over anything but numbers");
+        }
+        let (w, first) = (self.wide(&s), to_decimal(&start));
+        let rel = self.top().rel.clone();
+        let order = sort_exprs(rel.order.as_ref().unwrap());
+        let running = |e: Expr| -> R<Expr> {
+            let frame = WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+                WindowFrameBound::CurrentRow,
+            );
+            let sum = expr::WindowFunction::new(datafusion::functions_aggregate::sum::sum_udaf(), vec![e]);
+            let e = Expr::from(sum).partition_by(rel.link.clone()).order_by(order.clone());
+            Ok(e.window_frame(frame).build()?)
+        };
+        let (total, lost) = (self.fresh(), self.fresh());
+        let mut windows = vec![running(w.e.clone())?.alias(&total)];
+        if s.risky {
+            windows.push(running(when(s.e.clone().is_null(), lit(1i64)).otherwise(lit(0i64))?)?.alias(&lost));
+        }
+        let plan = LogicalPlanBuilder::from(rel.plan).window(windows)?.build()?;
+        // Both parts have room to spare, so only the last step can overflow.
+        let (_, s1) = digits(&first.dt).unwrap();
+        let s2 = digits(&to_decimal(&s).dt).unwrap().1;
+        let big = DataType::Decimal256(76, s1.max(s2));
+        let sum = cast(col(&total), big.clone()) + cast(first.e, big);
+        let dt = if start.dt == DataType::Int64 && s.dt == DataType::Int64 {
+            DataType::Int64
+        } else {
+            DataType::Decimal128(38, s1.max(s2))
+        };
+        let mut e = try_cast(sum, dt.clone());
+        if s.risky {
+            e = when(col(&lost).eq(lit(0i64)), e).end()?;
+        }
+        let val = Scalar { e, dt, tag: s.tag, risky: true }.into();
+        let top = self.top();
+        top.rel.plan = plan;
+        let Val::Rec(fs) = &mut top.rel.row else { return not_scalar() };
+        fs.push(Field { name: n.to_string(), val, virt: false });
+        Ok(self.pop())
     }
 
     /// Appends sort keys for a value.
