@@ -151,7 +151,8 @@ def write_parquet(folder, data, columns):
     for t, rows in data.items():
         kind = lambda c: types.get(c) or (pa.int64() if c in ('order', 'customer', 'line', 'qty', 'id', 'manager', 'mentor', 'k') else pa.string())
         cols = {c: pa.array([x[c] for x in rows], kind(c)) for c in columns[t].split()}
-        pq.write_table(pa.table(cols), f'{folder}/{t}.parquet', row_group_size=7)
+        # Decimals are stored either as bytes or as whole numbers, which are read in different ways.
+        pq.write_table(pa.table(cols), f'{folder}/{t}.parquet', row_group_size=7, store_decimal_as_integer=len(rows) % 3 > 0)
 
 
 def key(x):

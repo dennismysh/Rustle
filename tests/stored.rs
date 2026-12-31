@@ -1,0 +1,103 @@
+//! However a file stores its numbers, queries give the same.
+use datafusion::arrow::array::*;
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::*;
+use datafusion::parquet::arrow::ArrowWriter;
+use rustle_lang::{Database, Options, compile};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+const SCHEMA: &str =
+    "table sales { key id: Id  shop: Int  price: Decimal  rate: Decimal  paid: Decimal?  day: Date  note: Text }\n";
+
+/// Some rows with decimals of these types, including the largest and smallest that fit in `price`.
+fn rows(from: i64, to: i64, price: &DataType, rate: &DataType) -> RecordBatch {
+    let n = |f: &dyn Fn(i64) -> i64| Int64Array::from_iter_values((from..to).map(f));
+    let odd = |i: i64, x: i64| match i % 500 {
+        7 => 999_999_999_999_999,
+        8 => -999_999_999_999_999,
+        _ => x,
+    };
+    let decimal = |a: Int64Array, p, s, t: &DataType| {
+        let a: Decimal128Array = a.iter().map(|x| x.map(i128::from)).collect();
+        cast(&a.with_precision_and_scale(p, s).unwrap(), t).unwrap()
+    };
+    let paid: Int64Array = (from..to).map(|i| (i % 3 > 0).then_some(odd(i, i * 7919 % 30_000))).collect();
+    let days = Date32Array::from_iter_values((from..to).map(|i| (i * 31 % 700) as i32));
+    let notes = StringArray::from_iter_values((from..to).map(|i| format!("note {}", i % 50)));
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("id", Arc::new(n(&|i| i))),
+        ("shop", Arc::new(n(&|i| i % 11))),
+        ("price", decimal(n(&|i| odd(i, i * 7919 % 100_003 - 20_000)), 15, 2, price)),
+        ("rate", decimal(n(&|i| i % 11), 4, 2, rate)),
+        ("paid", decimal(paid, 15, 2, price)),
+        ("day", Arc::new(days)),
+        ("note", Arc::new(notes)),
+    ];
+    RecordBatch::try_from_iter_with_nullable(columns.into_iter().map(|(n, a)| (n, a, n == "paid"))).unwrap()
+}
+
+fn write(path: &Path, rows: RecordBatch) {
+    let mut w = ArrowWriter::try_new(std::fs::File::create(path).unwrap(), rows.schema(), None).unwrap();
+    w.write(&rows).unwrap();
+    w.close().unwrap();
+}
+
+async fn run(dir: &Path, eager: bool, q: &str) -> Result<Vec<String>, String> {
+    let q = compile(&format!("{SCHEMA}{q}")).map_err(|e| e.to_string())?;
+    let db = Database::open(dir, Options { eager, ..Options::default() }).map_err(|e| e.to_string())?;
+    let plan = db.plan(&q, &HashMap::new()).await.map_err(|e| e.to_string())?;
+    let mut rows: Vec<String> = db.json(plan).await.map_err(|e| e.to_string())?.lines().map(String::from).collect();
+    rows.sort();
+    Ok(rows)
+}
+
+#[tokio::test]
+async fn decimals_are_the_same_in_any_width() {
+    use DataType::{Decimal32, Decimal64, Decimal128};
+    let dir = std::env::temp_dir().join(format!("rustle-{}-stored", std::process::id()));
+    // Files with 128 bits come first, because they are read the plain way. Those with 15 digits are stored in 64 bits.
+    let kinds = [
+        ("wide", [(Decimal128(30, 2), Decimal128(30, 2)), (Decimal128(30, 2), Decimal128(30, 2))]),
+        ("narrow", [(Decimal128(15, 2), Decimal128(4, 2)), (Decimal128(15, 2), Decimal128(4, 2))]),
+        ("marked", [(Decimal64(15, 2), Decimal32(4, 2)), (Decimal64(15, 2), Decimal32(4, 2))]),
+        ("half", [(Decimal128(15, 2), Decimal128(19, 2)), (Decimal128(15, 2), Decimal128(19, 2))]),
+    ];
+    for (name, files) in &kinds {
+        let table = dir.join(name).join("sales");
+        std::fs::create_dir_all(&table).unwrap();
+        for (i, (price, rate)) in files.iter().enumerate() {
+            let i = i as i64;
+            write(&table.join(format!("{i}.parquet")), rows(i * 3000, i * 3000 + 3000, price, rate));
+        }
+    }
+    for q in [
+        "sales | where price > 120.5 | select { id, price, rate, paid }",
+        "sales | where 120.50 <= price && price < 900 | select { id }",
+        "sales | where price == 9999999999999.99 | select { id, price }",
+        "sales | where price < 99999999999999999.99 && day < @1970-06-01 | sum(price)",
+        "sales | where price > 120.505 | count",
+        "sales | where price != 120.50 && like(note, \"%7\") | select { id, double: price + price }",
+        "sales | where price > rate && rate > 0.03 | select { id, x: price * (1 - rate), y: rate - price }",
+        "sales | where paid ?? 0 > 3 | select { id, paid }",
+        "sales | where paid == some(price) | select { id }",
+        "sales | where day < @1971-01-01 | sum(price * rate)",
+        "sales | where day < @1971-01-01 | avg(price)",
+        "sales | where day < @1971-01-01 | max(price)",
+        "sales | where day < @1971-01-01 | group shop | select { shop, a: rows | sum(price), b: rows | sum(price * (1 - rate)), c: rows | max(rate), d: rows | avg(rate) }",
+        "sales | where day < @1971-01-01 | group rate | select { rate, n: rows | count, a: rows | sum(rate) }",
+        "sales | where day < @1971-01-01 && price > 5 | group note | select { note, a: rows | sum(price), b: rows | any(price > 7) }",
+        "sales | where price > 100 | sort price | take 9 | select { id, price }",
+        "sales | where price == 1.00 || price == 2.5 || rate == 0.05 | select { id, price }",
+        "sales | where price < -99999 | count",
+    ] {
+        let want = run(&dir.join("wide"), false, q).await;
+        assert!(want.as_ref().is_ok_and(|w| !w.is_empty()), "{q}: {want:?}");
+        for (name, _) in &kinds {
+            for eager in [false, true] {
+                assert_eq!(run(&dir.join(name), eager, q).await, want, "{name} {eager} {q}");
+            }
+        }
+    }
+}

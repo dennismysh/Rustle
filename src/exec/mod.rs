@@ -13,6 +13,10 @@ pub mod given;
 mod group;
 pub mod json;
 pub mod keys;
+#[cfg(not(target_family = "wasm"))]
+mod late;
+#[cfg(not(target_family = "wasm"))]
+mod odds;
 pub mod only;
 pub mod reading;
 mod same;
@@ -147,7 +151,10 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
         rules.push(Arc::new(codes::UseCodes { files: env.cache_manager.get_file_metadata_cache(), eager: o.eager }));
     }
     #[cfg(not(target_family = "wasm"))]
-    rules.push(Arc::new(share::ShareFiles::new(o.eager)));
+    {
+        rules.push(Arc::new(late::FilterLate { files: env.cache_manager.get_file_metadata_cache() }));
+        rules.push(Arc::new(share::ShareFiles::new(o.eager)));
+    }
     Ok(SessionStateBuilder::new()
         .with_config(config)
         .with_runtime_env(env)

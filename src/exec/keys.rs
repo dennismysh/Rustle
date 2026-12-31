@@ -167,6 +167,17 @@ pub struct IsWanted {
     wanted: Wanted,
 }
 
+#[cfg(not(target_family = "wasm"))]
+impl IsWanted {
+    pub fn key(&self) -> &Phys {
+        &self.key
+    }
+    /// The keys, once they are known.
+    pub fn keys(&self) -> Option<&Set> {
+        self.wanted.keys()
+    }
+}
+
 impl PartialEq for IsWanted {
     fn eq(&self, other: &Self) -> bool {
         self.key.eq(&other.key) && Arc::ptr_eq(&self.wanted, &other.wanted)
