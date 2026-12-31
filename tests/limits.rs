@@ -17,9 +17,13 @@ fn folder(name: &str) -> PathBuf {
 
 /// The rows that came out, and how it ended.
 async fn run(place: &Path, query: &str, limits: Limits) -> (usize, Result<()>) {
+    with(place, query, Options { limits, ..Options::default() }).await
+}
+
+async fn with(place: &Path, query: &str, options: Options) -> (usize, Result<()>) {
     let mut out = vec![];
     let go = async {
-        let db = Database::open(place, Options { limits, ..Options::default() })?;
+        let db = Database::open(place, options)?;
         let plan = db.plan(&compile(&format!("{N}{query}"))?, &Default::default()).await?;
         db.run(plan, |b| write_json(&b, &mut out)).await
     };
@@ -206,4 +210,27 @@ async fn time_runs_out_while_planning() {
     let r = db.why(&q, &Default::default(), None, &[], 10).await.map(drop);
     assert!(stopped(&r, "the longest it may"), "{r:?}");
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+}
+
+/// Sets that many rows share are in memory once, however the rows go on.
+#[tokio::test]
+async fn shared_sets_take_their_room_once() {
+    let d = folder("shared");
+    let small = || Options { memory: Some(20_000_000), ..Options::default() };
+    let few = "let few = n | where a < 1500 | select { id, a, t, k: if a < 500 then 1 else 2 }\n";
+    // Written out for every row, most of these take far more.
+    let queries = [
+        "few as x | select { x.id, z: few } | sort id | take 2",
+        "few as x | select { x.id, z: few | where k == x.k } | sort id | take 2",
+        "few as x | select { x.id, z: few | where k == x.k | sort a } | sort id | take 2",
+        "few as x | select { x.id, x.a, z: few | where a < 0, y: few } | where a > 7 | sort id | take 2",
+    ];
+    for q in queries {
+        let (rows, r) = with(&d, &format!("{few}{q}"), small()).await;
+        assert!(r.is_ok() && rows == 2, "{q}: {rows} {r:?}");
+    }
+    // One row that is too large stops the run instead.
+    let (_, r) =
+        with(&d, &format!("{few}{{ all: few as x | where a < 700 | select {{ x.a, z: few }} }}"), small()).await;
+    assert!(r.is_err(), "{r:?}");
 }

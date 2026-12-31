@@ -12,6 +12,7 @@ use super::only::{is_unique, only};
 #[cfg(not(target_family = "wasm"))]
 use super::pairs;
 use super::same;
+use super::sets::{self, Store};
 use super::texts::{Seen, Texts};
 use super::total;
 use crate::store::scan::RemoteExec;
@@ -838,6 +839,7 @@ impl Outer {
         g: &Groups,
         left: &[usize],
         types: &[DataType],
+        stores: &[Option<Arc<Store>>],
         seen: &mut Seen,
     ) -> Result<(Vec<ArrayRef>, usize)> {
         let keys = self.key.evaluate(b)?.into_array(b.num_rows())?;
@@ -870,6 +872,11 @@ impl Outer {
                 let code = |a: &(usize, usize)| if a.0 < PARTS { (starts[a.0] + a.1) as i32 } else { 0 };
                 let codes = Int32Array::new(at.iter().map(code).collect(), there.clone());
                 cols.push(Arc::new(Int32DictionaryArray::try_new(codes, all.clone())?));
+                continue;
+            }
+            if stores[c].is_some() {
+                let one = |a: &(usize, usize)| if a.0 < PARTS { sets::number(a.0, a.1) } else { 0 };
+                cols.push(Arc::new(Int64Array::new(at.iter().map(one).collect(), there.clone())));
                 continue;
             }
             let from: Vec<&ArrayRef> = g.cols.iter().map(|p| &p[c]).collect();
@@ -927,6 +934,8 @@ pub struct GroupExec {
     groups: Arc<OnceLock<Building>>,
     /// Whether other steps use the same groups. Those have the same `what`, and rows that are equal to these.
     shared: bool,
+    /// For columns of `full` that give numbers instead of sets, where the sets go.
+    stores: Vec<Option<Arc<Store>>>,
 }
 
 impl GroupExec {
@@ -954,14 +963,21 @@ impl GroupExec {
             props: props.into(),
             groups: Default::default(),
             shared: false,
+            stores: vec![],
         })
+    }
+
+    /// The same with numbers for sets, which `full` now has and which stand for what is in `stores`.
+    pub fn with_stores(&self, outer: Plan, full: SchemaRef, stores: Vec<Option<Arc<Store>>>) -> Result<GroupExec> {
+        let outer = self.outer.clone().map(|o| Outer { plan: outer, ..o });
+        Ok(GroupExec { stores, ..self.with(outer, self.rows.clone(), full)? })
     }
 
     pub fn with(&self, outer: Option<Outer>, rows: Plan, full: SchemaRef) -> Result<GroupExec> {
         let new = GroupExec::new(outer, rows, self.what.clone(), full, self.projection.clone())?;
         // Whoever shared the groups before still does.
         let groups = if self.shared { self.groups.clone() } else { new.groups };
-        Ok(GroupExec { groups, shared: self.shared, ..new })
+        Ok(GroupExec { groups, shared: self.shared, stores: self.stores.clone(), ..new })
     }
 
     /// The same with less to add up, if anything is added up twice.
@@ -1076,6 +1092,8 @@ impl ExecutionPlan for GroupExec {
         // Output columns come as the outer rows' and then the groups', so put them in the order asked for.
         let split = self.full.fields().len() - what.out.len();
         let types: Vec<DataType> = right.iter().map(|i| self.full.field(split + i).data_type().clone()).collect();
+        let store = |i: &usize| self.stores.get(split + i).cloned().flatten();
+        let stores: Vec<Option<Arc<Store>>> = right.iter().map(store).collect();
         let mut order: Vec<usize> = vec![];
         let (mut a, mut b) = (0, left.len());
         for i in self.projection.clone().unwrap_or_else(|| (0..self.full.fields().len()).collect()) {
@@ -1104,6 +1122,11 @@ impl ExecutionPlan for GroupExec {
             let groups = cell.get_or_init(|| start().boxed().shared()).clone();
             let groups = groups.await.map_err(DataFusionError::Shared)?;
             drop(cell);
+            for (c, s) in stores.iter().enumerate() {
+                if let Some(s) = s {
+                    s.fill(|| groups.cols.iter().map(|p| p[c].clone()).collect());
+                }
+            }
             Ok::<_, DataFusionError>(match outer {
                 Some(outer) => {
                     let input = input.unwrap_or_else(|| {
@@ -1115,7 +1138,7 @@ impl ExecutionPlan for GroupExec {
                     let mut seen = Seen::default();
                     input
                         .map(move |b| {
-                            let (cols, n) = outer.join(&b?, &groups, &left, &types, &mut seen)?;
+                            let (cols, n) = outer.join(&b?, &groups, &left, &types, &stores, &mut seen)?;
                             batch(cols, n)
                         })
                         .boxed()

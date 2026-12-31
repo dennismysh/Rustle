@@ -32,6 +32,7 @@ pub mod reading;
 pub mod room;
 mod same;
 #[cfg(not(target_family = "wasm"))]
+mod sets;
 mod share;
 #[cfg(not(target_family = "wasm"))]
 mod tell;
@@ -399,7 +400,7 @@ impl Engine {
             // Threads have to be brought together in order, and nothing above here does that.
             debug_assert_eq!(physical.output_partitioning().partition_count(), 1);
         }
-        let physical = turns::take(physical, &self.budget)?;
+        let physical = turns::take(sets::share(physical, &self.options)?, &self.budget)?;
         Ok(execute_stream(physical, ctx.task_ctx())?)
     }
 

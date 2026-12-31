@@ -651,6 +651,9 @@ values and layout. Where two repairs would mean different things, it offers neit
   `~/.cache/rustle/checked`, as hashes; delete that folder to check everything again. Databases are checked every time.
 - **`--memory` is a limit, not a wish.** Joins start in memory. If they don't fit, the query starts again with joins
   that sort on disk, then once more in fewer parts at a time.
+- **A set that many rows share is in memory once.** With `orders as o | select { id, all: products }`, rows carry the
+  number of their set through joins, sorts and filters. The sets are written out at the end, for as many rows at a time
+  as there is room for (`sets.rs`).
 
 ## Not there yet
 
