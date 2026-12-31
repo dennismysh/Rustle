@@ -1,6 +1,6 @@
 //! Limits stop a run with an error that says which one it was.
 use rustle_lang::error::{Error, Result};
-use rustle_lang::{Database, Limits, Options, compile, write_json};
+use rustle_lang::{Database, Limits, Options, Program, compile, write_json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -180,5 +180,30 @@ async fn time_runs_out_in_a_join_that_never_ends() {
         let (_, r) = run(&d, q, limits).await;
         assert!(stopped(&r, "the longest it may"), "{r:?}");
     }
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+}
+
+/// With rules, asking where this number comes from makes a plan of many millions of parts, on any data.
+#[tokio::test]
+async fn time_runs_out_while_planning() {
+    let query = r#"
+        order_items as r1 | select { m3: (product.items as r4 | where ((qty - qty) <= qty) | avg(repeated(price))),
+        m5: (product.items as r6 | where (order.status > r1.order.status) | min(repeated((order.payments as r7 | where (r6.order.customer is some) | count)))),
+        m8: (product.items as r9 | where (match r1.order.status { Paid, Shipped => (order.customer?.city != some("Coffee")), Placed, Cancelled => (order.customer?.city is none) }) | avg(repeated((order.items as r10 | sum(repeated(price)))))),
+        m11: (product.items as r12 | where (r1.order.customer is none) | sum(repeated((db.products as r13 | flatten (this.items | where (order.customer?.city is none)) as i14 | sum(repeated(i14.qty)))))),
+        c15: product.items as r16 | where ((some(order.status) ?? order.status) == order.status) |
+        select { c17: order.placed, c18: some((divide(price, qty, 20) ?? r1.price)), c19: order.items as r20, k21: order } |
+        sort c18 desc, k21, c22: product.items as r23 | where (match order.status { Paid, Shipped => (month(order.placed) <= order.placed), Placed, Cancelled => (order.customer?.city is some) }) |
+        where (product.items as r24 | where (order.customer is none) | empty) } |
+        distinct | count
+    "#;
+    let shop = include_str!("../examples/shop/schema.rustle");
+    let rule = "orders visible where status != Cancelled\n";
+    let q = Program::new(&format!("{shop}\n{rule}"), query).compile().unwrap_or_else(|e| panic!("{e}"));
+    let limits = Limits { time: Some(Duration::from_millis(500)), ..Limits::default() };
+    let db = Database::open("examples/shop", Options { limits, ..Options::default() }).unwrap();
+    let start = Instant::now();
+    let r = db.why(&q, &Default::default(), None, &[], 10).await.map(drop);
+    assert!(stopped(&r, "the longest it may"), "{r:?}");
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
 }

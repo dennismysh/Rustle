@@ -10,6 +10,8 @@ use datafusion::common::instant::Instant;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::LogicalPlan;
+use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, NestedLoopJoinExec, SortMergeJoinExec};
@@ -52,6 +54,22 @@ pub fn take(plan: Plan, budget: &Arc<Budget>) -> Result<Plan> {
         Ok(Transformed::no(p))
     })?;
     Ok(changed.data)
+}
+
+/// Changes nothing. Between the steps of the optimizer, it stops a query whose time is up.
+#[derive(Debug)]
+pub struct Clock(pub Arc<Budget>);
+
+impl OptimizerRule for Clock {
+    fn name(&self) -> &str {
+        "clock"
+    }
+    fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        match self.0.passed() {
+            Some(e) => Err(DataFusionError::External(Box::new(e))),
+            None => Ok(Transformed::no(plan)),
+        }
+    }
 }
 
 /// Hands on its rows as they are.

@@ -315,7 +315,7 @@ fn fit(schema: &Schema, answers: &[(String, Ty)], said: &Value) -> std::result::
                 // Without an exponent. All answers share the 38 digits of their column, so each half gets 19.
                 let x = if x.is_f64() { x.as_f64().unwrap().to_string() } else { x.to_string() };
                 let (whole, rest) = x.split_once('.').unwrap_or((&x, ""));
-                Some(x.clone()).filter(|_| whole.trim_start_matches('-').len() <= 19 && rest.len() <= 19)
+                (whole.trim_start_matches('-').len() <= 19 && rest.len() <= 19).then(|| x.clone())
             }
             (Ty::Date, Value::String(s)) => parse_date(s).map(|_| s.clone()),
             (Ty::Enum(e), Value::String(s)) => schema.cases(e).contains(s).then(|| s.clone()),

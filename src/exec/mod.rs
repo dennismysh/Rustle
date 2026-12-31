@@ -56,7 +56,7 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, SessionStateDefaults};
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::optimizer::Optimizer;
+use datafusion::optimizer::{Optimizer, OptimizerRule};
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -194,6 +194,8 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
     }
     let mut steps = Optimizer::new().rules;
     steps.retain(|r| !NEVER.contains(&r.name()));
+    let clock: Arc<dyn OptimizerRule + Send + Sync> = Arc::new(turns::Clock(budget.clone()));
+    let steps = steps.into_iter().flat_map(|r| [clock.clone(), r]).collect();
     Ok(SessionStateBuilder::new()
         .with_optimizer_rules(steps)
         .with_config(config)

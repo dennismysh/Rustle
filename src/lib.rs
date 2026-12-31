@@ -220,12 +220,12 @@ impl Database {
         let (mut open, mut seen) = (HashMap::new(), HashMap::new());
         // Opening them together takes less time, and so does planning once.
         let mut warm = |tables: &[String]| store.warm(&self.engine, &q.schema, tables);
-        let mut next = plan::tables(&q.schema, given, main, ty, &mut warm);
+        let mut next = plan::tables(&self.engine.budget, &q.schema, given, main, ty, &mut warm);
         next.reverse();
         loop {
             let t = match next.pop() {
                 Some(t) => t,
-                None => match plan::plan(&q.schema, &seen, given, main, ty, inner) {
+                None => match plan::plan(&self.engine.budget, &q.schema, &seen, given, main, ty, inner) {
                     Ok((p, given)) => {
                         if check {
                             store.check_references(&self.engine, &q.schema, &open).await?;
