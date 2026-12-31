@@ -267,3 +267,45 @@ async fn a_function_never_stops_at_a_hidden_row() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Someone about whom nothing is known doesn't get to see whatever nothing is known about.
+#[tokio::test]
+async fn missing_values_do_not_match() {
+    let dir = data("missing");
+    std::fs::write(dir.join("people.csv"), "id,n,city\n1,1,\n2,2,X\n3,3,Y\n4,4,X\n").unwrap();
+    let who = "table people { key id: Id  n: Int  city: Text? }\nasking user { city: Text? }\nfn same(x: Text?) = x == user.city\n\
+        let mine = db.people | where city == user.city | select { id, n }\n\
+        let cities = db.people | select { b: city }\npeople visible where ";
+    for (rule, nobody, known) in [
+        ("city == user.city", "[]", "[2,4]"),
+        ("user.city == city", "[]", "[2,4]"),
+        ("same(city)", "[]", "[2,4]"),
+        ("n > 3 || city == user.city", "[4]", "[2,4]"),
+        ("if n > 0 then city == user.city else false", "[]", "[2,4]"),
+        ("{ id, n } in mine", "[]", "[2,4]"),
+        ("(mine | any(n > 0))", "[]", "[1,2,3,4]"),
+        ("{ b: city } in cities", "[2,3,4]", "[2,3,4]"),
+        ("{ b: city, id } == { b: user.city, id }", "[]", "[2,4]"),
+        ("city == none", "[1]", "[1]"),
+        ("city is none", "[1]", "[1]"),
+        // Nothing here shows more than it did.
+        ("city != user.city", "[2,3,4]", "[1,3]"),
+        ("!(city == user.city)", "[2,3,4]", "[1,3]"),
+        ("!({ id, n } in mine)", "[2,3,4]", "[1,3]"),
+        ("(mine | empty)", "[]", "[]"),
+        ("(city == user.city) == false", "[2,3,4]", "[1,3]"),
+    ] {
+        let rules = format!("{who}{rule}\n");
+        let q = Program::new(&rules, "people | sort id | select { id }")
+            .compile()
+            .unwrap_or_else(|e| panic!("{rule}\n{e}"));
+        for (given, want) in [(None, nobody), (Some("X"), known)] {
+            let mut db = Database::open(&dir, Options::default()).unwrap();
+            db.asking = given.iter().map(|x| ("user.city".to_string(), x.to_string())).collect();
+            let got = db.json(db.plan(&q, &HashMap::new()).await.unwrap()).await.unwrap();
+            let ids: Vec<&str> = got.lines().map(|l| &l[6..l.len() - 1]).collect();
+            assert_eq!(format!("[{}]", ids.join(",")), want, "{rule}, {given:?}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

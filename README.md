@@ -539,6 +539,9 @@ can't set it.
   of a hidden order are gone. An optional reference to a hidden row reads as `none`, and a `loose` one finds nothing.
 - **A rule sees everything,** also rows that other rules hide. It can use only what is defined above it in the schema,
   and no `param`, so nothing in a query can change what it means.
+- **Two missing values don't match.** If nobody said what `user.region` is, `region == user.region` shows no rows, not
+  those without a region. The same goes for `in`. Write `region is none` to show those. Elsewhere, and after `!`, `none`
+  equals `none` as always, so `!(region == user.region)` doesn't show them either.
 - **Totals count what can be seen.** `orders | count` gives a smaller number to someone who sees fewer orders.
 - **It guards against the query, not against whoever holds the data.** Someone who can open the files, use the database's
   password or edit the schema can go around it. An error about broken data, such as a repeated key, can name a hidden key.

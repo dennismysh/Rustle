@@ -223,7 +223,8 @@ class Gen:
         return text
 
 
-ASKING = 'asking user { city: Text?  order: orders? }\n'
+# Nobody says what `nowhere` is, so it is missing.
+ASKING = 'asking user { city: Text?  order: orders?  nowhere: Text? }\n'
 # Each has the rules, and the same tests in Python on a row and the whole shop.
 RULES = [
     ('orders visible where status != Cancelled\n', dict(orders=lambda x, d: x['status'] != 'Cancelled')),
@@ -241,6 +242,13 @@ RULES = [
     ('orders visible where some(id) == user.order\n', dict(orders=lambda x, d: x['id'] == 3)),
     ('let mine = orders | where status == Shipped | select { id }\norders visible where { id } in mine\n',
      dict(orders=lambda x, d: x['status'] == 'Shipped')),
+    ('customers visible where city == user.nowhere || email == user.nowhere || (this.orders | count) > 1\n',
+     dict(customers=lambda x, d: sum(o['customer'] == x['id'] for o in d['orders']) > 1)),
+    ('let same = customers as c | where c.city == user.nowhere | select { c.id }\n'
+     'customers visible where !({ id } in same) && !(email == user.nowhere)\n'
+     'orders visible where { c: customer?.city } in (db.customers | select { c: city })\n',
+     dict(customers=lambda x, d: x['city'] is not None and x['email'] is not None,
+          orders=lambda x, d: x['customer'] is not None and owner(x, d)['city'] is not None)),
 ]
 
 

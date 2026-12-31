@@ -62,6 +62,7 @@ pub fn check(d: &Program, schema: &Schema, asking: &Asking, used: &mut BTreeSet<
         before.metrics.truncate(r.after[2]);
         let mut c = Checker::new(&before, schema.clone(), asking.clone());
         c.rule = true;
+        c.shows = true;
         let slot = c.slot();
         let row = Ty::Row(r.table.clone());
         let (t, test, _) = c.expr(&r.test, &[Scope::Row(row, slot)]).map_err(|e| late(d, e))?;

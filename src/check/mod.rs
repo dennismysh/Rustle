@@ -90,6 +90,9 @@ struct Checker<'a> {
     asking: Option<(String, Vec<(String, Ty)>)>,
     /// While a rule is checked: the text can use less there.
     rule: bool,
+    /// Set just before looking at a part of a rule where a "yes" can only show more rows. Two missing values are not
+    /// equal there, or someone about whom nothing is known would see every row about which nothing is known.
+    shows: bool,
     /// While a metric measures some rows: its table, and the rows that stand for it.
     given: Option<(String, Ty, Slot)>,
     /// The tables read by name so far, which is how a metric's own table is found.
@@ -145,6 +148,10 @@ pub fn check(d: &Program) -> Result<Checked> {
     Ok(Checked { schema, params, ty, shown, main, metrics: c.metrics, asking, rules, asks, tests })
 }
 
+fn both(a: Core, b: Core) -> Core {
+    Core::Bin(Op::And, a.into(), b.into())
+}
+
 impl<'a> Checker<'a> {
     fn new(d: &'a Program, schema: Schema, asking: Option<(String, Vec<(String, Ty)>)>) -> Self {
         Checker {
@@ -158,6 +165,7 @@ impl<'a> Checker<'a> {
             metrics: vec![],
             asking,
             rule: false,
+            shows: false,
             given: None,
             read: vec![],
             look: None,
@@ -516,11 +524,14 @@ impl Checker<'_> {
     }
 
     fn expr(&mut self, e: &Expr, sc: &[Scope]) -> Result<(Ty, Core, Path)> {
-        if self.look.is_some() { self.looked(e, sc) } else { self.typed(e, sc) }
+        let r = if self.look.is_some() { self.looked(e, sc) } else { self.typed(e, sc) };
+        self.shows = false;
+        r
     }
 
     fn typed(&mut self, e: &Expr, sc: &[Scope]) -> Result<(Ty, Core, Path)> {
         let pos = e.pos;
+        let shows = std::mem::take(&mut self.shows);
         // Each use of a name is written out, so a few that use each other twice would never end.
         self.grown += !self.stack.is_empty() as usize;
         if self.grown > GROWN {
@@ -545,7 +556,10 @@ impl Checker<'_> {
                 let (t, c, _) = self.expr(x, sc)?;
                 plain(t.opt(), Core::Some(c.into()))
             }
-            ExprKind::Name(n) => self.name(n, sc, pos),
+            ExprKind::Name(n) => {
+                self.shows = shows;
+                self.name(n, sc, pos)
+            }
             ExprKind::Get(x, f, opt, _) => {
                 if let ExprKind::Name(db) = &x.kind
                     && db == "db"
@@ -595,6 +609,7 @@ impl Checker<'_> {
             ExprKind::Call(f, a) => {
                 if self.d.functions.iter().any(|x| x.name == *f) {
                     let a = self.arguments(f, a, 0, sc)?;
+                    self.shows = shows;
                     let (t, c) = self.call(f, a, pos)?;
                     return plain(t, c);
                 }
@@ -664,6 +679,7 @@ impl Checker<'_> {
             }
             ExprKind::In(x, s) => {
                 let (a, x, _) = self.expr(x, sc)?;
+                self.shows = shows;
                 let (b, s, _) = self.expr(s, sc)?;
                 let Ty::Coll(k) = &b else {
                     return err(pos, format!("`in` needs a set on the right, found `{b}`"));
@@ -675,16 +691,19 @@ impl Checker<'_> {
                 let (v, row) = (self.slot(), self.slot());
                 let eq = Core::Bin(Op::Eq, Core::Var(v).into(), Core::Var(row).into());
                 let any = Core::Fold(Agg::Any, s.into(), row, Some(eq.into()));
+                let any = if shows { self.known(&a, &Core::Var(v)).into_iter().fold(any, both) } else { any };
                 plain(Ty::Bool, Core::Let(v, x.into(), any.into()))
             }
             ExprKind::Bin(op, a, b) => {
-                let (t, c) = self.binary(*op, a, b, sc, pos)?;
+                let (t, c) = self.binary(*op, a, b, sc, pos, shows)?;
                 plain(t, c)
             }
             ExprKind::If(c, ea, eb) => {
                 let (t, c, _) = self.expr(c, sc)?;
                 self.want(&t, &Ty::Bool, pos, "the condition of `if`")?;
+                self.shows = shows;
                 let (ta, a, _) = self.expr(ea, sc)?;
+                self.shows = shows;
                 let (tb, b, _) = self.expr(eb, sc)?;
                 let (ta, tb) = (self.adopt(ea, ta.clone(), &tb), self.adopt(eb, tb, &ta));
                 let Some(t) = self.schema.join(&ta, &tb) else {
@@ -692,10 +711,18 @@ impl Checker<'_> {
                 };
                 plain(drop_keys(t), Core::If(c.into(), a.into(), b.into()))
             }
-            ExprKind::Match(x, arms) => self.matches(x, arms, sc, pos),
+            ExprKind::Match(x, arms) => self.matches(x, arms, sc, pos, shows),
             ExprKind::Pipe(x, alias, stages) => {
+                // Through these, more rows that go in can only give more that come out, or a `true`.
+                let more = |s: &Stage| {
+                    use StageKind::*;
+                    matches!(s.kind, Where(_) | With(..) | Select(_) | Distinct | Flatten(..) | Agg(self::Agg::Any, _))
+                };
+                let shows = shows && stages.iter().all(more);
+                self.shows = shows;
                 let (mut t, mut c, _) = self.expr(x, sc)?;
                 for s in stages {
+                    self.shows = shows && matches!(s.kind, StageKind::Where(_) | StageKind::Agg(..));
                     (t, c) = if self.look.is_some() {
                         self.looked_stage(s, t, c, sc, alias.as_deref())?
                     } else {
@@ -707,9 +734,12 @@ impl Checker<'_> {
         }
     }
 
-    fn binary(&mut self, op: Op, l: &Expr, r: &Expr, sc: &[Scope], pos: Pos) -> Result<(Ty, Core)> {
+    fn binary(&mut self, op: Op, l: &Expr, r: &Expr, sc: &[Scope], pos: Pos, shows: bool) -> Result<(Ty, Core)> {
+        let each = shows && matches!(op, Op::And | Op::Or);
+        self.shows = each;
         let (a, x, _) = self.expr(l, sc)?;
         self.before(r, Some(if let (Op::Default, Ty::Option(t)) = (op, &a) { t } else { &a }), [].iter());
+        self.shows = each;
         let (b, y, _) = self.expr(r, sc)?;
         let o = op.text();
         let (a, b) = match op {
@@ -742,6 +772,12 @@ impl Checker<'_> {
                 let plain = !matches!(a, Ty::Option(_) | Ty::Coll(_) | Ty::Record(_) | Ty::Row(_));
                 if !matches!(op, Op::Eq | Op::Ne) && !plain {
                     return err(pos, format!("`{a}` has no `{o}`"));
+                }
+                // Whoever writes `== none` means it.
+                if shows && op == Op::Eq && !matches!((&x, &y), (Core::None, _) | (_, Core::None)) {
+                    let t = if matches!(b, Ty::Option(_)) { &a } else { &b };
+                    let known = self.known(t, &x);
+                    return Ok((Ty::Bool, known.into_iter().fold(bin(op, x, y), both)));
                 }
                 Ok((Ty::Bool, bin(op, x, y)))
             }
@@ -787,7 +823,21 @@ impl Checker<'_> {
         }
     }
 
-    fn matches(&mut self, x: &Expr, arms: &[Arm], sc: &[Scope], pos: Pos) -> Result<(Ty, Core, Path)> {
+    /// Tests that this value isn't missing, and neither is any part of it.
+    fn known(&mut self, t: &Ty, c: &Core) -> Vec<Core> {
+        match t {
+            Ty::Option(_) => {
+                let b = |b| Box::new(Core::Lit(Lit::Bool(b)));
+                vec![Core::CaseOption(c.clone().into(), b(false), self.slot(), b(true))]
+            }
+            Ty::Record(r) => {
+                r.fields.iter().flat_map(|(n, t)| self.known(t, &Core::Get(c.clone().into(), n.clone()))).collect()
+            }
+            _ => vec![],
+        }
+    }
+
+    fn matches(&mut self, x: &Expr, arms: &[Arm], sc: &[Scope], pos: Pos, shows: bool) -> Result<(Ty, Core, Path)> {
         let (t, c, _) = self.expr(x, sc)?;
         let cases: Vec<String> = match &t {
             Ty::Option(_) => vec!["none".into(), "some".into()],
@@ -824,6 +874,7 @@ impl Checker<'_> {
             if let (Some(b), Ty::Option(v)) = (bind, &t) {
                 inner.push(Scope::Var(b, (**v).clone(), s, false));
             }
+            self.shows = shows;
             let (bt, bc, _) = self.expr(&arm.body, &inner)?;
             let bt = self.adopt(&arm.body, bt, &tt);
             if loose {
