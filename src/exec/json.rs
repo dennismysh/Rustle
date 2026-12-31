@@ -4,7 +4,7 @@
 //! copying it, and numbers keep the digits they were written with. The text is known to be JSON by then, but nothing
 //! here goes wrong if it isn't: what can't be read is missing.
 use crate::core::{Read, Step};
-use crate::syntax::literal::{parse_date, parse_instant};
+use crate::syntax::literal::{coarse, parse_date, parse_instant};
 use datafusion::arrow::array::*;
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::*;
@@ -239,6 +239,7 @@ fn number_text(s: &str) -> Option<Cow<'_, str>> {
 
 /// An instant with `Z` or a distance from it, such as `+02:00`.
 pub(crate) fn instant(s: &str) -> Option<i64> {
+    let s = &*coarse(s);
     if let Some(t) = parse_instant(s) {
         return Some(t);
     }
@@ -644,7 +645,16 @@ mod tests {
     fn instants_can_have_an_offset() {
         assert_eq!(instant("2026-01-31T02:30:00+02:00"), parse_instant("2026-01-31T00:30:00Z"));
         assert_eq!(instant("2026-01-31T02:30:00.5-00:30"), parse_instant("2026-01-31T03:00:00.5Z"));
-        for bad in ["2026-01-31", "2026-01-31T02:30:00", "2026-01-31T02:30:00+2:00", "é+02:00", ""] {
+        assert_eq!(instant("2026-01-31T02:30:00.123456789+02:00"), parse_instant("2026-01-31T00:30:00.123456Z"));
+        assert_eq!(instant("2026-01-31T00:30:00.1234569Z"), parse_instant("2026-01-31T00:30:00.123456Z"));
+        for bad in [
+            "2026-01-31T02:30:00.1234567x9Z",
+            "2026-01-31",
+            "2026-01-31T02:30:00",
+            "2026-01-31T02:30:00+2:00",
+            "é+02:00",
+            "",
+        ] {
             assert_eq!(instant(bad), None, "{bad}");
         }
     }
