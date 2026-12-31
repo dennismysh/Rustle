@@ -147,8 +147,16 @@ pub fn apply(toks: Vec<Token>) -> Result<Vec<Token>> {
             continue;
         }
         let end = line.last().unwrap();
-        let open_match = line.iter().rposition(|t| t.is("match")).is_some_and(|k| !line[k..].iter().any(|t| t.is("{")));
-        let (open, next) = if end.is("select") {
+        // A field can have any name, as in `match: 1`, `with match = 1` and `game.match`.
+        let word = |k: usize| {
+            let named = k > 0 && (line[k - 1].is(".") || line[k - 1].is("?."));
+            !named && !line.get(k + 1).is_some_and(|t| t.is(":") || t.is("="))
+        };
+        let open_match = (0..line.len()).rfind(|k| line[*k].is("match") && word(*k));
+        let open_match = open_match.is_some_and(|k| !line[k..].iter().any(|t| t.is("{")));
+        let (open, next) = if !end.is("=") && !word(line.len() - 1) && !open_match {
+            continue;
+        } else if end.is("select") {
             ("{", ("}", Block::Select, i, None))
         } else if open_match {
             ("{", ("}", Block::Match, i, Some("match".to_string())))

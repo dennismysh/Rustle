@@ -67,6 +67,12 @@ enum Scope {
 /// How many expressions the functions and lets of a query may come to, all written out.
 const GROWN: usize = 100_000;
 
+/// The microseconds in a day.
+const DAY: i64 = 86_400_000_000;
+
+/// How many fields a row may have, with those of the rows and records inside it.
+const WIDEST: usize = 10_000;
+
 struct Checker<'a> {
     d: &'a Program,
     schema: Schema,
@@ -457,7 +463,7 @@ impl Checker<'_> {
                 Ok((u, Core::Get(Core::Deref(c.into(), tab.clone()).into(), f.into()), q))
             }
             (Ty::Json, _) => Ok((Ty::Json, Core::Json(c.into(), vec![Step::Field(f.into())], Read::Json), None)),
-            (Ty::Int, "days") => Ok((Ty::Duration, Core::Duration(c.into(), 86_400_000_000), None)),
+            (Ty::Int, "days") => Ok((Ty::Duration, Core::Duration(c.into(), DAY), None)),
             (Ty::Int, "hours") => Ok((Ty::Duration, Core::Duration(c.into(), 3_600_000_000), None)),
             (Ty::Int, "minutes") => Ok((Ty::Duration, Core::Duration(c.into(), 60_000_000), None)),
             _ => err(pos, format!("`{t}` has no field `{f}`")),
@@ -543,14 +549,7 @@ impl Checker<'_> {
             }
             ExprKind::Call(f, a) => {
                 if self.d.functions.iter().any(|x| x.name == *f) {
-                    let wants: Vec<_> = self.d.functions.iter().find(|x| x.name == *f).unwrap().params.iter().collect();
-                    let mut all = vec![];
-                    for (i, x) in a.iter().enumerate() {
-                        let (t, c, _) = self.expr(x, sc)?;
-                        let want = wants.get(i).and_then(|p| self.schema.ty(&p.1).ok());
-                        all.push((want.map_or(t.clone(), |w| self.adopt(x, t, &w)), c));
-                    }
-                    let a = all;
+                    let a = self.arguments(f, a, 0, sc)?;
                     let (t, c) = self.call(f, a, pos)?;
                     return plain(t, c);
                 }
@@ -594,7 +593,9 @@ impl Checker<'_> {
                     ts.push((n.clone(), t));
                     cs.push((n.clone(), c));
                 }
-                plain(Ty::Record(Record { fields: ts, virt: Fields::new() }), Core::Record(cs))
+                let r = Record { fields: ts, virt: Fields::new() };
+                narrow(&r, pos)?;
+                plain(Ty::Record(r), Core::Record(cs))
             }
             ExprKind::Not(x) => {
                 let (t, c, _) = self.expr(x, sc)?;
@@ -716,7 +717,7 @@ impl Checker<'_> {
                         return err(pos, format!("`-` can't mix `{a}` and `{b}`{}", hint(&a, &b)));
                     }
                     (Ty::Date, Ty::Duration, Op::Add | Op::Sub) => {
-                        if !matches!(&r.kind, ExprKind::Get(_, f, ..) if f == "days") {
+                        if !matches!(y, Core::Duration(_, DAY)) {
                             return err(r.pos, "a `Date` moves only by whole days; use an `Instant` for hours");
                         }
                         return Ok((a, bin(op, x, y)));
@@ -989,6 +990,19 @@ impl Checker<'_> {
         Ok(None)
     }
 
+    /// What a function is given, from its parameter number `first` on.
+    fn arguments(&mut self, n: &str, args: &[Expr], first: usize, sc: &[Scope]) -> Result<Vec<(Ty, Core)>> {
+        let d = self.d;
+        let f = d.functions.iter().find(|f| f.name == n).unwrap();
+        let mut out = vec![];
+        for (i, x) in args.iter().enumerate() {
+            let (t, c, _) = self.expr(x, sc)?;
+            let want = f.params.get(first + i).and_then(|p| self.schema.ty(&p.1).ok());
+            out.push((want.map_or(t.clone(), |w| self.adopt(x, t, &w)), c));
+        }
+        Ok(out)
+    }
+
     fn call(&mut self, n: &str, args: Vec<(Ty, Core)>, pos: Pos) -> Result<(Ty, Core)> {
         let d = self.d;
         let f = d.functions.iter().find(|f| f.name == n).unwrap();
@@ -1036,10 +1050,7 @@ impl Checker<'_> {
                 return err(pos, format!("unknown stage `{n}`"));
             }
             let mut a = vec![(t, c)];
-            for x in args {
-                let (t, c, _) = self.expr(x, sc)?;
-                a.push((t, c));
-            }
+            a.extend(self.arguments(n, args, 1, sc)?);
             return self.call(n, a, pos);
         }
         let word = stage_name(&st.kind);
@@ -1064,6 +1075,7 @@ impl Checker<'_> {
                 return err(pos, format!("field `{n}` already exists"));
             }
             r.fields.push((n.into(), t));
+            narrow(&r, pos)?;
             Ok(Ty::Record(r))
         };
         let keyed = || {
@@ -1104,7 +1116,9 @@ impl Checker<'_> {
                 ends_in(n, &u)?;
                 self.defined(pos, &u);
                 let repeats = Finder::new(row, &k).extended(n, &x);
-                Ok((Coll { elem: ext(n, u)?, repeats, ..k.clone() }.into(), Core::With(src, row, n.clone(), x.into())))
+                let apart = Finder::apart(row, &k).map(|mut f| f.extended(n, &x));
+                let t = Coll { elem: ext(n, u)?, repeats, apart, ..k.clone() };
+                Ok((t.into(), Core::With(src, row, n.clone(), x.into())))
             }
             StageKind::Select(fs) => {
                 need_rec()?;
@@ -1133,12 +1147,19 @@ impl Checker<'_> {
                 let keys: std::collections::BTreeSet<Fields> = k.keys.iter().filter_map(all).collect();
                 let mut r = Record::default();
                 let mut cs = vec![];
-                let mut repeats = Repeats::new();
-                for (n, u, x, _) in &out {
-                    for (p, mut r) in Finder::new(row, &k).field(n, x) {
-                        r.by = r.by.and_then(|by| all(&by));
-                        repeats.insert(p, r);
+                let mut found = [Some(Finder::new(row, &k)), Finder::apart(row, &k)].map(|f| {
+                    let mut f = f?;
+                    let mut repeats = Repeats::new();
+                    for (n, _, x, _) in &out {
+                        for (p, mut r) in f.field(n, x) {
+                            r.by = r.by.and_then(|by| all(&by));
+                            repeats.insert(p, r);
+                        }
                     }
+                    Some(repeats)
+                });
+                let (repeats, apart) = (found[0].take().unwrap(), found[1].take());
+                for (n, u, x, _) in &out {
                     let mut u = u.clone();
                     if let Ty::Coll(c) = &mut u {
                         c.via = c.via.take().and_then(|(a, b)| Some((a, moved(&b)?)));
@@ -1147,8 +1168,9 @@ impl Checker<'_> {
                     r.fields.push((n.clone(), u));
                     cs.push((n.clone(), x.clone()));
                 }
+                narrow(&r, pos)?;
                 let det = if keys.is_empty() { None } else { k.det.clone() };
-                let t = Coll { list: k.list, elem: Ty::Record(r), keys, det, via: None, repeats };
+                let t = Coll { list: k.list, elem: Ty::Record(r), keys, det, via: None, repeats, apart };
                 Ok((t.into(), Core::Select(src, row, cs)))
             }
             StageKind::Group(e, n) => {
@@ -1163,7 +1185,9 @@ impl Checker<'_> {
                 let rows = Coll { det: Some([n.clone()].into()), via: p.map(|p| (p, n.clone())), ..k.clone() };
                 let fields = vec![(n.clone(), u), ("rows".to_string(), rows.into())];
                 let elem = Ty::Record(Record { fields, virt: Fields::new() });
-                Ok((Ty::set(elem, [[n.clone()].into()]), Core::Group(src, row, x.into(), n.clone())))
+                let mut t = Coll { elem, det: None, via: None, repeats: Repeats::new(), ..k.clone() };
+                (t.keys, t.apart) = ([[n.clone()].into()].into(), Some(Repeats::new()));
+                Ok((t.into(), Core::Group(src, row, x.into(), n.clone())))
             }
             StageKind::Flatten(e, n) => {
                 must_be_set()?;
@@ -1180,7 +1204,8 @@ impl Checker<'_> {
                         self.defined(pos, &u);
                         let elem = ext(n, *u)?;
                         let repeats = Finder::new(row, &k).extended(n, &x);
-                        Ok((Coll { elem, det: None, via: None, repeats, ..k.clone() }.into(), core(x, true)))
+                        let apart = Finder::apart(row, &k).map(|mut f| f.extended(n, &x));
+                        Ok((Coll { elem, det: None, via: None, repeats, apart, ..k.clone() }.into(), core(x, true)))
                     }
                     Ty::Coll(u) => {
                         self.defined(pos, &u.elem);
@@ -1204,9 +1229,12 @@ impl Checker<'_> {
                                 keys.insert(c);
                             }
                         }
-                        let repeats = Finder::new(row, &k).flattened(n, &x, &u, &need_rec()?.fields);
+                        let fields = &need_rec()?.fields;
+                        let repeats = Finder::new(row, &k).flattened(n, &x, &u, fields);
+                        let apart = Finder::apart(row, &k).map(|mut f| f.flattened(n, &x, &u, fields));
                         let elem = ext(n, u.elem)?;
-                        Ok((Coll { list: false, elem, keys, det: None, via: None, repeats }.into(), core(x, false)))
+                        let t = Coll { list: false, elem, keys, det: None, via: None, repeats, apart };
+                        Ok((t.into(), core(x, false)))
                     }
                     u => {
                         let hint = if is_json(&u) { "; list its parts with `.items()` or `.entries()`" } else { "" };
@@ -1241,6 +1269,9 @@ impl Checker<'_> {
                 // Of a list it gives the set of its rows.
                 let mut c = k.clone();
                 c.list = false;
+                if c.keys.is_empty() && c.apart.is_none() {
+                    c.apart = Some(c.repeats.clone());
+                }
                 match &rec {
                     Some(r) => {
                         let real: Vec<_> = r.fields.iter().map(|f| &f.0).filter(|f| !r.virt.contains(*f)).collect();
@@ -1269,9 +1300,15 @@ impl Checker<'_> {
                 }
                 let t = match (op, u) {
                     (SetOp::Union, Ty::Coll(u)) => {
+                        let mut apart = None;
+                        if k.apart.is_some() || u.apart.is_some() {
+                            let mut all = k.apart.as_ref().unwrap_or(&k.repeats).clone();
+                            all.extend(u.apart.as_ref().unwrap_or(&u.repeats).clone());
+                            apart = Some(all);
+                        }
                         let mut repeats = k.repeats.clone();
                         repeats.extend(u.repeats);
-                        Coll { keys: Default::default(), det: None, via: None, repeats, ..k.clone() }.into()
+                        Coll { keys: Default::default(), det: None, via: None, repeats, apart, ..k.clone() }.into()
                     }
                     _ => me,
                 };
@@ -1314,7 +1351,10 @@ impl Checker<'_> {
                 let mut c = k.clone();
                 self.defined(pos, &k.elem.clone().opt());
                 c.elem = ext(n, k.elem.clone().opt())?;
-                c.repeats.extend(k.repeats.iter().map(|(p, r)| (join_path(n, p), r.clone())));
+                let before =
+                    |all: &Repeats| -> Vec<_> { all.iter().map(|(p, r)| (join_path(n, p), r.clone())).collect() };
+                c.repeats.extend(before(&k.repeats));
+                c.apart.iter_mut().for_each(|a| a.extend(before(k.apart.as_ref().unwrap())));
                 Ok((c.into(), Core::Lag(src, n.clone())))
             }
             StageKind::Scan(n, a, e) => {
@@ -1389,6 +1429,28 @@ impl Checker<'_> {
             StageKind::Call(..) => unreachable!(),
         }
     }
+}
+
+/// Rows made of each other can double in size with each stage, so a short query could be endless work.
+fn narrow(r: &Record, pos: Pos) -> Result<()> {
+    fn count(t: &Ty, left: &mut usize) {
+        match t {
+            _ if *left == 0 => {}
+            Ty::Option(t) => count(t, left),
+            Ty::Coll(c) => count(&c.elem, left),
+            Ty::Record(r) => r.fields.iter().for_each(|f| {
+                *left = left.saturating_sub(1);
+                count(&f.1, left)
+            }),
+            _ => {}
+        }
+    }
+    let mut left = WIDEST;
+    r.fields.iter().for_each(|f| count(&f.1, &mut left));
+    if left == 0 {
+        return err(pos, format!("rows with more than {WIDEST} fields inside each other are too large to run"));
+    }
+    Ok(())
 }
 
 /// Whether a value is written out, and not read or worked out from something.

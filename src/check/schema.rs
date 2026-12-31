@@ -112,6 +112,26 @@ impl Schema {
                 }
             }
         }
+        // An id is what its table's key says it is. Keys that lead round in a circle never say it.
+        for t in &s.tables {
+            let next = |t: &Table| match &t.fields.iter().find(|f| f.0 == t.key[0]).unwrap().1 {
+                Ty::Id(n) | Ty::Loose(n) if t.key.len() == 1 && *n != t.name => s.table(n),
+                _ => None,
+            };
+            let mut at = next(t);
+            for _ in &s.tables {
+                if at.is_some_and(|a| a.name == t.name) {
+                    let to = &next(t).unwrap().name;
+                    let m = format!(
+                        "the key of `{}` refers to `{to}`, whose key leads back to it, so nothing says what their ids \
+                         are; make one of them an `Id`",
+                        t.name
+                    );
+                    return err(d.tables.iter().find(|x| x.name == t.name).unwrap().pos, m);
+                }
+                at = at.and_then(next);
+            }
+        }
         for t in &s.tables {
             for (n, ty) in &t.fields {
                 let plain = if let Ty::Option(t) = ty { t } else { ty };
@@ -156,6 +176,7 @@ impl Schema {
                 det: None,
                 via: None,
                 repeats: Default::default(),
+                apart: None,
             }
             .into(),
             TypeExpr::Record(fs, _) => Ty::Record(Record {
@@ -200,6 +221,7 @@ impl Schema {
                         det: Some(t.key_set()),
                         via: Some((via.clone(), t.key[0].clone())),
                         repeats: Default::default(),
+                        apart: None,
                     };
                     r.fields.push((f.clone(), many.into()));
                     r.virt.insert(f.clone());

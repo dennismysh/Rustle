@@ -51,6 +51,10 @@ pub struct Coll {
     pub via: Option<(String, String)>,
     /// Fields whose value can stand in several elements, so a total would count it more than once.
     pub repeats: Repeats,
+    /// What repeats once several collections like this one are put together, each from another row. Set where rows were
+    /// merged by `group` or `distinct`: a product that stands once in each order can still stand in many orders, so the
+    /// keys don't hold there either.
+    pub apart: Option<Repeats>,
 }
 
 impl Ty {
@@ -58,8 +62,16 @@ impl Ty {
         Ty::Option(Box::new(self))
     }
     pub fn set(elem: Ty, keys: impl IntoIterator<Item = Fields>) -> Ty {
-        Coll { list: false, elem, keys: keys.into_iter().collect(), det: None, via: None, repeats: Repeats::new() }
-            .into()
+        Coll {
+            list: false,
+            elem,
+            keys: keys.into_iter().collect(),
+            det: None,
+            via: None,
+            repeats: Repeats::new(),
+            apart: None,
+        }
+        .into()
     }
     pub fn is_num(&self) -> bool {
         matches!(self, Ty::Int | Ty::Decimal) || matches!(self, Ty::Named(_, t) if t.is_num())
