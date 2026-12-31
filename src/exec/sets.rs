@@ -66,7 +66,7 @@ struct Kept {
 
 /// A number with 64 bits: the batch in the upper half, and the row in the lower one.
 pub fn number(batch: usize, row: usize) -> i64 {
-    ((batch << 32) | row) as i64
+    ((batch as i64) << 32) | row as i64
 }
 fn place(n: i64) -> (usize, usize) {
     ((n >> 32) as usize, (n & 0xffff_ffff) as usize)

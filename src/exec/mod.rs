@@ -31,8 +31,8 @@ mod pairs;
 pub mod reading;
 pub mod room;
 mod same;
-#[cfg(not(target_family = "wasm"))]
 mod sets;
+#[cfg(not(target_family = "wasm"))]
 mod share;
 #[cfg(not(target_family = "wasm"))]
 mod tell;
