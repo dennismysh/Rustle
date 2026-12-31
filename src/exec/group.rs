@@ -18,12 +18,13 @@ use datafusion::arrow::compute::{cast, concat, interleave, take};
 use datafusion::arrow::datatypes::*;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::stats::Precision;
-use datafusion::common::tree_node::TreeNode;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{JoinType, NullEquality, Result, ScalarValue, Statistics};
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{JoinSide, JoinType, NullEquality, Result, ScalarValue, Statistics};
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::DataFusionError;
+use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{ColumnarValue, EmitTo, GroupsAccumulator};
@@ -35,7 +36,7 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::execution_plan::{
     Boundedness, ChildrenPropertiesMode, EmissionType, ReplaceChildrenOptions,
 };
-use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::{EmbeddedProjection, ProjectionExec, ProjectionExpr, try_embed_projection};
@@ -992,15 +993,21 @@ impl ExecutionPlan for GroupExec {
 }
 
 /// Puts [`GroupExec`] wherever it can stand in for grouping, or for grouping and then joining.
-#[derive(Debug)]
 pub struct UseGroupExec {
     /// Act as if every table were large.
     pub eager: bool,
+    pub files: Arc<FileMetadataCache>,
+}
+
+impl fmt::Debug for UseGroupExec {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("UseGroupExec")
+    }
 }
 
 impl PhysicalOptimizerRule for UseGroupExec {
     fn optimize(&self, plan: Plan, _: &ConfigOptions) -> Result<Plan> {
-        total_before_following(rewrite(plan, self.eager)?, self.eager)
+        total_before_following(rewrite(plan, self)?, self.eager)
     }
     fn name(&self) -> &str {
         "use_group_exec"
@@ -1030,7 +1037,7 @@ pub fn down<T: 'static>(p: &Plan) -> Option<&T> {
     any.downcast_ref::<T>()
 }
 
-fn rewrite(plan: Plan, eager: bool) -> Result<Plan> {
+fn rewrite(plan: Plan, how: &UseGroupExec) -> Result<Plan> {
     // The best few rows by a stored column: DataFusion tells the scan which rows still have a chance, and passes
     // their keys on to the joins below. That reads next to nothing, which grouping everything can't beat.
     if let Some(s) = down::<SortExec>(&plan)
@@ -1040,12 +1047,21 @@ fn rewrite(plan: Plan, eager: bool) -> Result<Plan> {
         return Ok(plan);
     }
     if let Some(j) = down::<HashJoinExec>(&plan)
-        && matches!(j.join_type(), JoinType::Left | JoinType::Inner)
-        && few_outer_rows(j.left(), j.right(), eager)?
+        && let Some((all, test, out)) = beside_group(j)?
     {
-        let left = rewrite(j.left().clone(), eager)?;
+        let all = rewrite(all, how)?;
+        if down::<GroupExec>(&all).is_some() {
+            let rows = FilterExecBuilder::new(test, all).apply_projection(Some(out))?.build()?;
+            return Ok(Arc::new(rows));
+        }
+    }
+    if let Some(j) = down::<HashJoinExec>(&plan)
+        && matches!(j.join_type(), JoinType::Left | JoinType::Inner)
+        && few_outer_rows(j.left(), j.right(), how)?
+    {
+        let left = rewrite(j.left().clone(), how)?;
         if bottom(&left).is_some() {
-            let whole = with_children(plan.clone(), vec![left.clone(), rewrite(j.right().clone(), eager)?])?;
+            let whole = with_children(plan.clone(), vec![left.clone(), rewrite(j.right().clone(), how)?])?;
             if let Some(p) = down::<HashJoinExec>(&whole).map(join).transpose()?.flatten()
                 && bottom(&p).is_some()
             {
@@ -1058,7 +1074,7 @@ fn rewrite(plan: Plan, eager: bool) -> Result<Plan> {
             && let Some(key) = key.downcast_ref::<Column>()
             && let Some(right) = read_wanted(j.right(), key.index(), &wanted)?
             && let Some(j) =
-                down::<HashJoinExec>(&with_children(plan.clone(), vec![left.clone(), rewrite(right, eager)?])?)
+                down::<HashJoinExec>(&with_children(plan.clone(), vec![left.clone(), rewrite(right, how)?])?)
             && let Some(p) = join(j)?
             && let Some(g) = down::<GroupExec>(&p)
             && let Some(o) = &g.outer
@@ -1068,7 +1084,7 @@ fn rewrite(plan: Plan, eager: bool) -> Result<Plan> {
         }
         return with_children(plan.clone(), vec![left, j.right().clone()]);
     }
-    let children = plan.children().into_iter().cloned().map(|c| rewrite(c, eager)).collect::<Result<Vec<_>>>()?;
+    let children = plan.children().into_iter().cloned().map(|c| rewrite(c, how)).collect::<Result<Vec<_>>>()?;
     let plan = if children.is_empty() { plan } else { with_children(plan, children)? };
     if let Some(a) = down::<AggregateExec>(&plan) {
         return Ok(group(a)?.unwrap_or(plan));
@@ -1077,6 +1093,32 @@ fn rewrite(plan: Plan, eager: bool) -> Result<Plan> {
         return Ok(join(j)?.unwrap_or(plan));
     }
     Ok(plan)
+}
+
+/// Rows that are kept if a test together with their group's totals says so. There is one group for each row at most, so
+/// this can put the totals beside the rows and test them after that: gives that join, the test, and the columns to keep.
+fn beside_group(j: &HashJoinExec) -> Result<Option<(Plan, Phys, Vec<usize>)>> {
+    let (JoinType::LeftSemi, [(_, key)], Some(f)) = (j.join_type(), j.on(), j.filter()) else { return Ok(None) };
+    let (mut groups, mut key) = (j.right(), column(key));
+    while let Some(p) = down::<ProjectionExec>(groups) {
+        (groups, key) = (p.input(), key.and_then(|i| column(&p.expr()[i].expr)));
+    }
+    let single = |a: &AggregateExec| a.group_expr().is_single() && a.group_expr().expr().len() == 1;
+    let last = |a: &AggregateExec| *a.mode() != AggregateMode::Partial && *a.mode() != AggregateMode::PartialReduce;
+    if key != Some(0) || !down::<AggregateExec>(groups).is_some_and(|a| single(a) && last(a)) {
+        return Ok(None);
+    }
+    let split = j.left().schema().fields().len();
+    let test = f.expression().clone().transform(|e| {
+        let Some(at) = column(&e).map(|i| &f.column_indices()[i]) else { return Ok(Transformed::no(e)) };
+        let i = if at.side == JoinSide::Left { at.index } else { split + at.index };
+        Ok(Transformed::yes(Arc::new(Column::new(f.schema().field(column(&e).unwrap()).name(), i)) as Phys))
+    })?;
+    let (left, right, on) = (j.left().clone(), j.right().clone(), j.on().to_vec());
+    let (mode, nulls) = (*j.partition_mode(), j.null_equality());
+    let all = HashJoinExec::try_new(left, right, on, None, &JoinType::Inner, None, mode, nulls, false)?;
+    let out = j.projection.as_ref().map_or_else(|| (0..split).collect(), |p| p.to_vec());
+    Ok(Some((Arc::new(all), test.data, out)))
 }
 
 pub fn with_children(plan: Plan, children: Vec<Plan>) -> Result<Plan> {
@@ -1094,7 +1136,7 @@ pub fn row_count(p: &Plan) -> Result<Option<usize>> {
 
 /// With few outer rows, an ordinary join skips most of the inner ones by their keys. That takes a filter or a limit:
 /// a small table, or the distinct values of a large one, usually has every key.
-fn few_outer_rows(outer: &Plan, inner: &Plan, eager: bool) -> Result<bool> {
+fn few_outer_rows(outer: &Plan, inner: &Plan, how: &UseGroupExec) -> Result<bool> {
     fn selects(p: &Plan) -> bool {
         p.fetch().is_some()
             || down::<FilterExec>(p).is_some()
@@ -1104,7 +1146,7 @@ fn few_outer_rows(outer: &Plan, inner: &Plan, eager: bool) -> Result<bool> {
     if !selects(outer) {
         return Ok(false);
     }
-    if eager || reads_wanted(outer) {
+    if how.eager || reads_wanted(outer) {
         return Ok(true);
     }
     let mut inner = inner;
@@ -1112,6 +1154,12 @@ fn few_outer_rows(outer: &Plan, inner: &Plan, eager: bool) -> Result<bool> {
         down::<ProjectionExec>(inner).map(|p| p.input()).or_else(|| down::<AggregateExec>(inner).map(|a| a.input()))
     {
         inner = next;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let (Some(o), Some(i)) = (super::odds::rows(outer, &*how.files), super::odds::rows(inner, &*how.files))
+        && o * 20.0 < i
+    {
+        return Ok(true);
     }
     // A database can look rows up by key, and sending the others is slow.
     Ok(down::<RemoteExec>(inner).is_some()

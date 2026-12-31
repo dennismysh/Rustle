@@ -1,14 +1,22 @@
 //! Guessing how many rows of a file pass a filter, going by what the file says about itself.
-use super::group::{Phys, column};
+use super::group::{Phys, Plan, column, down};
 use super::keys::IsWanted;
 use datafusion::arrow::datatypes::Schema;
-use datafusion::common::{ScalarValue, Statistics};
+use datafusion::common::{JoinType, ScalarValue, Statistics};
+use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileSource, ParquetSource};
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::logical_expr::Operator;
 use datafusion::parquet::basic::Type;
 use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::physical_expr::expressions::{BinaryExpr, InListExpr, LikeExpr, Literal};
 use datafusion::physical_expr::split_conjunction;
 use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::projection::ProjectionExec;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -64,6 +72,12 @@ impl Facts {
             fact
         };
         Facts((0..table.fields().len()).map(one).collect())
+    }
+
+    /// The same for expressions of these columns. Nothing is known about what is computed.
+    fn of<'a>(&self, exprs: impl Iterator<Item = &'a Phys>) -> Facts {
+        let unknown = Fact { distinct: 1.0, ..Fact::default() };
+        Facts(exprs.map(|e| column(e).map_or(unknown.clone(), |i| self.0[i].clone())).collect())
     }
 
     /// Whether it's better to look for the rows first, and only then read the other columns that `out` needs. That
@@ -123,6 +137,67 @@ impl Facts {
         }
         odds
     }
+}
+
+/// What files say about themselves, if that was read before.
+pub fn known(files: &FileMetadataCache, groups: &[FileGroup]) -> Option<Vec<Arc<ParquetMetaData>>> {
+    let one = |f: &PartitionedFile| {
+        let entry = files.get(&f.object_meta.location).filter(|_| f.arrow_schema.is_none())?;
+        Some(entry.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>()?.parquet_metadata().clone())
+    };
+    groups.iter().flat_map(|g| g.iter()).map(one).collect()
+}
+
+/// Rows of a table, with what is known about their columns.
+struct Guess {
+    rows: f64,
+    /// How many there were before any were dropped.
+    all: f64,
+    facts: Facts,
+}
+
+/// How many rows a plan gives, for the few kinds of steps that drop rows of a large table. The engine's own guess only
+/// understands ranges.
+pub fn rows(p: &Plan, files: &FileMetadataCache) -> Option<f64> {
+    guess(p, files).map(|g| g.rows)
+}
+
+fn guess(p: &Plan, files: &FileMetadataCache) -> Option<Guess> {
+    if let Some(s) = down::<DataSourceExec>(p) {
+        let any: &dyn std::any::Any = s.data_source().as_ref();
+        let c = any.downcast_ref::<FileScanConfig>()?;
+        let any: &dyn std::any::Any = c.file_source().as_ref();
+        let source = any.downcast_ref::<ParquetSource>()?;
+        let known = known(files, &c.file_groups)?;
+        let facts = Facts::new(source.table_schema().table_schema(), &c.statistics(), &known);
+        let rows: i64 = known.iter().map(|m| m.file_metadata().num_rows()).sum();
+        let odds = source.filter().map_or(1.0, |f| facts.odds(&f));
+        let facts = facts.of(source.projection()?.iter().map(|e| &e.expr));
+        return Some(Guess { rows: rows as f64 * odds, all: rows as f64, facts });
+    }
+    if let Some(f) = down::<FilterExec>(p) {
+        let g = guess(f.input(), files)?;
+        let rows = g.rows * g.facts.odds(f.predicate());
+        let facts = match f.projection() {
+            Some(p) => Facts(p.iter().map(|i| g.facts.0[*i].clone()).collect()),
+            None => g.facts,
+        };
+        return Some(Guess { rows, all: g.all, facts });
+    }
+    if let Some(p) = down::<ProjectionExec>(p) {
+        let g = guess(p.input(), files)?;
+        return Some(Guess { rows: g.rows, all: g.all, facts: g.facts.of(p.expr().iter().map(|e| &e.expr)) });
+    }
+    if let Some(j) = down::<HashJoinExec>(p)
+        && j.on().len() == 1
+        && (*j.join_type(), j.contains_projection()) == (JoinType::Inner, false)
+    {
+        // Rows that refer to rows of another table, by its key. What drops some of those drops as many of these.
+        let (l, r) = (guess(j.left(), files)?, guess(j.right(), files)?);
+        let facts = Facts([l.facts.0, r.facts.0].concat());
+        return Some(Guess { rows: l.rows * r.rows / r.all.max(1.0), all: l.all, facts });
+    }
+    None
 }
 
 /// A column compared with a value, whichever comes first.

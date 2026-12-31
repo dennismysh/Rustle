@@ -7,7 +7,7 @@
 use super::functions::MathFn;
 use super::group::{Phys, Plan, column, down, uses, with_children};
 use super::keys::IsWanted;
-use super::odds::Facts;
+use super::odds::{Facts, known};
 use super::share::learns;
 use super::total::is_total;
 use datafusion::arrow::datatypes::{DECIMAL64_MAX_PRECISION, DataType, Field, Schema, SchemaRef};
@@ -15,7 +15,6 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, ScalarValue, Statistics};
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
 };
@@ -85,7 +84,7 @@ impl FilterLate {
         if learns(&test) {
             return Ok(None);
         }
-        let Some(known) = self.known(&c.file_groups) else { return Ok(None) };
+        let Some(known) = known(&*self.files, &c.file_groups) else { return Ok(None) };
         let facts = Facts::new(old.table_schema().table_schema(), &c.statistics(), &known);
         let first = LookFirst { facts, test: test.clone(), out: cols.iter().map(|c| c.expr.clone()).collect() };
         // Which keys are wanted turns out later.
@@ -148,15 +147,6 @@ impl FilterLate {
         let f = FilterExecBuilder::new(test, rows).apply_projection(kept)?.with_batch_size(super::BATCH).build()?;
         let late: Plan = Arc::new(ProjectionExec::try_new(out, Arc::new(f))?);
         Ok(Some(if waits { Arc::new(PickExec { late, early: plan.clone(), first: Arc::new(first) }) } else { late }))
-    }
-
-    /// What the files say about themselves.
-    fn known(&self, groups: &[FileGroup]) -> Option<Vec<Arc<ParquetMetaData>>> {
-        let one = |f: &PartitionedFile| {
-            let entry = self.files.get(&f.object_meta.location).filter(|_| f.arrow_schema.is_none())?;
-            Some(entry.file_metadata.as_any().downcast_ref::<CachedParquetMetaData>()?.parquet_metadata().clone())
-        };
-        groups.iter().flat_map(|g| g.iter()).map(one).collect()
     }
 }
 
