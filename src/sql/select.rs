@@ -237,6 +237,7 @@ impl Writer<'_> {
         }
         let (a, b) = self.pair(e, like, |w, l| w.sets(left, false, l), |w, l| w.sets(right, false, l))?;
         let columns = Self::together(e, &a, &b)?;
+        columns.iter().for_each(|c| self.told_apart(&c.1));
         let mut stages = a.stages;
         stages.push(joined(word, &b.stages));
         let key = (0..columns.len()).collect();
@@ -371,6 +372,9 @@ impl Writer<'_> {
             && q.fetch.is_none()
             && !grouped(self, s)
             && !s.from.is_empty()
+            && !matches!(s.distinct, Some(Distinct::On(_)))
+            && s.having.is_none()
+            && s.qualify.is_none()
         {
             let f = self.from(s)?;
             let column = match &s.projection[..] {
@@ -423,7 +427,15 @@ impl Writer<'_> {
             [SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }] => e,
             _ => return cant(q, "it has to give one column"),
         };
+        // The second of `SELECT DISTINCT x … LIMIT 1 OFFSET 1` is the second different one.
+        let apart = match &s.distinct {
+            Some(Distinct::On(_)) => true,
+            Some(Distinct::Distinct) => self.limit(q)?.is_some_and(|p| p.skip > 0),
+            _ => false,
+        };
         if q.with.is_some()
+            || apart
+            || s.qualify.is_some()
             || s.having.is_some()
             || !matches!(&s.group_by, GroupByExpr::Expressions(g, _) if g.is_empty())
         {
@@ -443,6 +455,9 @@ impl Writer<'_> {
             return self.value(e);
         }
         if self.has_total(e) {
+            if self.limit(q)?.is_some_and(|p| p.skip > 0 || p.take == Some(0)) {
+                return cant(q, "its LIMIT leaves out the only row there is");
+            }
             let f = self.from(s)?;
             let pieces: Vec<String> = std::iter::once(f.text.clone()).chain(f.stages.iter().cloned()).collect();
             let scope = self.scope();
@@ -822,6 +837,7 @@ impl Writer<'_> {
                     if matches!(v.plain(), Ty::Json | Ty::Vector) {
                         return cant(e, "it can't be grouped by");
                     }
+                    self.told_apart(&v.ty);
                     if groups.iter().any(|g| g.1.text == v.text) {
                         continue;
                     }
@@ -951,6 +967,7 @@ impl Writer<'_> {
         }
         if distinct {
             key = (0..fields.len()).collect();
+            fields.iter().for_each(|f| self.told_apart(&f.value.ty));
         }
 
         // By a column of the result if it is one, and otherwise before the rest is dropped.

@@ -384,6 +384,13 @@ impl Store {
                     Fit::Unless(odd, what) => broken.push((odd, what.into(), n, None)),
                 }
             }
+            // A database gives an id as it is stored, and the key that it refers to can be in another place.
+            if remote.is_some() && from.is_string() && matches!(ty, Ty::Id(_) | Ty::Loose(_)) {
+                let (Ty::Id(to) | Ty::Loose(to)) = ty else { unreachable!() };
+                if let Fit::Unless(odd, what) = misfit(ty, self.id_type(e, schema, to).await?.as_ref(), &from, &c) {
+                    broken.push((odd, format!("{what}, as the key of `{to}` is"), n, None));
+                }
+            }
             let x = match ty {
                 Ty::Enum(name) => {
                     let mut k = case(cast(c.clone(), DataType::Utf8));

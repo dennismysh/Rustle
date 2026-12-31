@@ -101,6 +101,14 @@ impl Writer<'_> {
 
     /// Reads one item of `FROM`.
     pub fn source(&mut self, t: &TableFactor, before: &[Source]) -> Result<Source> {
+        if let TableFactor::Table { sample: Some(_), .. } | TableFactor::Derived { sample: Some(_), .. } = t {
+            return cant(t, "Rustle has no TABLESAMPLE; it reads all rows");
+        }
+        if let TableFactor::Table { version, partitions, with_ordinality, json_path, .. } = t
+            && (version.is_some() || !partitions.is_empty() || *with_ordinality || json_path.is_some())
+        {
+            return cant(t, "Rustle reads a whole table, as it is now");
+        }
         let named = |a: &Option<TableAlias>, or: &str| a.as_ref().map_or(or.to_string(), |a| a.name.value.clone());
         let mut s = match t {
             TableFactor::Table { name, alias, args: None, .. } => {
@@ -118,7 +126,26 @@ impl Writer<'_> {
                             .map(|f| f.rsplit(['/', '.']).find(|p| !crate::store::ENDINGS.contains(p)));
                         same_name(&t.name, id) || from.flatten().is_some_and(|f| same_name(f, id))
                     };
-                    let Some(t) = self.schema.tables.iter().find(stored) else {
+                    // `archive.orders` is the table that is stored there, and not one in `sales`.
+                    let place = match &name.0[..] {
+                        [.., s, _] => s.as_ident().map(|s| s.value.to_ascii_lowercase()),
+                        _ => None,
+                    };
+                    let of = |t: &&crate::check::Table| {
+                        let from = t.from.as_deref().filter(|f| !f.contains('/'))?;
+                        let (s, n) = from.rsplit_once('.')?;
+                        (!crate::store::ENDINGS.contains(&n)).then(|| s.to_ascii_lowercase())
+                    };
+                    let mut all = self.schema.tables.iter().filter(stored);
+                    let found = match &place {
+                        None => all.next(),
+                        Some(p) => {
+                            let all: Vec<_> = all.collect();
+                            let exact = all.iter().find(|t| of(t).as_ref() == Some(p));
+                            exact.or_else(|| all.iter().find(|t| of(t).is_none())).copied()
+                        }
+                    };
+                    let Some(t) = found else {
                         return cant(name, "the schema has no such table");
                     };
                     let columns = t.fields.iter().map(|(n, ty)| {

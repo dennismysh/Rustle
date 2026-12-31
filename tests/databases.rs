@@ -210,3 +210,30 @@ async fn a_draft_does_without_what_cannot_be_read() {
     assert!(d.contains("table film {\n  key film_id: Id\n"), "{d}");
     assert!(run(&f, &format!("{d}\nfilm | count")).await.is_ok());
 }
+
+#[tokio::test]
+async fn columns_worked_out_from_others_are_there_too() {
+    let sql = "create table t (id integer primary key, a int not null, b int generated always as (a * 2) virtual,
+          c int generated always as (a * 3) stored);
+        insert into t (id, a) values (1, 5);
+        create virtual table notes using fts5(body); insert into notes values ('hello');";
+    let f = database("generated", sql).await;
+    let t = "table t { key id: Id  b: Int  c: Int }\n";
+    assert_eq!(run(&f, &format!("{t}t | where b == 10 | select {{ b, c }}")).await.unwrap(), "{\"b\":10,\"c\":15}\n");
+    let d = draft(&f).await;
+    assert!(d.contains("  b: Int\n  c: Int\n"), "{d}");
+    // Where the search table keeps its data isn't a table of anyone's.
+    assert!(d.contains("table notes {") && !d.contains("notes_"), "{d}");
+}
+
+#[tokio::test]
+async fn a_reference_to_another_kind_of_key_says_which_column_is_wrong() {
+    let a = database("keys-a", "create table people (id integer primary key); insert into people values (1);").await;
+    let b = database(
+        "keys-b",
+        "create table visits (id integer primary key, who text); insert into visits values (1, 'x');",
+    );
+    let q = "table people { key id: Id }\ntable visits { key id: Id  who: loose people? }\nvisits | select { who }";
+    let e = go(&[&a, &b.await], q, false).await.unwrap_err();
+    assert!(e.contains("`visits.who`: 1 row has a value that isn't a whole number"), "{e}");
+}

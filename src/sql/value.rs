@@ -4,8 +4,8 @@ use super::*;
 use crate::exec::every;
 use crate::syntax::literal;
 use sqlparser::ast::{
-    BinaryOperator, CaseWhen, CeilFloorKind, DataType, DateTimeField, DuplicateTreatment, ExactNumberInfo, Function,
-    FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator, Value as Lit,
+    BinaryOperator, CaseWhen, CeilFloorKind, CharacterLength, DataType, DateTimeField, DuplicateTreatment,
+    ExactNumberInfo, Function, FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator, Value as Lit,
 };
 
 const TODAY: &str = "today";
@@ -13,7 +13,10 @@ const NOW: &str = "now";
 pub(super) const ALPHABET: &str =
     "Texts are ordered by their characters' numbers here, so `Z` comes before `a`. A database can have another order.";
 pub(super) const SEVERAL: &str = "it can give several rows. Ask for a total, or sort it and add LIMIT 1";
+/// What MySQL's own collations do, for a comparison, a group or `DISTINCT`.
+const ALIKE: &str = "Texts that differ in capitals or accents are different here. In MySQL they are usually equal.";
 const ZONE: &str = "Days, months and years start at midnight in UTC. A database can use its own time zone.";
+const ROUND: &str = "`divide(a, b, digits)` rounds a half to the even neighbour. SQL rounds it away from 0.";
 pub(super) const NOTHING: &str = "A `sum` of nothing is 0 here, and NULL in SQL.";
 
 pub(super) fn yes(b: bool) -> Value {
@@ -151,6 +154,21 @@ fn quoted(s: &str) -> Result<String> {
     Ok(format!("\"{s}\""))
 }
 
+/// Whether SQLite has this as a number with a fraction for sure, even if that is 0.
+fn real(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } => real(e),
+        Expr::Value(v) => matches!(&v.value, Lit::Number(n, _) if n.contains('.')),
+        Expr::BinaryOp { left, right, .. } => real(left) || real(right),
+        Expr::Cast { data_type, .. } => {
+            let to = data_type.to_string().to_ascii_lowercase();
+            ["real", "float", "double"].iter().any(|x| to.starts_with(x))
+        }
+        Expr::Function(f) => ["avg", "total", "round"].contains(&f.name.to_string().to_ascii_lowercase().as_str()),
+        _ => false,
+    }
+}
+
 /// The arguments of a function that takes plain ones.
 pub(super) fn arguments(f: &Function) -> Result<Vec<&Expr>> {
     let FunctionArguments::List(l) = &f.args else { return Ok(vec![]) };
@@ -256,6 +274,9 @@ impl Writer<'_> {
             e => {
                 let v = self.value(e)?;
                 Ok(match (&v.ty, v.text.as_str()) {
+                    (Ty::Option(t), _) if !matches!(**t, Ty::Bool | Ty::Never) => {
+                        return cant(e, "it stands where a condition should, and isn't one");
+                    }
                     (_, "none") => yes(false),
                     (_, "true") => yes(truth),
                     (_, "false") => yes(!truth),
@@ -386,7 +407,7 @@ impl Writer<'_> {
             if !equal {
                 self.note(ALPHABET);
             }
-            self.note("Texts that differ in capitals or accents are different here. In MySQL they are usually equal.");
+            self.note(ALIKE);
         }
         if !equal && matches!(a.plain(), Ty::Enum(_)) {
             return cant(&a.text, "the cases of an enum have no order in Rustle; list the ones you mean");
@@ -415,6 +436,13 @@ impl Writer<'_> {
         }
         all.push(put(&some(&a), &some(&b)));
         Ok(and(all))
+    }
+
+    /// Says so where texts are kept apart that the database may take for the same one.
+    pub fn told_apart(&mut self, ty: &Ty) {
+        if self.flavour == Flavour::MySql && *plain(ty) == Ty::Text {
+            self.note(ALIKE);
+        }
     }
 
     /// Works something out from values that are there, or gives `none` if one isn't.
@@ -478,11 +506,21 @@ impl Writer<'_> {
         };
         let v = self.value(e)?;
         let v = self.bare(v);
+        // A pattern for the day of a time, such as `2024-01-%`. More would be about its time of day.
+        let by_day =
+            matches!(&pattern[..], [start @ .., Piece::Any] if start.len() <= 10 && !start.contains(&Piece::Any));
         let v = match (v.plain(), self.flavour) {
             (Ty::Text, _) => v,
+            (Ty::Instant, Flavour::Sqlite) if !by_day => {
+                return cant(e, "it is a time, and Rustle writes only its day as a text");
+            }
             (_, Flavour::Sqlite) => self.written(e, v)?,
             _ => return cant(e, "LIKE needs a text"),
         };
+        self.told_apart(v.plain());
+        if self.flavour == Flavour::Sqlite && p.chars().any(|c| !c.is_ascii() && c.is_alphabetic()) {
+            self.note("`LIKE` ignores capitals in all letters here. In SQLite it does so only from A to Z.");
+        }
         let (starts, ends) = (pattern.first() == Some(&Piece::Any), pattern.last() == Some(&Piece::Any));
         let mut inner = &pattern[..];
         while let [Piece::Any, rest @ ..] = inner {
@@ -537,10 +575,20 @@ impl Writer<'_> {
             (Open::Text(_) | Open::Number, Ty::Id(t) | Ty::Loose(t)) if !self.has_plain_key(t) => {
                 return self.param(&format!("={}", v.text), &want, &other.text);
             }
+            (Open::Number, _) if other.open == Open::YearText => {
+                return cant(
+                    &v.text,
+                    "SQLite's `strftime` gives a text, which never equals a number; write the year in quotes, or cast it",
+                );
+            }
             (Open::Number, _) if other.open == Open::Year && v.text.len() == 4 => {
                 return Ok(Value::atom(format!("@{}-01-01", v.text), Ty::Date));
             }
-            (Open::Text(s), _) if other.open == Open::Year && s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) => {
+            (Open::Text(s), _)
+                if matches!(other.open, Open::Year | Open::YearText)
+                    && s.len() == 4
+                    && s.bytes().all(|b| b.is_ascii_digit()) =>
+            {
                 return Ok(Value::atom(format!("@{s}-01-01"), Ty::Date));
             }
             (Open::Text(s), Ty::Date | Ty::Instant) => return self.moment(s, &want),
@@ -615,6 +663,11 @@ impl Writer<'_> {
             return Ok(Value::atom(format!("@{d}"), Ty::Date));
         }
         self.note("Times without a zone are read as UTC.");
+        if t.is_empty() && self.flavour == Flavour::Sqlite {
+            self.note(format!(
+                "SQLite compares times as texts, so `{d} 00:00:00` comes after `{d}` there. Here both are the same moment."
+            ));
+        }
         let t = match t.len() {
             0 => "00:00:00".into(),
             5 => format!("{t}:00"),
@@ -792,7 +845,33 @@ impl Writer<'_> {
             Expr::Function(f) => self.function(f),
             Expr::Subquery(q) => self.scalar(q),
             Expr::Interval(_) => cant(e, "a length of time can only be added to a date"),
-            Expr::Collate { expr, .. } => self.value(expr),
+            Expr::Collate { expr, collation } => {
+                let v = self.value(expr)?;
+                let name = collation.to_string().to_ascii_lowercase();
+                let name = name.trim_matches(['"', '`', '\'']).to_string();
+                // These compare texts by their characters, as Rustle does.
+                let same = ["c", "posix", "ucs_basic", "binary"].contains(&name.as_str())
+                    || name.starts_with("c.")
+                    || name.ends_with("_bin");
+                if same {
+                    return Ok(v);
+                }
+                if self.flavour == Flavour::MySql {
+                    self.told_apart(&v.ty);
+                    self.note(ALPHABET);
+                    return Ok(v);
+                }
+                let folds =
+                    ["nocase", "rtrim"].contains(&name.as_str()) || name.contains("_ci") || name.contains("-ks-");
+                if folds || self.flavour == Flavour::Sqlite {
+                    return cant(
+                        e,
+                        "Rustle compares texts exactly; for one that ignores capitals, compare `lower(…)` of both",
+                    );
+                }
+                self.note(ALPHABET);
+                Ok(v)
+            }
             Expr::IsNull(_)
             | Expr::IsNotNull(_)
             | Expr::IsTrue(_)
@@ -895,6 +974,9 @@ impl Writer<'_> {
             And | Or | Eq | NotEq | Lt | LtEq | Gt | GtEq | Spaceship => return self.verdict(e),
             _ => return cant(e, format!("Rustle has no `{op}`")),
         };
+        if *op == StringConcat && self.flavour == Flavour::MySql {
+            return cant(e, "`||` means OR in MySQL, unless PIPES_AS_CONCAT is set; write CONCAT(…) or OR");
+        }
         let (a, b) = self.fit(a, b)?;
         let (sign, level, ok): (&str, u8, fn(&Ty) -> bool) = match op {
             Plus => ("+", tight::ADD, Ty::is_num),
@@ -911,6 +993,11 @@ impl Writer<'_> {
         if *op == Divide {
             if self.flavour != Flavour::MySql && *a.plain() == Ty::Int && *b.plain() == Ty::Int {
                 self.note("`/` between whole numbers keeps the fraction here. Postgres and SQLite cut it off.");
+            } else if self.flavour == Flavour::Sqlite && !real(l) && !real(r) {
+                self.note(
+                    "SQLite keeps a decimal such as 10.00 as the whole number 10, and then `/` can cut off the fraction. \
+                     Here it never does.",
+                );
             }
             // It gives an option by itself, because the divisor can be 0.
             let sure = b.open == Open::Number && b.text.chars().any(|c| ('1'..='9').contains(&c));
@@ -933,11 +1020,27 @@ impl Writer<'_> {
 
     fn cast(&mut self, e: &Expr, x: &Expr, to: &DataType) -> Result<Value> {
         let v = self.value(x)?;
-        let v = self.bare(v);
+        let mut v = self.bare(v);
         let given = match to {
             DataType::Numeric(i) | DataType::Decimal(i) | DataType::Dec(i) => *i,
             _ => ExactNumberInfo::None,
         };
+        // How many characters it keeps. SQLite takes the length for a remark.
+        let length = match to {
+            _ if self.flavour == Flavour::Sqlite => None,
+            DataType::Varchar(Some(CharacterLength::IntegerLength { length, .. }))
+            | DataType::CharacterVarying(Some(CharacterLength::IntegerLength { length, .. }))
+            | DataType::Char(Some(CharacterLength::IntegerLength { length, .. }))
+            | DataType::Character(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
+            DataType::Char(None) | DataType::Character(None) if self.flavour == Flavour::Postgres => Some(1),
+            _ => None,
+        };
+        if self.flavour == Flavour::Postgres
+            && length > Some(1)
+            && matches!(to, DataType::Char(_) | DataType::Character(_))
+        {
+            self.note("Postgres fills a CHAR up with spaces, and a query here doesn't.");
+        }
         let to = to.to_string().to_ascii_lowercase();
         let to = to.split('(').next().unwrap().trim();
         if v.text == "none" {
@@ -958,30 +1061,54 @@ impl Writer<'_> {
                 "timestamp" | "timestamptz" | "datetime" => Ty::Instant,
                 "int" | "integer" | "bigint" => Ty::Int,
                 "numeric" | "decimal" => Ty::Decimal,
-                "text" | "varchar" => Ty::Text,
+                "text" | "varchar" | "char" | "character" | "character varying" => Ty::Text,
                 _ => return cant(e, "Rustle has no such type"),
             };
-            return self.param(&p.clone(), &ty, "value");
+            v = self.param(&p.clone(), &ty, "value")?;
+            if !matches!(ty, Ty::Text | Ty::Decimal) {
+                return Ok(v);
+            }
         }
         let whole = ["int", "integer", "bigint", "smallint", "signed", "signed integer", "int4", "int8"].contains(&to);
-        let text = ["text", "varchar", "char", "character varying"].contains(&to);
-        if v.open == Open::Year && (whole || text) {
-            return Ok(v);
+        let text = ["text", "varchar", "char", "character", "character varying"].contains(&to);
+        if matches!(v.open, Open::Year | Open::YearText) && (whole || text) {
+            return Ok(Value { open: if whole { Open::Year } else { v.open }, ..v });
         }
         let number = ["numeric", "decimal", "real", "float", "double", "double precision"].contains(&to);
         match v.plain() {
             Ty::Int if whole => Ok(v),
-            Ty::Decimal if number => Ok(v),
+            Ty::Decimal if number => {
+                let digits = match given {
+                    _ if self.flavour == Flavour::Sqlite => None,
+                    ExactNumberInfo::PrecisionAndScale(_, s) if (0..=30).contains(&s) => Some(s),
+                    ExactNumberInfo::PrecisionAndScale(..) => {
+                        return cant(e, "it has at most 30 digits after the point");
+                    }
+                    ExactNumberInfo::Precision(_) => Some(0),
+                    ExactNumberInfo::None
+                        if self.flavour == Flavour::MySql && ["decimal", "dec", "numeric"].contains(&to) =>
+                    {
+                        Some(0)
+                    }
+                    ExactNumberInfo::None => None,
+                };
+                match digits {
+                    Some(n) => self.rounded(v, &n.to_string()),
+                    None => Ok(v),
+                }
+            }
             // The same number; the type tells a division after it to keep the fraction.
             Ty::Int if number => {
                 let ty = if v.optional() { Ty::Decimal.opt() } else { Ty::Decimal };
                 Ok(Value { ty, ..v })
             }
-            Ty::Text if text => Ok(v),
+            Ty::Text if text => self.cut(v, length),
             Ty::Date if to == "date" => Ok(v),
             Ty::Instant if to == "date" => self.day_of(v),
             Ty::Int | Ty::Date if text => {
-                self.lift(&[v], Value::none(), |v| Ok(Value::atom(format!("text({})", v[0].text), Ty::Text)))
+                let v =
+                    self.lift(&[v], Value::none(), |v| Ok(Value::atom(format!("text({})", v[0].text), Ty::Text)))?;
+                self.cut(v, length)
             }
             Ty::Text if whole || number => {
                 self.note(match self.flavour {
@@ -1012,6 +1139,22 @@ impl Writer<'_> {
             }
             t => cant(e, format!("Rustle doesn't turn a `{t}` into another type")),
         }
+    }
+
+    /// The first characters of a text, for a type that holds no more.
+    fn cut(&mut self, v: Value, length: Option<u64>) -> Result<Value> {
+        let Some(n) = length else { return Ok(v) };
+        self.lift(&[v], Value::none(), |v| Ok(Value::atom(format!("substring({}, 1, {n})", v[0].text), Ty::Text)))
+    }
+
+    /// A number with this many digits after the point.
+    fn rounded(&mut self, v: Value, digits: &str) -> Result<Value> {
+        self.note(ROUND);
+        let optional = v.optional();
+        self.lift(&[v], Value::none(), |v| {
+            let r = Value::atom(format!("divide({}, 1, {digits})", v[0].text), Ty::Decimal.opt());
+            Ok(if optional { r } else { Value::new(format!("{} ?? 0", r.text), Ty::Decimal, tight::DEFAULT) })
+        })
     }
 
     fn case(&mut self, of: Option<&Expr>, whens: &[CaseWhen], other: Option<&Expr>) -> Result<Value> {
@@ -1105,6 +1248,9 @@ impl Writer<'_> {
         if v.text != "none" && *v.plain() != Ty::Text {
             return cant(e, format!("`{name}` needs a text"));
         }
+        if self.flavour == Flavour::Sqlite && name != "trim" {
+            self.note(format!("`{name}` changes all letters here. In SQLite it changes only those from A to Z."));
+        }
         self.lift(&[v], Value::none(), |v| Ok(Value::atom(format!("{name}({})", v[0].text), Ty::Text)))
     }
 
@@ -1166,7 +1312,7 @@ impl Writer<'_> {
         self.lift(&[v], Value::none(), |v| Ok(Value::atom(format!("int({})", v[0].text), Ty::Int.opt())))
     }
 
-    fn substring(&mut self, e: &Expr, x: &Expr, from: Option<&Expr>, count: Option<&Expr>) -> Result<Value> {
+    fn substring(&mut self, e: &Expr, x: &Expr, from: Option<&Expr>, length: Option<&Expr>) -> Result<Value> {
         let written = |x: Option<&Expr>| match x.and_then(literal) {
             Some(Lit::Number(n, _)) => n.parse::<u32>().ok(),
             _ => None,
@@ -1176,13 +1322,17 @@ impl Writer<'_> {
             (_, Some(n)) if n > 0 => n,
             _ => return cant(e, "where a part starts has to be written out, as a number from 1"),
         };
-        let count = match (count, written(count)) {
+        let count = match (length, written(length)) {
             (None, _) => String::new(),
             (_, Some(n)) => format!(", {n}"),
             _ => return cant(e, "how long a part is has to be written out"),
         };
         let v = self.value(x)?;
         let v = self.bare(v);
+        // Only the day of a time is written out here.
+        if *v.plain() == Ty::Instant && written(length).is_none_or(|n| from + n > 11) {
+            return cant(e, "Rustle writes only the day of a time as a text, and this is about more than that");
+        }
         let v = if self.flavour == Flavour::Postgres && *v.plain() != Ty::Text {
             return cant(x, "`substring` needs a text");
         } else {
@@ -1323,7 +1473,7 @@ impl Writer<'_> {
                     },
                     _ => unreachable!("tested above"),
                 };
-                self.note("`divide(a, b, digits)` rounds a half to the even neighbour. SQL rounds it away from 0.");
+                self.note(ROUND);
                 // A quotient is rounded only once.
                 let mut inner = *x;
                 while let Expr::Nested(e) = inner {
@@ -1347,11 +1497,7 @@ impl Writer<'_> {
                 if !v.plain().is_num() {
                     return cant(f, "it needs a number");
                 }
-                let optional = v.optional();
-                self.lift(&[v], Value::none(), |v| {
-                    let r = Value::atom(format!("divide({}, 1, {digits})", v[0].text), Ty::Decimal.opt());
-                    Ok(if optional { r } else { Value::new(format!("{} ?? 0", r.text), Ty::Decimal, tight::DEFAULT) })
-                })
+                self.rounded(v, &digits)
             }
             ("date_trunc", [unit, x]) => match text_of(unit).map(|u| u.to_ascii_lowercase()).as_deref() {
                 Some(u @ ("month" | "year")) => self.start(u, x),
@@ -1371,6 +1517,9 @@ impl Writer<'_> {
                     (_, "%Y-%m" | "YYYY-MM") => {
                         self.note("`month(x)` is the first day of the month, and not a text.");
                         self.start("month", x)
+                    }
+                    ("strftime", "%Y") if self.flavour == Flavour::Sqlite => {
+                        Ok(Value { open: Open::YearText, ..self.year(x)? })
                     }
                     (_, "%Y" | "YYYY") => self.year(x),
                     (_, "%Y-%m-%d" | "YYYY-MM-DD") => self.digits(x, 1, 10),
@@ -1392,7 +1541,9 @@ impl Writer<'_> {
                 }
                 let v = self.value(x)?;
                 let v = self.bare(v);
-                let v = if self.flavour == Flavour::Postgres && *v.plain() != Ty::Text {
+                let v = if *v.plain() == Ty::Instant
+                    || self.flavour == Flavour::Postgres && !matches!(v.plain(), Ty::Text | Ty::Never)
+                {
                     return cant(*x, "`length` needs a text");
                 } else {
                     self.written(x, v)?
@@ -1727,6 +1878,9 @@ impl Writer<'_> {
                     x = Value::atom(n, v.plain().clone());
                 }
             }
+            if distinct {
+                self.told_apart(&x.ty);
+            }
             if distinct && !["min", "max"].contains(&name) {
                 let v = if x.text == "v" { "v".to_string() } else { format!("v: {}", x.text) };
                 stages.push(format!("select {{ {v} }}"));
@@ -1769,6 +1923,9 @@ impl Writer<'_> {
                 _ => {
                     if matches!(ty, Ty::Id(_) | Ty::Loose(_) | Ty::Bool | Ty::Enum(_)) {
                         return cant(f, format!("a `{ty}` has no order in Rustle"));
+                    }
+                    if ty == Ty::Text && matches!(self.flavour, Flavour::Postgres | Flavour::MySql) {
+                        self.note(ALPHABET);
                     }
                     stages.push(format!("{name}({})", x.text));
                     Ok(Value::new("", ty.opt(), tight::LOOSE))
