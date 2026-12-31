@@ -106,6 +106,12 @@ impl Facts {
         let mut odds = 1.0;
         // Two limits of the same column belong together.
         let mut ranges: HashMap<usize, (f64, f64)> = HashMap::new();
+        // So do two lists of keys, which are mostly the same one.
+        let mut lists: HashMap<usize, f64> = HashMap::new();
+        let mut list = |i: usize, n: usize| {
+            let share = (n as f64 / self.0[i].distinct).min(1.0);
+            lists.entry(i).and_modify(|s| *s = s.min(share)).or_insert(share);
+        };
         for e in split_conjunction(test) {
             if let Some(b) = e.downcast_ref::<BinaryExpr>() {
                 let Some((i, op, x)) = compared(b) else {
@@ -131,7 +137,7 @@ impl Facts {
                 }
             } else if let Some(l) = e.downcast_ref::<InListExpr>().filter(|l| !l.negated()) {
                 if let Some(i) = column(l.expr()) {
-                    odds *= (l.len() as f64 / self.0[i].distinct).min(1.0);
+                    list(i, l.len());
                 }
             } else if e.downcast_ref::<LikeExpr>().is_some_and(|l| !l.negated())
                 || e.downcast_ref::<ScalarFunctionExpr>()
@@ -141,9 +147,10 @@ impl Facts {
             } else if let Some(w) = e.downcast_ref::<IsWanted>()
                 && let Some((keys, i)) = w.keys().zip(column(w.key()))
             {
-                odds *= (keys.list().0.len() as f64 / self.0[i].distinct).min(1.0);
+                list(i, keys.list().0.len());
             }
         }
+        odds *= lists.values().product::<f64>();
         for (i, (from, to)) in ranges {
             let fact = &self.0[i];
             let (a, b) = fact.ends.unwrap();

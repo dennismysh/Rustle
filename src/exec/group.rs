@@ -249,6 +249,14 @@ impl Index {
         (self.near, self.slots) = (vec![], vec![]);
     }
 
+    /// The keys by their numbers.
+    fn all(&self) -> Int64Array {
+        if self.null == NONE {
+            return Int64Array::from(self.keys.clone());
+        }
+        self.keys.iter().enumerate().map(|(i, k)| (i as u32 != self.null).then_some(*k)).collect()
+    }
+
     fn bytes(&self) -> usize {
         let sparse = self.sparse.as_ref().map_or(0, |t| t.capacity() * 6);
         self.blocks.capacity() * 20
@@ -374,14 +382,6 @@ impl Table {
             self.bytes = bytes;
         }
         Ok(())
-    }
-
-    fn keys(&self) -> Int64Array {
-        let null = self.index.null;
-        if null == NONE {
-            return Int64Array::from(self.index.keys.clone());
-        }
-        self.index.keys.iter().enumerate().map(|(i, k)| (i as u32 != null).then_some(*k)).collect()
     }
 }
 
@@ -533,7 +533,7 @@ impl Shared {
     async fn read(self: Arc<Self>, mut rows: SendableRecordBatchStream) -> Result<()> {
         let hand_over = |t: &mut Table| -> Result<()> {
             let state = t.totals.iter_mut().map(|a| a.state(EmitTo::All)).collect::<Result<Vec<_>>>()?;
-            self.add(&t.keys(), &state, true)?;
+            self.add(&t.index.all(), &state, true)?;
             self.mem.shrink(t.bytes);
             *t = Table::new(&self.what, 0)?;
             Ok(())
@@ -710,7 +710,7 @@ async fn build(
         tasks.spawn(async move {
             let mut t = t.into_inner().unwrap();
             let rows = t.index.keys.len();
-            let keys = t.keys();
+            let keys = t.index.all();
             let keys: ArrayRef = if let Some(t) = texts { Arc::new(t.texts(&keys)) } else { Arc::new(keys) };
             let mut cols: Vec<ArrayRef> = vec![cast(&keys, what.schema.field(0).data_type())?];
             for a in &mut t.totals {
@@ -740,6 +740,16 @@ async fn build(
         g.cols.push(c);
         g.rows.push(n);
     }
+    if let Some(o) = &outer
+        && let Some(wanted) = &o.tell
+    {
+        let keys: Vec<Int64Array> = g.index.iter().map(Index::all).collect();
+        let set = Set::new(keys.iter(), o.nulls);
+        // Without room for this, the outer rows look for their groups all the same.
+        if g.mem.try_grow(set.bytes()).is_ok() {
+            wanted.fill(set)?;
+        }
+    }
     for (c, t) in kinds.iter().enumerate() {
         let DataType::Dictionary(_, text) = t else {
             g.texts_of.push(None);
@@ -765,6 +775,8 @@ pub struct Outer {
     pub inner: bool,
     /// Set when these rows are few. They are read first, and only the rows with their keys after that.
     pub first: Option<First>,
+    /// Where these rows look for the keys of the groups, to be dropped early.
+    pub tell: Option<Wanted>,
 }
 
 #[derive(Debug, Clone)]
@@ -1465,7 +1477,7 @@ fn join(j: &HashJoinExec) -> Result<Option<Plan>> {
         return Ok(None);
     }
     let nulls = j.null_equality() == NullEquality::NullEqualsNull;
-    let outer = Outer { plan: j.left().clone(), key: left.clone(), nulls, inner, first: None };
+    let outer = Outer { plan: j.left().clone(), key: left.clone(), nulls, inner, first: None, tell: None };
     if let Some(what) = lookup(j.right(), c)? {
         return Ok(Some(Arc::new(GroupExec::new(Some(outer), j.right().clone(), what, j.schema(), None)?)));
     }

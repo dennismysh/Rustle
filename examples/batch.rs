@@ -47,6 +47,10 @@ async fn one(job: &serde_json::Value) -> rustle_lang::error::Result<String> {
     db.json(plan).await
 }
 
+/// The same as `rustle` has, so that measuring this says something about that.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     let work = || {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap();

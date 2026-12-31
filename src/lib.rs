@@ -183,33 +183,39 @@ impl Database {
         store.remember = self.remember.clone();
         // Tables as they are stored, and what the rules leave of them. A query only ever gets the second.
         let (mut open, mut seen) = (HashMap::new(), HashMap::new());
+        // Opening them together takes less time, and so does planning once.
+        let mut next = plan::tables(&q.schema, given, main, ty);
+        store.warm(&self.engine, &q.schema, &next);
+        next.reverse();
         loop {
-            match plan::plan(&q.schema, &seen, given, main, ty, inner) {
-                Ok(p) => {
-                    if check {
-                        store.check_references(&self.engine, &q.schema, &open).await?;
-                    }
-                    return Ok(p);
-                }
-                Err(plan::Failure::Error(e)) => return Err(e),
-                Err(plan::Failure::Open(t)) if never == Some(&t) => {
-                    let m = format!("what to ask for `{t}` depends on `{t}` itself, so the answers could never settle");
-                    return Err(Error::Data(m));
-                }
-                Err(plan::Failure::Open(t)) => {
-                    let s = loop {
-                        match plan::visible(&q.schema, &q.rules, &open, given, &t) {
-                            Ok(s) => break s,
-                            Err(plan::Failure::Error(e)) => return Err(e),
-                            Err(plan::Failure::Open(raw)) => {
-                                let s = store.open(&self.engine, &q.schema, &raw, check).await?;
-                                open.insert(raw, s);
-                            }
+            let t = match next.pop() {
+                Some(t) => t,
+                None => match plan::plan(&q.schema, &seen, given, main, ty, inner) {
+                    Ok(p) => {
+                        if check {
+                            store.check_references(&self.engine, &q.schema, &open).await?;
                         }
-                    };
-                    seen.insert(t, s);
-                }
+                        return Ok(p);
+                    }
+                    Err(plan::Failure::Error(e)) => return Err(e),
+                    Err(plan::Failure::Open(t)) => t,
+                },
+            };
+            if never == Some(&t) {
+                let m = format!("what to ask for `{t}` depends on `{t}` itself, so the answers could never settle");
+                return Err(Error::Data(m));
             }
+            let s = loop {
+                match plan::visible(&q.schema, &q.rules, &open, given, &t) {
+                    Ok(s) => break s,
+                    Err(plan::Failure::Error(e)) => return Err(e),
+                    Err(plan::Failure::Open(raw)) => {
+                        let s = store.open(&self.engine, &q.schema, &raw, check).await?;
+                        open.insert(raw, s);
+                    }
+                }
+            };
+            seen.insert(t, s);
         }
     }
 

@@ -17,12 +17,15 @@ use crate::plan::Source;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema as ArrowSchema, TimeUnit};
 use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::common::runtime::SpawnedTask;
 use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::functions::expr_fn as sf;
 use datafusion::functions_aggregate::expr_fn as af;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::*;
 use datafusion::prelude::CsvReadOptions;
+#[cfg(not(target_family = "wasm"))]
+use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use remote::{Product, Promises, Remote};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -56,12 +59,17 @@ pub struct Sample {
     pub absent: Vec<String>,
 }
 
+/// A file that is being opened on another thread, which stops if nobody waits for it any more.
+type Opening = SpawnedTask<Result<LogicalPlan>>;
+
 pub struct Store {
     places: Vec<PathBuf>,
     budget: Arc<Budget>,
     /// The same, once they're needed. Databases stay connected until the query is done.
     ready: Vec<Place>,
     raw: HashMap<String, Raw>,
+    /// Files that are being opened already.
+    ahead: HashMap<PathBuf, Opening>,
     /// Types of ID columns, by table.
     ids: HashMap<String, DataType>,
     /// Every table, if they are given.
@@ -98,7 +106,16 @@ fn is_int(e: &Expr) -> Expr {
 
 impl Store {
     pub fn new(places: Vec<PathBuf>, budget: Arc<Budget>) -> Store {
-        Store { places, budget, ready: vec![], raw: HashMap::new(), ids: HashMap::new(), samples: None, remember: None }
+        Store {
+            places,
+            budget,
+            ready: vec![],
+            raw: HashMap::new(),
+            ahead: HashMap::new(),
+            ids: HashMap::new(),
+            samples: None,
+            remember: None,
+        }
     }
 
     pub fn find(dir: &Path, t: &Table) -> Option<PathBuf> {
@@ -166,7 +183,7 @@ impl Store {
                         None => ENDINGS.iter().map(|x| format!("{}.{x}", t.name)).collect(),
                     };
                     match names.iter().find_map(|n| files.find(n)) {
-                        Some(p) => (Self::file(e, t, &p).await?, "the files given".into()),
+                        Some(p) => (Self::file(e, t, &p, None).await?, "the files given".into()),
                         None => continue,
                     }
                 }
@@ -175,7 +192,10 @@ impl Store {
                         Self::twice(dir, t)?;
                         let print = self.remember.as_ref().and_then(|_| passed::print(&p));
                         (
-                            Raw { file: print.map(|x| (p.clone(), x)), ..Self::file(e, t, &p).await? },
+                            Raw {
+                                file: print.map(|x| (p.clone(), x)),
+                                ..Self::file(e, t, &p, self.ahead.remove(&p)).await?
+                            },
                             p.display().to_string(),
                         )
                     }
@@ -199,7 +219,29 @@ impl Store {
         Ok(Some(raw))
     }
 
-    async fn file(e: &Engine, t: &Table, p: &Path) -> Result<Raw> {
+    /// Starts to open Parquet files that will be needed, on other threads. Problems wait until the table is opened.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn warm(&mut self, e: &Engine, schema: &Schema, tables: &[String]) {
+        if self.samples.is_some() || tables.len() < 2 {
+            return;
+        }
+        for t in tables.iter().filter_map(|t| schema.table(t)) {
+            for dir in self.places.iter().filter(|p| !p.to_str().is_some_and(remote::is_database)) {
+                if let Some(p) = Self::find(dir, t)
+                    && p.extension().is_some_and(|x| x == "parquet")
+                    && let Some(path) = p.to_str()
+                {
+                    let plan = SpawnedTask::spawn(parquet(e.context().clone(), path.into()));
+                    self.ahead.insert(p, plan);
+                }
+            }
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    pub fn warm(&mut self, _: &Engine, _: &Schema, _: &[String]) {}
+
+    #[cfg_attr(target_family = "wasm", allow(unused_variables))]
+    async fn file(e: &Engine, t: &Table, p: &Path, ahead: Option<Opening>) -> Result<Raw> {
         let path = p.to_str().ok_or_else(|| Error::Data("file names must be valid text".into()))?;
         if json_file::is(p) {
             return Ok(Raw {
@@ -226,8 +268,11 @@ impl Store {
             }
             #[cfg(not(target_family = "wasm"))]
             Some("parquet") | None => {
-                let options = datafusion::prelude::ParquetReadOptions::default();
-                (e.context().read_parquet(path, options).await?.into_unoptimized_plan(), false)
+                let plan = match ahead {
+                    Some(plan) => plan.join().await.map_err(|e| Error::Engine(e.to_string()))??,
+                    None => parquet(e.context().clone(), path.into()).await?,
+                };
+                (plan, false)
             }
             #[cfg(target_family = "wasm")]
             Some("parquet") => return Err(Error::Unsupported("reading Parquet files in a web page".into())),
@@ -586,6 +631,17 @@ impl Store {
         }
         Ok(())
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn parquet(c: SessionContext, path: String) -> Result<LogicalPlan> {
+    let plan = c.read_parquet(path, ParquetReadOptions::default()).await?.into_unoptimized_plan();
+    // Planning will ask how many rows there are and how they differ, which can be worked out meanwhile.
+    if let LogicalPlan::TableScan(t) = &plan {
+        let table = datafusion::datasource::source_as_provider(&t.source)?;
+        tokio::spawn(async move { table.scan(&c.state(), Some(&[]), &[], None).await.map(drop) });
+    }
+    Ok(plan)
 }
 
 /// Whether a CSV ends inside a value in quotes. Readers take that as the end of the value.

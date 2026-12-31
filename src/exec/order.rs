@@ -102,7 +102,8 @@ impl Order<'_> {
             old.cols.extend(new.cols);
             let full = Arc::new(Schema::new(old.cols.iter().map(|c| fields[*c].clone()).collect::<Vec<_>>()));
             let key = Arc::new(Column::new(fields[key].name(), k));
-            let outer = Outer { plan: old.rows.clone(), key, nulls: new.nulls, inner: new.inner, first: None };
+            let outer =
+                Outer { plan: old.rows.clone(), key, nulls: new.nulls, inner: new.inner, first: None, tell: None };
             old.rows = Arc::new(GroupExec::new(Some(outer), new.rows, new.what, full, None)?);
             old.what = table(&old.rows.schema(), unique)?;
             old.inner |= new.inner;
@@ -156,7 +157,7 @@ impl Order<'_> {
             cols.extend(&s.cols);
             let full = Arc::new(Schema::new(cols.iter().map(|c| fields[*c].clone()).collect::<Vec<_>>()));
             let key = Arc::new(Column::new(plan.schema().field(k).name(), k));
-            let outer = Outer { plan: plan.clone(), key, nulls: s.nulls, inner: s.inner, first: None };
+            let outer = Outer { plan: plan.clone(), key, nulls: s.nulls, inner: s.inner, first: None, tell: None };
             *plan = Arc::new(GroupExec::new(Some(outer), s.rows, s.what, full, None)?);
         }
         let [(left, mut own), (right, more)] = sides;
@@ -224,7 +225,7 @@ impl Order<'_> {
             let keep: Vec<usize> = (0..at.len()).filter(|i| keep(&at[*i])).collect();
             let (from, first) = self.first(rows, &key, &plan, &s)?;
             rows = rows.map(|r| r * s.share(self.files));
-            let outer = Outer { plan, key, nulls: s.nulls, inner: s.inner, first };
+            let outer = Outer { plan, key, nulls: s.nulls, inner: s.inner, first, tell: None };
             let from = self.rewrite(from)?;
             let some = (keep.len() < at.len()).then(|| keep.clone());
             plan = Arc::new(GroupExec::new(Some(outer), from, s.what, full, some)?);
