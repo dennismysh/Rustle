@@ -57,3 +57,10 @@ async fn a_folder_can_be_added() {
     let schema = include_str!("../examples/shop/schema.rustle");
     assert_eq!(run(&db, &format!("{schema}\ncustomers | count")).await.unwrap().lines().count(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unclosed_quote_is_an_error_in_memory_too() {
+    let db = files(&[("cities.csv", "id,name\n1,\"Durham\n2,\"Boone\"\n3,Cary\n")]).await;
+    let e = run(&db, &format!("{SCHEMA} cities | count")).await.unwrap_err();
+    assert!(e.contains("cities.csv") && e.contains("line 2 "), "{e}");
+}

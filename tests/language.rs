@@ -564,11 +564,48 @@ async fn texts_are_read_and_written() {
 #[tokio::test]
 async fn an_unclosed_quote_is_an_error() {
     let table = "table t { key id: Id  x: Text }\n t | sort id";
-    let d = folder("quote", &[("t.csv", "id,x\n1,\"a\n2,b\n3,c\n")]);
-    let e = run(&d, table).await.unwrap_err();
-    assert!(e.contains("quote"), "{e}");
-    let d = folder("quoted", &[("t.csv", "id,x\n1,\"a\nb \"\"c\"\"\"\n2,b\n")]);
-    assert_eq!(run(&d, table).await.unwrap().len(), 2);
+    for (name, file, line) in [
+        ("end", "id,x\n1,\"a\n2,b\n3,c\n", 2),
+        // The quotes that follow would close the value again, with rows inside of it.
+        ("later", "id,x\n0,z\n1,\"a\n2,\"b\"\n3,c\n", 3),
+        ("twice", "id,x\n1,\"a\n2,b\n3,\"c\n4,d\n", 2),
+        ("first", "x,id\n\"a,1\n\"b\",2\n\"c\",3\n", 2),
+        ("header", "id,\"x\n1,\"a\"\n2,b\n", 1),
+        ("spaces", "id,x\n1,\"a\" \"\n2,b\n", 2),
+        ("slash", "id,x\n1,\"a\\\"b\"\n2,b\n", 2),
+        ("old", "id,x\r1,\"a\r2,\"b\"\r", 2),
+    ] {
+        let d = folder(&format!("quote-{name}"), &[("t.csv", file)]);
+        let e = run(&d, table).await.unwrap_err();
+        assert!(e.contains("in quotes") && e.contains(&format!("line {line} ")), "{name}: {e}");
+    }
+    for (name, file, rows) in [
+        ("lines", "id,x\n1,\"a\nb \"\"c\"\"\"\n2,b\n", 2),
+        ("empty", "id,x\r\n1,\"\"\r\n2,\"\"\"\"\r\n3,\"a\"", 3),
+        ("inside", "id,x\n1,5\" pipe\n2,b\n", 2),
+        ("space", "id,x\n1,\"a\" \n2,\"b\"\n", 2),
+        ("mark", "\u{feff}\"id\",\"x\"\n1,\"a\"\n2,b\n", 2),
+    ] {
+        let d = folder(&format!("quoted-{name}"), &[("t.csv", file)]);
+        assert_eq!(run(&d, table).await.unwrap().len(), rows, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn line_breaks_in_a_large_file() {
+    // Over 10 MB, files are read in parts. Lines inside of these values look like rows.
+    let lines = "7,8,filler to make the file large enough\n".repeat(100);
+    let mut file = String::from("id,n,x\n");
+    for i in 0..3000 {
+        file += &format!("{i},1,\"{lines}\"\n");
+    }
+    assert!(file.len() > 11_000_000);
+    let d = folder("large-lines", &[("t.csv", &file)]);
+    let table = "table t { key id: Id  n: Int  x: Text }\n";
+    assert_eq!(
+        run(&d, &format!("{table}t | group n | select {{ n, c: rows | count }}")).await.unwrap(),
+        [r#"{"n":1,"c":3000}"#]
+    );
 }
 
 const PARCELS: &str = "type Money = Decimal\ntype Weight = Decimal\ntype Code = Text\ntype Day = Date\ntype Place = Int
