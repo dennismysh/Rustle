@@ -1,6 +1,7 @@
 //! Opening files as tables: finding them, giving columns their Rustle types, and checking the data.
 mod csv_file;
 mod draft;
+mod folder;
 pub mod passed;
 pub use draft::draft;
 pub mod json_file;
@@ -30,7 +31,7 @@ use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use remote::{Product, Promises, Remote};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Where tables can be.
 enum Place {
@@ -77,6 +78,28 @@ pub struct Store {
     pub samples: Option<Arc<HashMap<String, Sample>>>,
     /// The folder that remembers which files passed their checks, if any does.
     pub remember: Option<PathBuf>,
+    /// The files that were opened.
+    pub seen: Seen,
+}
+
+/// Files as they were before anything was read of them. A query reads a file several times, so one that changes
+/// meanwhile could give an answer that is true of neither version.
+pub type Seen = Arc<Mutex<HashMap<PathBuf, String>>>;
+
+/// Keeps how a file is now, unless it has been seen before.
+fn see(seen: &Seen, p: &Path) {
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains_key(p)
+        && let Some(now) = passed::stamp(p)
+    {
+        seen.insert(p.into(), now);
+    }
+}
+
+/// A file that isn't any more what it was.
+pub fn changed(seen: &Seen) -> Option<PathBuf> {
+    let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    seen.iter().find(|(p, was)| passed::stamp(p).as_ref() != Some(*was)).map(|x| x.0.clone())
 }
 
 /// What a table's file can end in.
@@ -116,6 +139,7 @@ impl Store {
             ids: HashMap::new(),
             samples: None,
             remember: None,
+            seen: Seen::default(),
         }
     }
 
@@ -128,7 +152,9 @@ impl Store {
 
     /// The same table as a CSV and as Parquet can hold different rows, so neither is picked.
     fn twice(dir: &Path, t: &Table) -> Result<()> {
-        let all: Vec<_> = ENDINGS.iter().map(|x| dir.join(format!("{}.{x}", t.name))).filter(|p| p.exists()).collect();
+        let files = ENDINGS.iter().map(|x| dir.join(format!("{}.{x}", t.name))).filter(|p| p.exists());
+        let folder = Some(dir.join(&t.name)).filter(|p| folder::is(p, "parquet"));
+        let all: Vec<_> = files.chain(folder).collect();
         match &all[..] {
             [a, b, ..] if t.from.is_none() => Err(Error::Data(format!(
                 "table `{}` is in two places: {} and {}; remove one, or say `table {} from \"FILE\"`",
@@ -191,6 +217,7 @@ impl Store {
                 Place::Folder(dir) => match Self::find(dir, t) {
                     Some(p) => {
                         Self::twice(dir, t)?;
+                        see(&self.seen, &p);
                         let print = self.remember.as_ref().and_then(|_| passed::print(&p));
                         (
                             Raw {
@@ -233,9 +260,9 @@ impl Store {
             for dir in self.places.iter().filter(|p| !p.to_str().is_some_and(remote::is_database)) {
                 if let Some(p) = Self::find(dir, t)
                     && p.extension().is_some_and(|x| x == "parquet")
-                    && let Some(path) = p.to_str()
                 {
-                    let plan = SpawnedTask::spawn(parquet(e.context().clone(), path.into()));
+                    see(&self.seen, &p);
+                    let plan = SpawnedTask::spawn(parquet(e.context().clone(), p.clone()));
                     self.ahead.insert(p, plan);
                 }
             }
@@ -246,7 +273,9 @@ impl Store {
 
     #[cfg_attr(target_family = "wasm", allow(unused_variables))]
     async fn file(e: &Engine, t: &Table, p: &Path, ahead: Option<Opening>) -> Result<Raw> {
-        let path = p.to_str().ok_or_else(|| Error::Data("file names must be valid text".into()))?;
+        // Files in memory go by the names they were given.
+        let path = if e.given().is_some() { p.to_str().map(String::from) } else { folder::exact(p) };
+        let path = path.ok_or_else(|| Error::Data("file names must be valid text".into()))?;
         if json_file::is(p) {
             return Ok(Raw {
                 plan: json_file::table(e, t, p).await?,
@@ -259,26 +288,30 @@ impl Store {
         let (plan, text) = match p.extension().and_then(|x| x.to_str()) {
             Some("csv") => {
                 let breaks = csv_file::check(e, p).await?;
-                let found = e.context().read_csv(path, CsvReadOptions::new().schema_infer_max_records(0)).await?;
+                let paths = if p.is_dir() { csv_file::parts(p)? } else { vec![path] };
+                let first = CsvReadOptions::new().schema_infer_max_records(0);
+                let found = e.context().read_csv(&paths[0], first).await?;
                 let text: Vec<Field> =
                     found.schema().fields().iter().map(|f| Field::new(f.name(), DataType::Utf8, true)).collect();
                 let schema = ArrowSchema::new(text);
                 // Large files are read in parts that start at a line, which has to be the start of a row.
                 let how = CsvReadOptions::new().schema(&schema).newlines_in_values(breaks);
-                let df = e.context().read_csv(path, how).await?;
+                let df = e.context().read_csv(paths, how).await?;
                 (df.into_unoptimized_plan(), true)
             }
             #[cfg(not(target_family = "wasm"))]
             Some("parquet") | None => {
                 let plan = match ahead {
                     Some(plan) => plan.join().await.map_err(|e| Error::Engine(e.to_string()))??,
-                    None => parquet(e.context().clone(), path.into()).await?,
+                    None => parquet(e.context().clone(), p.into()).await?,
                 };
                 (plan, false)
             }
             #[cfg(target_family = "wasm")]
             Some("parquet") => return Err(Error::Unsupported("reading Parquet files in a web page".into())),
-            _ => return Err(Error::Unsupported(format!("reading {path}; use a .csv, .json or .parquet file"))),
+            _ => {
+                return Err(Error::Unsupported(format!("reading {}; use a .csv, .json or .parquet file", p.display())));
+            }
         };
         let has = |n: &str| plan.schema().has_column_with_unqualified_name(n);
         let stored = || t.fields.iter().filter(|f| f.1 != Ty::Auto).map(|f| &f.0);
@@ -286,9 +319,16 @@ impl Store {
             return Err(Error::Data(format!("table `{}` has no column `{}` in its file", t.name, t.column(n))));
         }
         let mut raw = Raw { plan, text, json: false, remote: None, file: None };
-        if !t.columns.is_empty() {
-            let cols = stored().map(|n| col(t.column(n)).alias(n));
-            raw.plan = LogicalPlanBuilder::from(raw.plan).project(cols.collect::<Vec<_>>())?.build()?;
+        // Pandas and others store a column without any values as one without a type.
+        let bare = |n: &str| raw.plan.schema().field_with_unqualified_name(n).is_ok_and(|f| f.data_type().is_null());
+        if !t.columns.is_empty() || stored().any(|n| bare(t.column(n))) {
+            let cols = t.fields.iter().filter(|f| f.1 != Ty::Auto).map(|(n, ty)| {
+                let c = col(t.column(n));
+                let none = if *plain(ty).0 == Ty::Decimal { DataType::Decimal128(1, 0) } else { DataType::Utf8 };
+                if bare(t.column(n)) { cast(c, none).alias(n) } else { c.alias(n) }
+            });
+            let cols: Vec<_> = cols.collect();
+            raw.plan = LogicalPlanBuilder::from(raw.plan).project(cols)?.build()?;
         }
         Ok(raw)
     }
@@ -384,6 +424,13 @@ impl Store {
                     Fit::Unless(odd, what) => broken.push((odd, what.into(), n, None)),
                 }
             }
+            // A database gives an id as it is stored, and the key that it refers to can be in another place.
+            if remote.is_some() && from.is_string() && matches!(ty, Ty::Id(_) | Ty::Loose(_)) {
+                let (Ty::Id(to) | Ty::Loose(to)) = ty else { unreachable!() };
+                if let Fit::Unless(odd, what) = misfit(ty, self.id_type(e, schema, to).await?.as_ref(), &from, &c) {
+                    broken.push((odd, format!("{what}, as the key of `{to}` is"), n, None));
+                }
+            }
             let x = match ty {
                 Ty::Enum(name) => {
                     let mut k = case(cast(c.clone(), DataType::Utf8));
@@ -400,7 +447,12 @@ impl Store {
                     k
                 }
                 Ty::Decimal => match (&from, widths.get(n)) {
-                    (_, Some((p, s))) => cast(c.clone(), DataType::Decimal128(*p, *s)),
+                    (_, Some((p, s))) => {
+                        let to = DataType::Decimal128(*p, *s);
+                        let odd = c.clone().is_not_null().and(try_cast(c.clone(), to.clone()).is_null());
+                        broken.push((odd, "a value that isn't a plain decimal like 12.50".into(), n, None));
+                        cast(c.clone(), to)
+                    }
                     (DataType::Decimal128(..), _) => c.clone(),
                     (DataType::Decimal32(p, s) | DataType::Decimal64(p, s), _) => {
                         cast(c.clone(), DataType::Decimal128(*p, *s))
@@ -444,11 +496,22 @@ impl Store {
                     DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _)
                         if f.data_type().is_numeric() =>
                     {
+                        let odd = c.clone().is_not_null().and(vector::read(c.clone()).is_null());
+                        broken.push((
+                            odd,
+                            "a list with none in it, or with something that isn't a number".into(),
+                            n,
+                            None,
+                        ));
                         cast(c.clone(), vector::arrow())
                     }
                     t => return Err(Error::Data(format!("`{table}.{n}` is stored as {t}, not as a list of numbers"))),
                 },
                 Ty::Bool => cast(c.clone(), DataType::Boolean),
+                // Other tools count in seconds or nanoseconds.
+                Ty::Duration if matches!(from, DataType::Duration(_)) => {
+                    cast(cast(c.clone(), DataType::Duration(TimeUnit::Microsecond)), DataType::Int64)
+                }
                 Ty::Int | Ty::Duration => cast(c.clone(), DataType::Int64),
                 Ty::Date => cast(c.clone(), DataType::Date32),
                 Ty::Instant => cast(c.clone(), DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))),
@@ -636,8 +699,30 @@ impl Store {
 }
 
 #[cfg(not(target_family = "wasm"))]
-async fn parquet(c: SessionContext, path: String) -> Result<LogicalPlan> {
-    let plan = c.read_parquet(path, ParquetReadOptions::default()).await?.into_unoptimized_plan();
+async fn parquet(c: SessionContext, path: PathBuf) -> Result<LogicalPlan> {
+    let odd = |p: &Path| Error::Data(format!("file names must be valid text: {}", p.display()));
+    let one = folder::exact(&path).ok_or_else(|| odd(&path))?;
+    let files = if path.is_dir() { Some(folder::files(&path, "parquet")?) } else { None };
+    // An empty file would only be passed over.
+    if let Some(f) = files.iter().flat_map(|f| &f.all).find(|f| std::fs::metadata(f).is_ok_and(|m| m.len() == 0)) {
+        return Err(Error::Data(format!("{} is empty, which a Parquet file never is", f.display())));
+    }
+    let frame = match files.filter(|f| !f.usual) {
+        None => c.read_parquet(one, ParquetReadOptions::default()).await?,
+        Some(files) => {
+            // Given several places, DataFusion takes the columns of the first.
+            let (mut paths, mut schemas) = (vec![], vec![]);
+            for f in &files.all {
+                let f = folder::exact(f).ok_or_else(|| odd(f))?;
+                let one = c.read_parquet(&f, ParquetReadOptions::default()).await?;
+                schemas.push(one.schema().as_arrow().clone());
+                paths.push(f);
+            }
+            let all = ArrowSchema::try_merge(schemas).map_err(|e| Error::Data(format!("{}: {e}", path.display())))?;
+            c.read_parquet(paths, ParquetReadOptions::default().schema(&all)).await?
+        }
+    };
+    let plan = frame.into_unoptimized_plan();
     // Planning will ask how many rows there are and how they differ, which can be worked out meanwhile.
     if let LogicalPlan::TableScan(t) = &plan {
         let table = datafusion::datasource::source_as_provider(&t.source)?;

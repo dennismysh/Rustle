@@ -29,6 +29,11 @@ A value that its column's type can't hold as it is, such as `1.5` for an `Int`, 
 So does a CSV value without its closing quote, with the line it starts on: it would swallow the rows that follow.
 `rustle check` prints the type of a query without reading data, and `rustle explain` prints the plan.
 
+A folder of files can be one table too: `orders/` or `orders.parquet/` with Parquet files, or `orders.csv/` with CSV files
+that all have the same columns in the same order. Folders inside it count, and files whose names start with `.` or `_`
+don't. A file that changes while a query reads it stops the query, since the answer could mix the old rows and the new.
+`--no-check` lets that pass, for a log that never rests.
+
 ## Get results out
 
 ```
@@ -57,7 +62,7 @@ rustle run sales.rustle --format csv | less    # table, json, csv or parquet, to
   own included, can't tell the two apart.
 - **Parquet** keeps types, nested rows and all digits. `Json` is stored as text, and a `Duration` as microseconds.
 - **A file** appears once it is whole: a query that fails leaves the old one as it was. `--out` replaces an existing file,
-  but never one that holds a table of the schema.
+  but never one that holds a table of the schema, and it never adds a file to a folder that is one.
 
 ## Try it in a browser
 
@@ -674,6 +679,7 @@ python3 tests/differential/from_sql.py 1000 1      # `rustle from-sql`: random S
 python3 tests/differential/formats.py 1000 1       # CSV, Parquet and tables against the JSON of the same query (needs pyarrow)
 python3 tests/differential/mcp_client.py        # the server through the official Python SDK (pip install mcp)
 python3 tests/differential/named.py 1000 1      # named types: the same answers as plain ones, or a message with the name
+python3 tests/differential/twice.py 3000 1      # totals that count a stored number twice: refused, every one
 RULES=1 python3 tests/differential/random_queries.py              # rules, against a shop without the hidden rows
 JSON=1 python3 tests/differential/random_queries.py               # the same from JSON files, written in many ways
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables

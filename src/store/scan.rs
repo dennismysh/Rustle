@@ -278,7 +278,13 @@ impl Shared {
             format!("({})", ts.join(word))
         };
         match t {
-            Test::Null(i, yes) => format!("{} IS {}NULL", self.columns[*i].sql, if *yes { "" } else { "NOT " }),
+            Test::Null(i, yes) => {
+                let c = &self.columns[*i];
+                // MySQL reads a date like `0000-00-00` as nothing, though it isn't NULL.
+                let zero = p == Product::MySql && matches!(c.kind, Kind::Date | Kind::Instant);
+                let c = if zero { c.select(p) } else { c.sql.clone() };
+                format!("{c} IS {}NULL", if *yes { "" } else { "NOT " })
+            }
             Test::Is(i, yes) => match (p, yes) {
                 (Product::Postgres, true) => self.columns[*i].sql.clone(),
                 (Product::Postgres, false) => format!("NOT {}", self.columns[*i].sql),
@@ -287,19 +293,19 @@ impl Shared {
             Test::And(ts) => all(ts, " AND ", binds),
             Test::Or(ts) => all(ts, " OR ", binds),
             Test::In(_, vs) if vs.is_empty() => "1 = 0".into(),
-            Test::In(i, vs) => {
-                let vs: Vec<_> = vs.iter().map(|v| self.value(*i, v, binds)).collect();
-                format!("{} IN ({})", self.compared(*i), vs.join(", "))
+            Test::In(i, all) => {
+                let vs: Vec<_> = all.iter().map(|v| self.value(*i, v, binds)).collect();
+                format!("{} IN ({})", self.found_in(*i, all), vs.join(", "))
             }
-            Test::Compare(i, op, v) => {
-                let v = self.value(*i, v, binds);
+            Test::Compare(i, op, wanted) => {
+                let v = self.value(*i, wanted, binds);
                 // SQLite stores 0.1 as a number next to it, which could land on the wrong side.
                 let op = match (p, op) {
                     (Product::Sqlite, Operator::Lt) => &Operator::LtEq,
                     (Product::Sqlite, Operator::Gt) => &Operator::GtEq,
                     _ => op,
                 };
-                format!("{} {op} {v}", self.compared(*i))
+                format!("{} {op} {v}", self.found_in(*i, std::slice::from_ref(wanted)))
             }
         }
     }
@@ -307,6 +313,17 @@ impl Shared {
     fn compared(&self, i: usize) -> String {
         let c = &self.columns[i];
         if c.kind == Kind::Printed { c.select(self.remote.product) } else { c.sql.clone() }
+    }
+
+    /// The column, to compare with these values. MySQL can't compare a column of a smaller alphabet with letters that
+    /// it lacks.
+    fn found_in(&self, i: usize, vs: &[ScalarValue]) -> String {
+        let more = |v| matches!(value(v), Some(Value::Text(s)) if !s.is_ascii());
+        let c = self.compared(i);
+        if self.remote.product == Product::MySql && vs.iter().any(more) {
+            return format!("CONVERT({c} USING utf8mb4)");
+        }
+        c
     }
 
     fn value(&self, i: usize, v: &ScalarValue, binds: &mut Vec<String>) -> String {

@@ -86,6 +86,14 @@ pub struct Source {
     pub plan: LogicalPlan,
 }
 
+/// The row of a table that a parameter refers to.
+pub struct Given {
+    pub table: String,
+    pub key: Expr,
+    /// Gives one row if it's there.
+    pub found: LogicalPlan,
+}
+
 pub enum Failure {
     /// Planning stopped because it needs this table opened first.
     Open(String),
@@ -125,6 +133,8 @@ pub struct Planner<'a> {
     params: HashMap<String, Val>,
     /// Every table asked for so far, in that order.
     asked: Vec<String>,
+    /// Rows that a parameter refers to, which have to be there.
+    given: Vec<Given>,
     /// Hears about each new one.
     tell: Option<Tell<'a>>,
     frames: Vec<Frame>,
@@ -375,6 +385,7 @@ impl<'a> Planner<'a> {
             sources,
             params: HashMap::new(),
             asked: vec![],
+            given: vec![],
             tell: None,
             frames: vec![],
             env: HashMap::new(),
@@ -438,7 +449,7 @@ pub fn tables(schema: &Schema, params: &HashMap<String, Core>, main: &Core, ty: 
 }
 
 /// Plans a whole query. The output has a column per field, or one called `value`. With `inner`, the
-/// fields are those of a record inside each row.
+/// fields are those of a record inside each row. Beside it come the rows that have to be there for the answer to be right.
 pub fn plan(
     schema: &Schema,
     sources: &HashMap<String, Source>,
@@ -446,7 +457,7 @@ pub fn plan(
     main: &Core,
     ty: &Ty,
     inner: &[String],
-) -> R<LogicalPlan> {
+) -> R<(LogicalPlan, Vec<Given>)> {
     let mut p = Planner::new(schema, sources, params)?;
     let (row, order) = if matches!(ty, Ty::Coll(_)) {
         let (rel, out) = p.coll(main)?;
@@ -495,7 +506,7 @@ pub fn plan(
     if let Some(o) = order {
         b = b.sort(sort_exprs(&o))?;
     }
-    Ok(b.project(cols)?.build()?)
+    Ok((b.project(cols)?.build()?, p.given))
 }
 
 /// The rows of a table that the rules let anyone see, with the columns of its source. An optional reference to a
@@ -1135,6 +1146,14 @@ impl Planner<'_> {
                 let plan = self.top().rel.plan.clone();
                 let k = Scalar::new(t.ident[0].clone(), t.ident[0].get_type(t.plan.schema())?);
                 let (_, on) = align(&k, key, false);
+                // Only a parameter gives a key as a plain value.
+                let plain = matches!(&key.e, Expr::Literal(v, _) if !v.is_null());
+                if plain && !loose && !self.given.iter().any(|g| g.table == table && g.key == key.e) {
+                    let test = k.e.clone().eq(on.e.clone());
+                    let found = LogicalPlanBuilder::from(t.plan.clone()).filter(test)?;
+                    let found = found.project([k.e.clone()])?.limit(0, Some(1))?.build()?;
+                    self.given.push(Given { table: table.into(), key: key.e.clone(), found });
+                }
                 // Knowing that a key appears once makes for a simpler join.
                 let marked = |c: Column| {
                     let e = Expr::Column(c.clone());
@@ -2524,14 +2543,13 @@ impl Planner<'_> {
     ) -> R<(Rel, Vec<Expr>)> {
         let from = self.coll(src)?;
         self.enter(from, *slot);
-        let start = self.scalar(start)?;
         let me = |c: &Core| matches!(c, Core::Var(s) if s == acc);
         let add = match step {
             Core::Bin(Op::Add, a, b) if me(a) && !mentions(b, *acc) => b,
             Core::Bin(Op::Add, a, b) if me(b) && !mentions(a, *acc) => a,
             _ => return unsupported("a `scan` that does more than add to its running value"),
         };
-        let s = self.scalar(add)?;
+        let (start, s) = (self.scalar(start)?, self.scalar(add)?);
         if !matches!(s.dt, DataType::Int64 | DataType::Decimal128(..)) {
             return unsupported("a `scan` over anything but numbers");
         }

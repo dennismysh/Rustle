@@ -195,6 +195,8 @@ enum Open {
     Param(String),
     /// A year, which SQL has as a number and Rustle as its first day.
     Year,
+    /// The same from SQLite's `strftime`, which gives a text.
+    YearText,
 }
 
 /// An expression in Rustle.
