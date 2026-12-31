@@ -22,6 +22,8 @@ mod odds;
 pub mod only;
 #[cfg(not(target_family = "wasm"))]
 mod order;
+#[cfg(not(target_family = "wasm"))]
+mod pairs;
 pub mod reading;
 mod same;
 #[cfg(not(target_family = "wasm"))]

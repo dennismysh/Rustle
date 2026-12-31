@@ -185,6 +185,11 @@ pub fn rows(p: &Plan, files: &FileMetadataCache) -> Option<f64> {
     guess(p, files).map(|g| g.rows)
 }
 
+/// At least about how many distinct values there are in some columns.
+pub fn distinct(p: &Plan, columns: &[usize], files: &FileMetadataCache) -> Option<Vec<f64>> {
+    guess(p, files).map(|g| columns.iter().map(|i| g.facts.0[*i].distinct).collect())
+}
+
 /// The share of a table's rows that a plan gives.
 pub fn share(p: &Plan, files: &FileMetadataCache) -> Option<f64> {
     guess(p, files).map(|g| g.rows / g.all.max(1.0))

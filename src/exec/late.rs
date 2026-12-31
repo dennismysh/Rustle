@@ -9,6 +9,7 @@ use super::keys::IsWanted;
 use super::narrow::{lifted, narrow, widened};
 use super::odds::{Facts, known};
 use super::share::{best_asked, learns};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, Statistics};
@@ -107,7 +108,9 @@ impl FilterLate {
         if all
             && !cols
                 .iter()
-                .any(|c| collect_columns(&c.expr).iter().any(|c| schema.field(c.index()) != was.field(c.index())))
+                .flat_map(|c| collect_columns(&c.expr))
+                .map(|c| (schema.field(c.index()).data_type(), was.field(c.index()).data_type()))
+                .any(|(new, old)| new != old || matches!(new, DataType::Dictionary(..)))
         {
             return Ok(None);
         }

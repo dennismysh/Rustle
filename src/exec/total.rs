@@ -8,10 +8,13 @@ use datafusion::arrow::datatypes::*;
 use datafusion::common::{Result, ScalarValue, plan_err};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::*;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
+use datafusion::physical_expr::expressions::Literal;
 use std::sync::{Arc, LazyLock};
 
 use super::functions::{MAX_DIGITS, QUOTIENT_SCALE, divide_wide, quotient, ten};
-use super::group::{FAR, fetch_soon};
+use super::group::{FAR, Phys, fetch_soon};
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct TotalFn {
@@ -49,6 +52,107 @@ pub fn of_groups(f: &AggregateUDF) -> Option<Arc<AggregateUDF>> {
         "count" => Some(COUNTS.clone()),
         "min" | "max" => Some(Arc::new(f.clone())),
         _ => f.inner().downcast_ref::<TotalFn>().filter(|t| !t.average).map(|_| Arc::new(f.clone())),
+    }
+}
+
+/// An average made from the sum of the same numbers and how many rows there are.
+#[derive(Debug)]
+pub struct FromSum {
+    sum: Phys,
+    count: Phys,
+    out: DataType,
+}
+
+/// Adding numbers up once is enough for their sum and their average. This lists averages that a sum of the same makes
+/// needless, with the sum and the count to use instead. A sum of short decimals always fits, so nothing is lost.
+pub fn averages_from_sums(aggs: &[Arc<AggregateFunctionExpr>], rows: &Schema) -> Vec<(usize, usize, usize)> {
+    let is = |a: &AggregateFunctionExpr, average| {
+        let f = a.fun().inner().downcast_ref::<TotalFn>();
+        f.is_some_and(|t| t.average == average && !t.counts) && !a.is_distinct()
+    };
+    let every_row = |a: &AggregateFunctionExpr| {
+        a.fun().name() == "count"
+            && !a.is_distinct()
+            && a.expressions().iter().all(|e| e.downcast_ref::<Literal>().is_some_and(|l| !l.value().is_null()))
+    };
+    let Some(count) = aggs.iter().position(|a| every_row(a)) else { return vec![] };
+    let fits = |a: &AggregateFunctionExpr| {
+        matches!(a.expressions()[0].data_type(rows), Ok(DataType::Decimal64(..) | DataType::Decimal128(..=19, _)))
+    };
+    let one = |(i, a): (usize, &Arc<AggregateFunctionExpr>)| {
+        if !is(a, true) || !fits(a) {
+            return None;
+        }
+        let sum = aggs.iter().position(|s| is(s, false) && s.expressions() == a.expressions())?;
+        Some((i, sum, count))
+    };
+    aggs.iter().enumerate().filter_map(one).collect()
+}
+
+impl FromSum {
+    pub fn new(sum: Phys, count: Phys, out: DataType) -> FromSum {
+        FromSum { sum, count, out }
+    }
+}
+
+impl PartialEq for FromSum {
+    fn eq(&self, other: &Self) -> bool {
+        self.sum.eq(&other.sum) && self.count.eq(&other.count) && self.out == other.out
+    }
+}
+impl Eq for FromSum {}
+impl std::hash::Hash for FromSum {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.sum.hash(h);
+        self.count.hash(h);
+    }
+}
+impl std::fmt::Display for FromSum {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "average({}, {})", self.sum, self.count)
+    }
+}
+
+impl PhysicalExpr for FromSum {
+    fn data_type(&self, _: &Schema) -> Result<DataType> {
+        Ok(self.out.clone())
+    }
+    fn nullable(&self, _: &Schema) -> Result<bool> {
+        Ok(true)
+    }
+    fn evaluate(&self, b: &RecordBatch) -> Result<ColumnarValue> {
+        let sum = self.sum.evaluate(b)?.into_array(b.num_rows())?;
+        let count = self.count.evaluate(b)?.into_array(b.num_rows())?;
+        let (sum, count) = (sum.as_primitive::<Decimal128Type>(), count.as_primitive::<Int64Type>());
+        let ratio = Ratio::new(sum.scale());
+        let one = |(s, n): (Option<i128>, Option<i64>)| ratio.of(i256::from_i128(s?), n?);
+        let a: Decimal128Array = sum.iter().zip(count).map(one).collect();
+        Ok(ColumnarValue::Array(Arc::new(a.with_data_type(self.out.clone()))))
+    }
+    fn children(&self) -> Vec<&Phys> {
+        vec![&self.sum, &self.count]
+    }
+    fn with_new_children(self: Arc<Self>, c: Vec<Phys>) -> Result<Phys> {
+        Ok(Arc::new(FromSum::new(c[0].clone(), c[1].clone(), self.out.clone())))
+    }
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
+/// Divides sums by counts.
+struct Ratio {
+    up: i256,
+    down: i256,
+}
+
+impl Ratio {
+    fn new(scale: i8) -> Ratio {
+        let digits = QUOTIENT_SCALE as i32 - scale as i32;
+        Ratio { up: ten(digits), down: ten(-digits) }
+    }
+    fn of(&self, sum: i256, count: i64) -> Option<i128> {
+        divide_wide(sum, self.up, i256::from_i128(count as i128).wrapping_mul(self.down))
     }
 }
 
@@ -129,6 +233,10 @@ struct Totals {
 /// Numbers from here on go straight to `low`.
 const LARGE: u128 = 1 << 40;
 
+/// Totals are few up to this many, and have this many copies then.
+const FEW: usize = 64;
+const LANES: usize = 4;
+
 impl Totals {
     fn empty(&self) -> Totals {
         let count = self.count.as_ref().map(|_| vec![]);
@@ -182,12 +290,27 @@ impl Totals {
             self.settle();
         }
         self.reach += reach;
-        self.small.resize(self.low.len(), 0);
+        let n = self.low.len();
+        self.small.resize(n, 0);
         let small = &mut self.small[..];
-        for (i, x) in a.iter().enumerate() {
-            let x: i128 = (*x).into();
-            small[group(i)] += x as i64;
+        let value = |x: &T::Native| -> i64 { (*x).into() as i64 };
+        if n > FEW || a.len() < n * LANES * 4 {
+            a.iter().enumerate().for_each(|(i, x)| small[group(i)] += value(x));
+            return true;
         }
+        // Adding to the same total again has to wait for the last time to be done, and with few of them that happens
+        // all the time. So neighbouring rows go to different copies of the totals.
+        let mut lanes = [0i64; FEW * LANES];
+        let (first, rest) = a.as_chunks::<LANES>();
+        for (i, four) in first.iter().enumerate() {
+            for (j, x) in four.iter().enumerate() {
+                lanes[group(i * LANES + j) % FEW * LANES + j] += value(x);
+            }
+        }
+        for (g, s) in small.iter_mut().enumerate() {
+            *s += lanes[g * LANES..][..LANES].iter().sum::<i64>();
+        }
+        rest.iter().enumerate().for_each(|(i, x)| small[group(first.len() * LANES + i)] += value(x));
         true
     }
 
@@ -278,9 +401,8 @@ impl Totals {
             (w != LOST).then(|| i256::from_i128(low[i]).wrapping_add(i256::from_parts(0, w as i128)))
         };
         if let Some(count) = count {
-            let up = ten(QUOTIENT_SCALE as i32 - self.scale as i32);
-            let down = ten(self.scale as i32 - QUOTIENT_SCALE as i32);
-            let one = |i: usize| divide_wide(exact(i)?, up, i256::from_i128(count[i] as i128).wrapping_mul(down));
+            let ratio = Ratio::new(self.scale);
+            let one = |i: usize| ratio.of(exact(i)?, count[i]);
             let a: Decimal128Array = (0..low.len()).map(one).collect();
             return Arc::new(a.with_data_type(self.out.clone()));
         }

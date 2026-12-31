@@ -119,6 +119,74 @@ async fn decimals_are_the_same_in_any_width() {
 }
 
 #[tokio::test]
+async fn several_texts_make_one_key() {
+    use DataType::{Dictionary, Int32, Utf8, Utf8View};
+    let dir = std::env::temp_dir().join(format!("rustle-{}-texts", std::process::id()));
+    let schema = "table sales { key id: Int  a: Text  b: Text?  c: Text  d: Text  price: Decimal }\n";
+    // Files name the type a text had when it was written, and that isn't to matter. In the second half are other texts.
+    for (name, t) in [("text", Utf8), ("view", Utf8View), ("code", Dictionary(Box::new(Int32), Box::new(Utf8)))] {
+        std::fs::create_dir_all(dir.join(name).join("sales")).unwrap();
+        for half in 0..2 {
+            let ids = half * 3000..half * 3000 + 3000;
+            let text =
+                |f: &dyn Fn(i64) -> Option<String>| cast(&ids.clone().map(f).collect::<StringArray>(), &t).unwrap();
+            let prices = Decimal128Array::from_iter_values(ids.clone().map(|i| i as i128 * 7919 % 10_000));
+            let columns: Vec<(&str, ArrayRef)> = vec![
+                ("id", Arc::new(Int64Array::from_iter_values(ids.clone()))),
+                ("a", text(&|i| Some(["", "1 x", "é", "- "][(i % 3 + half) as usize].into()))),
+                ("b", text(&|i| (i % 5 > 0).then(|| ["", "1 x", "2 3 ", "y"][(i % 4) as usize].into()))),
+                ("c", text(&|i| Some(format!("{}", i % 700 / 100)))),
+                ("d", text(&|i| Some(format!("a longer text, number {}", i % 1000)))),
+                ("price", Arc::new(prices.with_precision_and_scale(15, 2).unwrap())),
+            ];
+            let rows = RecordBatch::try_from_iter_with_nullable(columns.into_iter().map(|(n, a)| (n, a, n == "b")));
+            write(&dir.join(name).join(format!("sales/{half}.parquet")), rows.unwrap());
+        }
+    }
+    let ask = async |name: &str, eager: bool, q: &str| -> (String, Vec<String>) {
+        let c = compile(&format!("{schema}{q}")).unwrap();
+        let db = Database::open(dir.join(name), Options { eager, ..Options::default() }).unwrap();
+        let plan = db.plan(&c, &HashMap::new()).await.unwrap();
+        let mut rows: Vec<String> = db.json(plan.clone()).await.unwrap().lines().map(String::from).collect();
+        rows.sort();
+        (db.explain(plan).await.unwrap(), rows)
+    };
+    for (q, together, groups) in [
+        (
+            "sales | group { a, b } as k | select { k.a, k.b, n: rows | count, s: rows | sum(price), m: rows | avg(price) }",
+            true,
+            20,
+        ),
+        (
+            "sales | where id > 100 | group { b, c, a } as k | select { k.c, k.a, k.b, m: rows | avg(price), n: rows | count }",
+            true,
+            140,
+        ),
+        // Too many to put together ahead of time.
+        (
+            "sales | group { a, d } as k | select { k.a, k.d, s: rows | sum(price), m: rows | avg(price), n: rows | count }",
+            false,
+            4000,
+        ),
+        // One of them is looked at before.
+        ("sales | where a != \"\" | group { a, b } as k | select { k.a, k.b, n: rows | count }", false, 15),
+    ] {
+        let (plan, want) = ask("text", false, q).await;
+        assert_eq!(plan.contains("together("), together, "{plan}");
+        assert_eq!(want.len(), groups, "{q}");
+        for name in ["text", "view", "code"] {
+            for eager in [false, true] {
+                let (plan, got) = ask(name, eager, q).await;
+                // Those that are written as codes are read as texts first, for now.
+                let together = eager || together && name != "code";
+                assert_eq!(plan.contains("together("), together, "{plan}");
+                assert_eq!(got, want, "{name} {eager} {q}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn groups_that_are_used_twice_are_made_once() {
     let dir = std::env::temp_dir().join(format!("rustle-{}-twice", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
