@@ -573,6 +573,9 @@ async fn an_unclosed_quote_is_an_error() {
         ("header", "id,\"x\n1,\"a\"\n2,b\n", 1),
         ("spaces", "id,x\n1,\"a\" \"\n2,b\n", 2),
         ("slash", "id,x\n1,\"a\\\"b\"\n2,b\n", 2),
+        // Proper CSV, but for a quote in a value without quotes.
+        ("comma", "id,x,y\n1,\"a,b\n2,\",c\"\n3,d,e\n", 2),
+        ("pair", "id,x,y\n1,\"a,b\n2,\"\"\",c\"\n3,d,e\n", 2),
         ("old", "id,x\r1,\"a\r2,\"b\"\r", 2),
     ] {
         let d = folder(&format!("quote-{name}"), &[("t.csv", file)]);
@@ -583,6 +586,9 @@ async fn an_unclosed_quote_is_an_error() {
         ("lines", "id,x\n1,\"a\nb \"\"c\"\"\"\n2,b\n", 2),
         ("empty", "id,x\r\n1,\"\"\r\n2,\"\"\"\"\r\n3,\"a\"", 3),
         ("inside", "id,x\n1,5\" pipe\n2,b\n", 2),
+        // Inches beside a text with lines, which doesn't end where a value could start.
+        ("inches", "id,x\n1,\"a\nb\"\n2,5\" pipe\n", 2),
+        ("letter", "id,x\n1,\"Dear Ann,\n\"\n2,\"5\"\" pipe\"\n", 2),
         ("space", "id,x\n1,\"a\" \n2,\"b\"\n", 2),
         ("mark", "\u{feff}\"id\",\"x\"\n1,\"a\"\n2,b\n", 2),
     ] {

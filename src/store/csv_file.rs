@@ -1,5 +1,9 @@
 //! Checks the quotes of CSV files. A quote that nothing closes makes the rows after it part of its value, and the reader
 //! doesn't mind: up to the end of the file, or up to the next value in quotes, those rows would be gone without a word.
+//!
+//! What is left can be proper CSV, if that next value starts with a comma: `"` closes the first one there. But each quote
+//! of a proper file opens a value, closes one or is half of a pair, so their number is even. With one missing, either the
+//! file ends inside of a value, or a later quote stands in a value without quotes, where proper files have none.
 
 use crate::error::{Error, Result};
 use crate::exec::Engine;
@@ -54,6 +58,10 @@ fn quotes<R: BufRead>(p: &Path, open: impl Fn() -> io::Result<R>) -> Result<bool
     let (mut at, mut breaks) = (At::Start, false);
     // Bytes before the buffer, and where the last value in quotes starts.
     let (mut before, mut start) = (0, 0);
+    // Whether the value in quotes has a line break, and the last byte in it that isn't a quote.
+    let (mut broken, mut last) = (false, 0);
+    // The last value that may hold rows. If its closing quote was meant to open a value, a comma or a line is before it.
+    let mut suspect = None;
     if file.fill_buf().map_err(odd)?.starts_with(b"\xef\xbb\xbf") {
         file.consume(3);
         before = 3;
@@ -73,20 +81,40 @@ fn quotes<R: BufRead>(p: &Path, open: impl Fn() -> io::Result<R>) -> Result<bool
                 At::Start if b[i] == b'"' => {
                     start = before + i as u64;
                     (i, at) = (i + 1, At::Quoted);
+                    (broken, last) = (false, 0);
                 }
-                At::Start | At::Plain => match memchr::memchr3(b',', b'\n', b'\r', &b[i..]) {
-                    Some(n) => (i, at) = (i + n + 1, At::Start),
-                    None => (i, at) = (b.len(), At::Plain),
-                },
+                At::Start | At::Plain => {
+                    let end = memchr::memchr3(b',', b'\n', b'\r', &b[i..]).map(|n| i + n);
+                    if let Some(value) = suspect
+                        && let Some(n) = memchr::memchr(b'"', &b[i..end.unwrap_or(b.len())])
+                    {
+                        let stray = open().and_then(|f| line(f, before + (i + n) as u64)).map_err(odd)?;
+                        return wrong(
+                            value,
+                            &format!(
+                                "may have rows in it: the quote on line {stray} belongs to no value, so one is missing \
+                                 before that. A value with a quote in it has to be in quotes, with that quote written twice"
+                            ),
+                        );
+                    }
+                    (i, at) = end.map_or((b.len(), At::Plain), |n| (n + 1, At::Start));
+                }
                 At::Quoted => {
                     let end = memchr::memchr(b'"', &b[i..]).map_or(b.len(), |n| i + n);
-                    breaks = breaks || memchr::memchr2(b'\n', b'\r', &b[i..end]).is_some();
+                    broken = broken || memchr::memchr2(b'\n', b'\r', &b[i..end]).is_some();
+                    last = b[i..end].last().copied().unwrap_or(last);
                     if end < b.len() {
                         at = At::Quote;
                     }
                     i = end + 1;
                 }
                 At::Quote | At::Closed => {
+                    if broken && b[i] != b'"' {
+                        breaks = true;
+                        if matches!(last, b',' | b'\n' | b'\r') {
+                            suspect = Some(start);
+                        }
+                    }
                     at = match b[i] {
                         b'"' if at == At::Quote => At::Quoted,
                         b',' | b'\n' | b'\r' => At::Start,
@@ -110,7 +138,8 @@ fn quotes<R: BufRead>(p: &Path, open: impl Fn() -> io::Result<R>) -> Result<bool
     if at == At::Quoted {
         return wrong(start, "is never closed, so everything after it would be part of it");
     }
-    Ok(breaks)
+    // The last value can end with the file.
+    Ok(breaks || at == At::Quote && broken)
 }
 
 /// The line that a place in a file is on, from 1.
