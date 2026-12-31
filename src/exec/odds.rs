@@ -34,6 +34,8 @@ struct Fact {
 #[derive(Debug, Clone)]
 pub struct Facts(Vec<Fact>);
 
+/// How long the header of a page is, about.
+const HEADER: i64 = 14;
 /// The share of rows that pass when nothing is known about a text search.
 const SEARCH: f64 = 0.05;
 /// The share that is found among other rows when nothing is known about those. It takes something to look for a few rows
@@ -58,11 +60,15 @@ impl Facts {
                     let width = match c.column_type() {
                         Type::INT32 | Type::FLOAT => 4,
                         Type::INT64 | Type::DOUBLE => 8,
-                        _ => 16,
+                        // Four bytes say how long a text is. Long texts are often alike, and then take less room.
+                        _ => {
+                            let long = c.statistics().and_then(|s| s.max_bytes_opt()).map_or(16, |x| x.len() as i64);
+                            (long + 4).min(16)
+                        }
                     };
                     // Each distinct value is stored once, ahead of the rows.
                     let distinct = match c.dictionary_page_offset() {
-                        Some(d) => (c.data_page_offset() - d) / width,
+                        Some(d) => (c.data_page_offset() - d - HEADER) / width,
                         None => g.num_rows(),
                     };
                     fact.distinct = fact.distinct.max(distinct as f64);

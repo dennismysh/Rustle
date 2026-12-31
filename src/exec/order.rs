@@ -21,6 +21,8 @@ use std::sync::Arc;
 
 /// How much longer it takes to put a row in a table of rows by key than to look one up.
 const STORE: f64 = 3.0;
+/// How long it takes to copy a value of a row, if looking up a row takes one.
+const COPY: f64 = 0.3;
 
 /// One reference to follow.
 struct Step {
@@ -118,7 +120,9 @@ impl Order<'_> {
         };
         let others = steps.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, s)| s.share(self.files));
         let here = rows * others.product::<f64>();
-        there + STORE * there * steps[i].share(self.files) < STORE * there + here
+        // What is found has to be stored with the rows there, too.
+        let more = COPY * steps[i].cols.len() as f64;
+        there + (STORE + more) * there * steps[i].share(self.files) < STORE * there + here
     }
 
     /// Where two tables were joined and steps follow references of one of them, follows those before joining if that

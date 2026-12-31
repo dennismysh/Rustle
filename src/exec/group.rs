@@ -1131,6 +1131,11 @@ fn rewrite(plan: Plan, how: &UseGroupExec) -> Result<Plan> {
         return Ok(plan);
     }
     if let Some(j) = down::<HashJoinExec>(&plan)
+        && let Some(once) = found_once(j)?
+    {
+        return rewrite(once, how);
+    }
+    if let Some(j) = down::<HashJoinExec>(&plan)
         && let Some((all, test, out)) = beside_group(j)?
     {
         let all = rewrite(all, how)?;
@@ -1178,6 +1183,71 @@ fn rewrite(plan: Plan, how: &UseGroupExec) -> Result<Plan> {
         return Ok(join(j)?.unwrap_or(plan));
     }
     Ok(plan)
+}
+
+/// Rows that are kept if there are others with their keys, and then get totals of those. Whoever has totals has others, so
+/// looking for the totals is enough.
+fn found_once(j: &HashJoinExec) -> Result<Option<Plan>> {
+    if *j.join_type() != JoinType::Left || j.filter().is_some() || j.contains_projection() {
+        return Ok(None);
+    }
+    let mut left = j.left().clone();
+    let mut names = None;
+    if let Some(p) = down::<ProjectionExec>(&left)
+        && let Some(only) = p.expr().iter().map(|e| column(&e.expr)).collect::<Option<Vec<_>>>()
+    {
+        names = Some((p.expr().to_vec(), only));
+        left = p.input().clone();
+    }
+    let Some(semi) = down::<HashJoinExec>(&left) else { return Ok(None) };
+    if *semi.join_type() != JoinType::LeftSemi
+        || semi.filter().is_some()
+        || semi.contains_projection()
+        || semi.null_equality() != j.null_equality()
+        || semi.on().len() != j.on().len()
+    {
+        return Ok(None);
+    }
+    // The totals, and which of their columns the keys are.
+    let mut totals = j.right();
+    let mut keys: Vec<_> = j.on().iter().map(|(_, r)| column(r)).collect();
+    while let Some(p) = down::<ProjectionExec>(totals) {
+        keys = keys.into_iter().map(|k| column(&p.expr()[k?].expr)).collect();
+        totals = p.input();
+    }
+    let Some(mut a) = down::<AggregateExec>(totals) else { return Ok(None) };
+    if let Some(first) = down::<AggregateExec>(a.input()).filter(|_| *a.mode() != AggregateMode::Single) {
+        a = first;
+    }
+    let by = a.group_expr();
+    if !by.is_single()
+        || by.expr().len() != keys.len()
+        || a.limit_options().is_some()
+        || !matches!(a.mode(), AggregateMode::Single | AggregateMode::Partial)
+        || !same::is_short(a.input())
+        || !same::is_short(semi.right())
+        || same::rows(a.input()) != same::rows(semi.right())
+    {
+        return Ok(None);
+    }
+    let mut left_keys = vec![];
+    for (l, k) in j.on().iter().map(|o| &o.0).zip(keys) {
+        let at = column(l).map(|i| names.as_ref().map_or(i, |n| n.1[i]));
+        let (Some(at), Some(k)) = (at, k.filter(|k| *k < by.expr().len())) else { return Ok(None) };
+        left_keys.push((at, same::value(&by.expr()[k].0, a.input())));
+    }
+    let theirs: Vec<_> = semi.on().iter().map(|(l, r)| (column(l), same::value(r, semi.right()))).collect();
+    let twice = |x: &(usize, String)| left_keys.iter().filter(|y| *y == x).count() > 1;
+    if left_keys.iter().any(twice) || !left_keys.iter().all(|(l, r)| theirs.contains(&(Some(*l), r.clone()))) {
+        return Ok(None);
+    }
+    let mut left = semi.left().clone();
+    if let Some((exprs, _)) = names {
+        left = Arc::new(ProjectionExec::try_new(exprs, left)?);
+    }
+    let (on, mode, nulls) = (j.on().to_vec(), *j.partition_mode(), j.null_equality());
+    let inner = HashJoinExec::try_new(left, j.right().clone(), on, None, &JoinType::Inner, None, mode, nulls, false)?;
+    Ok(Some(Arc::new(inner)))
 }
 
 /// Something that is put in the place of an expression, without looking for more to replace in it.
