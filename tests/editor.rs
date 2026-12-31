@@ -15,7 +15,7 @@ table orders {
 }
 table order_items { key (order, line)  order: orders  line: Int  product: products  qty: Int  price: Decimal }
 metric revenue \"Money from orders\" = orders | flatten items as i | sum(i.qty * i.price)
-fn total(o: orders) = this.o.items | sum(qty * price)
+fn total(o: orders) = o.items | sum(qty * price)
 ";
 
 /// What is offered at the `§`.

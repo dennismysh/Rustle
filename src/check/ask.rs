@@ -7,6 +7,7 @@ use super::{Checker, Rules, Schema, Ty, err};
 use crate::core::Core;
 use crate::error::{Error, Result};
 use crate::syntax::ast::Program;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug)]
 pub struct Ask {
@@ -21,7 +22,7 @@ pub struct Ask {
     pub answers: Vec<(String, Ty)>,
 }
 
-pub fn check(d: &Program, schema: &Schema, rules: &Rules) -> Result<Vec<Ask>> {
+pub fn check(d: &Program, schema: &Schema, rules: &Rules, used: &mut BTreeSet<String>) -> Result<Vec<Ask>> {
     let mut asks = vec![];
     for a in &d.asks {
         let name = &a.table;
@@ -32,6 +33,7 @@ pub fn check(d: &Program, schema: &Schema, rules: &Rules) -> Result<Vec<Ask>> {
         let all = Program { main: None, params: vec![], ..d.clone() };
         let mut c = Checker::new(&all, schema.clone(), None);
         let (ty, rows, _) = c.expr(&a.rows, &[]).map_err(|e| open(d, e))?;
+        used.append(&mut c.used);
         let row = if let Ty::Coll(k) = &ty { schema.record(&k.elem) } else { None };
         let Some(row) = row else {
             return err(a.rows.pos, format!("a model is asked about rows with named fields, and this is `{ty}`"));
