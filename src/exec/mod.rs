@@ -59,8 +59,10 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::optimizer::{Optimizer, OptimizerRule};
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::{ExecutionPlan, execute_stream};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, execute_stream};
 use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
@@ -238,6 +240,32 @@ fn sort_everything(plan: Arc<dyn ExecutionPlan>, mode: Mode) -> datafusion::erro
     Ok(changed.data)
 }
 
+/// Whether a plan gives its rows in an order that was asked for.
+fn is_sorted(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Sort(_) => true,
+        LogicalPlan::Projection(p) => is_sorted(&p.input),
+        LogicalPlan::Limit(l) => is_sorted(&l.input),
+        _ => false,
+    }
+}
+
+/// DataFusion hands sorted rows out to all threads again if something is left to compute for each of them, and takes
+/// them back in whichever order they are done. This leaves that step out.
+fn keep_order(plan: Arc<dyn ExecutionPlan>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+    if let Some(r) = group::down::<RepartitionExec>(&plan)
+        && r.input().output_partitioning().partition_count() == 1
+    {
+        return keep_order(r.input().clone());
+    }
+    let passes = group::down::<ProjectionExec>(&plan).is_some() || group::down::<GlobalLimitExec>(&plan).is_some();
+    if !passes {
+        return Ok(plan);
+    }
+    let below = keep_order(plan.children()[0].clone())?;
+    group::with_children(plan, vec![below])
+}
+
 impl Engine {
     pub fn new(options: Options) -> Result<Engine> {
         let memory = options.memory.map(|m| {
@@ -335,6 +363,29 @@ impl Engine {
         Ok(())
     }
 
+    async fn physical(ctx: &SessionContext, plan: &LogicalPlan) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        let mut state = ctx.state();
+        let physical = loop {
+            let e = match state.create_physical_plan(plan).await {
+                Ok(physical) => break physical,
+                Err(e) => e,
+            };
+            // A step may no longer show how rows are divided or sorted, after an earlier one relied on that. Moving a
+            // projection into a join can hide the column that rows are divided by, and reading decimals in 64 bits that
+            // a column has a single value. DataFusion checks it in the end and names the step. Without that one such a
+            // query runs a little slower, but it runs.
+            let text = e.to_string();
+            let mut rules = state.physical_optimizers().to_vec();
+            let n = rules.len();
+            rules.retain(|r| !text.contains(&format!("stopped holding after physical optimizer rule '{}'", r.name())));
+            if rules.len() == n {
+                return Err(e);
+            }
+            state = SessionStateBuilder::new_from_existing(state).with_physical_optimizer_rules(rules).build();
+        };
+        if is_sorted(plan) { keep_order(physical) } else { Ok(physical) }
+    }
+
     async fn stream(&self, plan: &LogicalPlan, mode: Mode) -> std::result::Result<SendableRecordBatchStream, Failure> {
         let ctx = if mode == Mode::Hash {
             self.ctx.clone()
@@ -343,8 +394,12 @@ impl Engine {
                 state(&self.options, mode, &self.memory, &self.budget).map_err(Failure::Output)?,
             )
         };
-        let mut physical = ctx.state().create_physical_plan(plan).await?;
-        physical = turns::take(sort_everything(physical, mode)?, &self.budget)?;
+        let physical = sort_everything(Engine::physical(&ctx, plan).await?, mode)?;
+        if is_sorted(plan) {
+            // Threads have to be brought together in order, and nothing above here does that.
+            debug_assert_eq!(physical.output_partitioning().partition_count(), 1);
+        }
+        let physical = turns::take(physical, &self.budget)?;
         Ok(execute_stream(physical, ctx.task_ctx())?)
     }
 
@@ -363,7 +418,7 @@ impl Engine {
 
     /// The plan DataFusion would run, as text.
     pub async fn explain(&self, plan: LogicalPlan) -> Result<String> {
-        let p = self.ctx.state().create_physical_plan(&plan).await?;
+        let p = Engine::physical(&self.ctx, &plan).await?;
         Ok(datafusion::physical_plan::displayable(p.as_ref()).indent(false).to_string())
     }
 }

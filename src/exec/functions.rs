@@ -4,6 +4,7 @@
 //! The arithmetic functions return NULL instead of wrapping, NULL spreads through whatever uses the
 //! result, and [`check`] stops the query only if such a value is really needed. Raising the error at
 //! the arithmetic itself would be wrong: the engine may compute rows the query later drops.
+use crate::syntax::literal;
 use datafusion::arrow::array::*;
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::*;
@@ -276,6 +277,59 @@ impl ScalarUDFImpl for OnlyIfFn {
     }
 }
 
+/// `same(x)` is `x`, for places where DataFusion mustn't see that it is.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct SameFn {
+    sig: Signature,
+}
+
+impl ScalarUDFImpl for SameFn {
+    fn name(&self) -> &str {
+        "same"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, t: &[DataType]) -> Result<DataType> {
+        Ok(t[0].clone())
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        Ok(args.args[0].clone())
+    }
+}
+
+/// `month_of(date)` and `year_of(date)` are the first day of its month or year. DataFusion's own function goes through
+/// nanoseconds, which only reach from 1677 to 2262.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct FirstDayFn {
+    year: bool,
+    sig: Signature,
+}
+
+impl ScalarUDFImpl for FirstDayFn {
+    fn name(&self) -> &str {
+        if self.year { "year_of" } else { "month_of" }
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Date32)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let v = ColumnarValue::values_to_arrays(&args.args)?;
+        let out: Date32Array = v[0].as_primitive::<Date32Type>().unary(|day| {
+            let (y, m, _) = literal::civil(day as i64);
+            literal::days(y, if self.year { 1 } else { m }, 1) as i32
+        });
+        // A constant has to stay a constant, whatever the number of rows.
+        if matches!(args.args[0], ColumnarValue::Scalar(_)) {
+            return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?));
+        }
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
 /// Digits after the point in a quotient or an average.
 pub const QUOTIENT_SCALE: i8 = 12;
 /// The most digits after the point that `divide` can be asked for, which leaves eight before it.
@@ -384,6 +438,17 @@ static ONLY_IF: LazyLock<Arc<ScalarUDF>> =
 /// Marked volatile so the optimizer never moves it to rows the query hasn't asked for.
 static CHECK: LazyLock<Arc<ScalarUDF>> =
     LazyLock::new(|| Arc::new(CheckFn { sig: Signature::variadic_any(Volatility::Volatile) }.into()));
+
+static SAME: LazyLock<Arc<ScalarUDF>> =
+    LazyLock::new(|| Arc::new(SameFn { sig: Signature::any(1, Volatility::Immutable) }.into()));
+
+pub fn same(x: Expr) -> Expr {
+    SAME.call(vec![x])
+}
+pub fn first_day(date: Expr, year: bool) -> Expr {
+    let sig = Signature::exact(vec![DataType::Date32], Volatility::Immutable);
+    ScalarUDF::from(FirstDayFn { year, sig }).call(vec![date])
+}
 
 pub fn math(op: Math, a: Expr, b: Expr) -> Expr {
     let f = match op {

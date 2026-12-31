@@ -554,7 +554,7 @@ rustle run QUERY.rustle --schema shop.rustle --max-time 30s --max-read 10GB --ma
 
 | Option | Stops a run |
 | --- | --- |
-| `--max-time` | after this long, connecting and checking the data included |
+| `--max-time` | after this long, connecting, planning, `--embed` and checking the data included |
 | `--max-read` | before reading more than this from files, or after a database has sent more |
 | `--max-rows` | after this many rows of the result, which are printed |
 

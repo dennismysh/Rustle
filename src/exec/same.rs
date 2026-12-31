@@ -8,8 +8,8 @@ use datafusion::common::JoinType;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::HashJoinExec;
@@ -52,7 +52,7 @@ pub fn rows(p: &Plan) -> String {
         if let Some(c) = any.downcast_ref::<FileScanConfig>()
             && c.limit.is_none()
         {
-            let only = c.file_source().filter().map(|f| f.to_string());
+            let only = c.file_source().filter().map(|f| written(&f));
             return format!("{:?} {only:?}", c.file_groups);
         }
     }
@@ -102,6 +102,20 @@ pub fn as_often(p: &Plan) -> bool {
     known && !waits && p.children().into_iter().all(as_often)
 }
 
+/// An expression as text. DataFusion writes a text like the column of that name, and of a function only its name, which
+/// says nothing of what else there is to it, like the path that `json` reads.
+fn written(e: &Phys) -> String {
+    let mut more = String::new();
+    let quoted = e.clone().transform_up(|x| {
+        if let Some(f) = x.downcast_ref::<ScalarFunctionExpr>() {
+            more += &format!(" {:?}", f.fun().inner());
+        }
+        let Some(l) = x.downcast_ref::<Literal>() else { return Ok(Transformed::no(x)) };
+        Ok(Transformed::yes(Arc::new(Column::new(&format!("{:?}", l.value()), 0)) as Phys))
+    });
+    quoted.map_or_else(|_| format!("{:p}", Arc::as_ptr(e)), |t| format!("{}{more}", t.data))
+}
+
 /// What an expression over the rows of a plan computes, written the same way.
 pub fn value(e: &Phys, p: &Plan) -> String {
     let named = e.clone().transform_down(|x| {
@@ -109,7 +123,7 @@ pub fn value(e: &Phys, p: &Plan) -> String {
         let name = Arc::new(Column::new(&column(p, c.index()), 0)) as Arc<dyn PhysicalExpr>;
         Ok(Transformed::new(name, true, TreeNodeRecursion::Jump))
     });
-    named.map_or_else(|_| format!("{:p}", Arc::as_ptr(e)), |t| t.data.to_string())
+    named.map_or_else(|_| format!("{:p}", Arc::as_ptr(e)), |t| written(&t.data))
 }
 
 fn matched(j: &HashJoinExec) -> String {
@@ -159,7 +173,7 @@ fn column(p: &Plan, i: usize) -> String {
                 Some(a) => {
                     let a = &g.what.aggs[a];
                     let args: Vec<String> = a.expressions().iter().map(|e| value(e, &g.rows)).collect();
-                    format!("{}({})", a.fun().name(), args.join(", "))
+                    format!("{:?}({})", a.fun().inner(), args.join(", "))
                 }
             };
             Ok(Transformed::new(Arc::new(Column::new(&name, 0)) as Phys, true, TreeNodeRecursion::Jump))
