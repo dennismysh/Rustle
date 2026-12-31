@@ -25,6 +25,7 @@ use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::repartition::RepartitionExec;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Moves the widening of columns from right below a step to above it, if the step only passes them on.
@@ -156,6 +157,7 @@ pub fn narrow(
     table: &SchemaRef,
     groups: &[FileGroup],
     known: &[Arc<ParquetMetaData>],
+    needed: &HashSet<usize>,
 ) -> Option<(SchemaRef, Vec<FileGroup>)> {
     let small = |f: &Field| {
         // The scan only sees by itself that a file has codes if the file doesn't name another type.
@@ -163,7 +165,12 @@ pub fn narrow(
             return Some(f.data_type().clone());
         }
         let DataType::Decimal128(p, s) = f.data_type() else { return None };
+        let mut last = None;
         let stored = known.iter().all(|m| {
+            // Parts of the same file say the same.
+            if last.replace(Arc::as_ptr(m)) == Some(Arc::as_ptr(m)) {
+                return true;
+            }
             let cols = m.file_metadata().schema_descr().columns();
             cols.iter().find(|c| c.path().parts() == [f.name().as_str()]).is_some_and(|c| {
                 matches!(c.physical_type(), Type::INT32 | Type::INT64)
@@ -172,7 +179,8 @@ pub fn narrow(
         });
         (stored && *p <= DECIMAL64_MAX_PRECISION).then_some(DataType::Decimal64(*p, *s))
     };
-    let new: Vec<_> = table.fields().iter().map(|f| small(f)).collect();
+    let fields = table.fields().iter().enumerate();
+    let new: Vec<_> = fields.map(|(i, f)| if needed.contains(&i) { small(f) } else { None }).collect();
     if new.iter().all(Option::is_none) {
         return None;
     }
@@ -184,10 +192,18 @@ pub fn narrow(
         Arc::new(Schema::new_with_metadata(s.fields().iter().map(one).collect::<Vec<_>>(), s.metadata().clone()))
     };
     let mut known = known.iter();
+    let mut last: Option<(&Arc<ParquetMetaData>, SchemaRef)> = None;
     let mut file = |f: &PartitionedFile| {
-        let m = known.next()?.file_metadata();
-        let schema = parquet_to_arrow_schema(m.schema_descr(), m.key_value_metadata()).ok()?;
-        let mut f = f.clone().with_arrow_schema(retyped(&schema));
+        let m = known.next()?;
+        let schema = match last.take().filter(|(l, _)| Arc::ptr_eq(l, m)) {
+            Some((_, schema)) => schema,
+            None => {
+                let m = m.file_metadata();
+                retyped(&parquet_to_arrow_schema(m.schema_descr(), m.key_value_metadata()).ok()?)
+            }
+        };
+        last = Some((m, schema.clone()));
+        let mut f = f.clone().with_arrow_schema(schema);
         f.statistics = None;
         Some(f)
     };

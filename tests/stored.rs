@@ -170,15 +170,26 @@ async fn several_texts_make_one_key() {
         ),
         // One of them is looked at before.
         ("sales | where a != \"\" | group { a, b } as k | select { k.a, k.b, n: rows | count }", false, 15),
+        // Texts that are tested once each, together with other tests or read again later.
+        ("sales | where a == \"é\" && price > 50 | select { id, b }", false, 1001),
+        ("sales | where b == none || b == some(\"y\") | select { id, b }", false, 2400),
+        ("sales | where b is some && b != some(\"y\") && contains(d, \"77\") | select { id, c }", false, 90),
+        ("sales | where (c == \"3\" || c < \"1\") && !(like(d, \"%9\")) | select { d, price }", false, 1620),
+        // Sorting by a text that is the same everywhere is left out, which has to stay right.
+        ("sales | where a == \"é\" && c != \"3\" | sort a, c, id | select { id, a, c }", false, 1700),
+        ("sales | where c == \"nothing\" || a == c || id < 3 | select { id }", false, 3),
     ] {
         let (plan, want) = ask("text", false, q).await;
         assert_eq!(plan.contains("together("), together, "{plan}");
+        // Only a test of one text by itself has the same answer wherever that comes up.
+        let alone = q.contains("where") && !q.contains("where id") && !q.contains("a == c");
+        assert_eq!(plan.contains("once("), alone, "{plan}");
         assert_eq!(want.len(), groups, "{q}");
         for name in ["text", "view", "code"] {
             for eager in [false, true] {
                 let (plan, got) = ask(name, eager, q).await;
                 // Those that are written as codes are read as texts first, for now.
-                let together = eager || together && name != "code";
+                let together = q.contains("group") && (eager || together && name != "code");
                 assert_eq!(plan.contains("together("), together, "{plan}");
                 assert_eq!(got, want, "{name} {eager} {q}");
             }

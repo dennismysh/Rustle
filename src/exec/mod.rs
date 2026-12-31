@@ -19,6 +19,8 @@ mod late;
 mod narrow;
 #[cfg(not(target_family = "wasm"))]
 mod odds;
+#[cfg(not(target_family = "wasm"))]
+mod once;
 pub mod only;
 #[cfg(not(target_family = "wasm"))]
 mod order;
@@ -163,8 +165,13 @@ fn state(o: &Options, mode: Mode, memory: &Option<Arc<dyn MemoryPool>>, budget: 
     }
     #[cfg(not(target_family = "wasm"))]
     {
-        rules.push(Arc::new(late::FilterLate { files: env.cache_manager.get_file_metadata_cache() }));
-        rules.push(Arc::new(share::ShareFiles::new(o.eager)));
+        // Small files are cut up too when every table is to be treated as a large one.
+        let least = if o.eager { 1 } else { share::LEAST };
+        rules.push(Arc::new(late::FilterLate {
+            files: env.cache_manager.get_file_metadata_cache(),
+            least,
+            eager: o.eager,
+        }));
     }
     Ok(SessionStateBuilder::new()
         .with_config(config)

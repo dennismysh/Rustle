@@ -4,12 +4,14 @@
 //! when it gets to skip a lot, as it does when looking for a few rows of a wide table. Otherwise it only adds work,
 //! because the reader looks at one part of the filter at a time and keeps track of which rows are left in between. So
 //! this moves filters out of the reader, unless they look like they drop nearly everything.
+use super::codes::{is_coded, retyped};
 use super::group::{Phys, Plan, column, down, with_children};
 use super::keys::IsWanted;
 use super::narrow::{lifted, narrow, widened};
-use super::odds::{Facts, known};
-use super::share::{best_asked, learns};
-use datafusion::arrow::datatypes::DataType;
+use super::odds::{Facts, known, needed};
+use super::once::{Once, only_column};
+use super::share::{best_asked, learns, share};
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, Statistics};
@@ -18,9 +20,12 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::TaskContext;
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
-use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
+use datafusion::logical_expr::Operator;
+use datafusion::parquet::file::metadata::ParquetMetaData;
+use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, DynamicFilterPhysicalExpr, lit};
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_expr::{conjunction, split_conjunction};
 use datafusion::physical_expr_common::physical_expr::snapshot_physical_expr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::execution_plan::ReplaceChildrenOptions;
@@ -31,11 +36,16 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
 use futures::TryStreamExt;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 pub struct FilterLate {
     pub files: Arc<FileMetadataCache>,
+    /// Bytes in the smallest part to cut a file into.
+    pub least: u64,
+    /// Use codes wherever a file has any.
+    pub eager: bool,
 }
 
 impl fmt::Debug for FilterLate {
@@ -64,7 +74,36 @@ impl FilterLate {
         if !children.is_empty() {
             return lifted(with_children(plan, children)?);
         }
+        // Steps are made anew from here up, so it's best to do that once for both.
+        let plan = down::<DataSourceExec>(&plan).and_then(|s| share(s, best, self.least)).unwrap_or(plan);
         self.late(&plan, best)?.map_or(Ok(plan), lifted)
+    }
+
+    /// Columns of texts that are tested, each by itself, and that files have codes for.
+    fn coded(
+        &self,
+        test: &Phys,
+        out: &ProjectionExprs,
+        table: &Schema,
+        files: &[Arc<ParquetMetaData>],
+    ) -> HashSet<usize> {
+        let tests = split_conjunction(test);
+        let mut texts: HashSet<usize> = tests.iter().filter_map(|t| only_column(t)).collect();
+        texts.retain(|i| table.field(*i).data_type().is_string());
+        for i in needed(tests.into_iter().filter(|t| only_column(t).is_none())) {
+            texts.remove(&i);
+        }
+        // Steps above may count on a column to have only one value, as in `city == "Paris"`. They can tell from the test
+        // as it is.
+        let read = needed(out.iter().map(|c| &c.expr));
+        for t in split_conjunction(test) {
+            let one = t.downcast_ref::<BinaryExpr>().is_some_and(|b| *b.op() == Operator::Eq);
+            if let Some(i) = only_column(t).filter(|i| one && read.contains(i)) {
+                texts.remove(&i);
+            }
+        }
+        texts.retain(|i| is_coded(files, table.field(*i).name(), self.eager));
+        texts
     }
 
     fn late(&self, plan: &Plan, best: bool) -> Result<Option<Plan>> {
@@ -81,7 +120,8 @@ impl FilterLate {
             return Ok(None);
         }
         let Some(known) = known(&*self.files, &c.file_groups) else { return Ok(None) };
-        let facts = Facts::new(old.table_schema().table_schema(), &c.statistics(), &known);
+        let needed = needed(cols.iter().map(|c| &c.expr).chain([&test]));
+        let facts = Facts::new(old.table_schema().table_schema(), &c.statistics(), &known, &needed);
         let first = LookFirst { facts, test: test.clone(), out: cols.iter().map(|c| c.expr.clone()).collect() };
         // Which keys are wanted turns out later.
         let waits = test.exists(|e| Ok(e.is::<IsWanted>() || e.is::<DynamicFilterPhysicalExpr>()))?;
@@ -101,7 +141,11 @@ impl FilterLate {
         let mut schema = table.table_schema().clone();
         let mut files = c.file_groups.clone();
         let whole = table.table_partition_cols().is_empty() && table.virtual_columns().is_empty();
-        if whole && let Some((s, f)) = narrow(&schema, &files, &known) {
+        let texts = if whole && !all { self.coded(&test, &cols, was, &known) } else { HashSet::new() };
+        for i in &texts {
+            schema = Arc::new(retyped(&schema, *i));
+        }
+        if whole && let Some((s, f)) = narrow(&schema, &files, &known, &needed) {
             (schema, files) = (s, f);
         }
         let same = Arc::ptr_eq(&schema, table.table_schema());
@@ -117,7 +161,25 @@ impl FilterLate {
         let table = if same { table.clone() } else { TableSchema::from(schema.clone()) };
         let test = widened(test, was, &schema)?;
         // The scan keeps the filter to skip what can't have any rows that pass, going by the smallest and largest values.
-        let skip = test.clone();
+        let as_text = |e: Phys| match column(&e).filter(|i| texts.contains(i)) {
+            Some(i) => {
+                let text = CastExpr::new(e, was.field(i).data_type().clone(), None);
+                Ok(Transformed::new(Arc::new(text) as Phys, true, TreeNodeRecursion::Jump))
+            }
+            None => Ok(Transformed::no(e)),
+        };
+        let skip = test.clone().transform_down(as_text)?.data;
+        let once = |e: &Phys| -> Result<Phys> {
+            let Some(i) = only_column(e).filter(|i| texts.contains(i)) else { return Ok(e.clone()) };
+            let field = was.field(i);
+            let alone = |e: Phys| match column(&e) {
+                Some(_) => Ok(Transformed::yes(Arc::new(Column::new(field.name(), 0)) as Phys)),
+                None => Ok(Transformed::no(e)),
+            };
+            let codes = Arc::new(Column::new(field.name(), i));
+            Ok(Arc::new(Once::new(codes, e.clone().transform(alone)?.data, field.data_type().clone())))
+        };
+        let test = conjunction(split_conjunction(&test).into_iter().map(once).collect::<Result<Vec<_>>>()?);
         let mut moved = |e: Phys| {
             let to = |e: Phys| {
                 let Some(i) = column(&e) else { return Ok(Transformed::no(e)) };
@@ -128,7 +190,8 @@ impl FilterLate {
         };
         let mut out = vec![];
         for c in cols.iter() {
-            out.push(ProjectionExpr::new(moved(widened(c.expr.clone(), was, &schema)?)?, c.alias.clone()));
+            let e = widened(c.expr.clone(), was, &schema)?.transform_down(as_text)?.data;
+            out.push(ProjectionExpr::new(moved(e)?, c.alias.clone()));
         }
         let needed = out.iter().flat_map(|c| collect_columns(&c.expr)).map(|c| c.index() + 1).max().unwrap_or(0);
         let test = moved(test)?;
