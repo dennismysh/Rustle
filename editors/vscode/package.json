@@ -3,6 +3,7 @@
   "displayName": "Rustle",
   "description": "Mistakes, completion and types for the Rustle query language",
   "version": "0.0.1",
+  "license": "MIT",
   "publisher": "rustle-lang",
   "private": true,
   "repository": { "type": "git", "url": "https://github.com/dennismysh/Rustle.git" },

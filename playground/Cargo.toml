@@ -3,6 +3,7 @@ name = "rustle-playground"
 version = "0.0.1"
 edition = "2024"
 description = "Rustle in a web page"
+license = "MIT"
 publish = false
 
 [lib]

@@ -712,3 +712,7 @@ On x86, `.cargo/config.toml` builds for processors with AVX2, which nearly all h
 to 15 percent faster. For an older one, build with `RUSTFLAGS="-C target-cpu=x86-64"`.
 
 `tests/differential/simulator.py` is a slow and simple interpreter for the language, written before this one.
+
+## License
+
+Rustle is under the [MIT license](LICENSE).
