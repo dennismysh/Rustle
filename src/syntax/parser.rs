@@ -198,8 +198,13 @@ impl Parser {
                 taken(&n, d)?;
                 self.need("{")?;
                 let mut cases = vec![self.ident()?];
-                while self.eat(",") {
-                    cases.push(self.ident()?);
+                while self.eat(",") && !self.at("}") {
+                    let pos = self.pos();
+                    let c = self.ident()?;
+                    if cases.contains(&c) {
+                        return Err(Error::Parse(pos, format!("`{n}` has the case `{c}` twice")));
+                    }
+                    cases.push(c);
                 }
                 self.need("}")?;
                 d.enums.push((n, cases));
@@ -228,9 +233,13 @@ impl Parser {
                 let name = self.ident()?;
                 taken(&name, d)?;
                 self.need("(")?;
-                let mut params = vec![];
+                let mut params: Vec<(String, TypeExpr)> = vec![];
                 while !self.eat(")") {
+                    let pos = self.pos();
                     let p = self.ident()?;
+                    if params.iter().any(|x| x.0 == p) {
+                        return Err(Error::Parse(pos, format!("`{name}` has two parameters called `{p}`")));
+                    }
                     self.need(":")?;
                     params.push((p, self.ty()?));
                     if !self.at(")") {
@@ -432,9 +441,16 @@ impl Parser {
             if self.at("key") && self.peek(1).is("(") {
                 self.next();
                 self.next();
-                t.key.push(self.ident()?);
-                while self.eat(",") {
-                    t.key.push(self.ident()?);
+                loop {
+                    let pos = self.pos();
+                    let n = self.ident()?;
+                    if t.key.contains(&n) {
+                        return Err(Error::Parse(pos, format!("the key names `{n}` twice")));
+                    }
+                    t.key.push(n);
+                    if !self.eat(",") {
+                        break;
+                    }
                 }
                 self.need(")")?;
                 continue;
@@ -489,12 +505,16 @@ impl Parser {
             TypeExpr::List(t.into())
         } else if self.eat("{") {
             if self.at("..") || self.peek(1).is(":") {
-                let (mut fields, mut open) = (vec![], false);
+                let (mut fields, mut open): (Vec<(String, TypeExpr)>, _) = (vec![], false);
                 while !self.eat("}") {
                     if self.eat("..") {
                         open = true;
                     } else {
+                        let pos = self.pos();
                         let n = self.ident()?;
+                        if fields.iter().any(|f| f.0 == n) {
+                            return Err(Error::Parse(pos, format!("field `{n}` appears twice")));
+                        }
                         self.need(":")?;
                         fields.push((n, self.ty()?));
                     }
@@ -651,7 +671,8 @@ impl Parser {
             }
             _ => {
                 let next = self.tok();
-                let value = matches!(next.kind, Kind::Ident | Kind::Num | Kind::Str | Kind::Date | Kind::Instant);
+                let value = matches!(next.kind, Kind::Ident | Kind::Num | Kind::Str | Kind::Date | Kind::Instant)
+                    || next.is("{");
                 let joins = ["as", "then", "else", "in", "is", "desc", "to"].iter().any(|w| next.is(w));
                 if value && !joins && next.pos.line == pos.line {
                     return Err(Error::Parse(pos, format!("unknown stage `{n}`")));
