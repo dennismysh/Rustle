@@ -75,7 +75,12 @@ fn usage(m: impl std::fmt::Display) -> Error {
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn read(p: &Path) -> Result<String> {
-    std::fs::read_to_string(p).map_err(|e| Error::Data(format!("can't read {}: {e}", p.display())))
+    let mut text = std::fs::read_to_string(p).map_err(|e| Error::Data(format!("can't read {}: {e}", p.display())))?;
+    // Some editors on Windows start a file with a mark that nobody sees.
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    Ok(text)
 }
 
 fn size(s: &str) -> Result<usize> {

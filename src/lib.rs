@@ -30,7 +30,7 @@ use core::Core;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::compute::{max, min};
 use datafusion::arrow::datatypes::{DataType, Date32Type, TimeUnit, TimestampMicrosecondType};
-use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
 use error::{Error, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -191,9 +191,19 @@ impl Database {
             let t = match next.pop() {
                 Some(t) => t,
                 None => match plan::plan(&q.schema, &seen, given, main, ty, inner) {
-                    Ok(p) => {
+                    Ok((p, given)) => {
                         if check {
                             store.check_references(&self.engine, &q.schema, &open).await?;
+                            for g in given {
+                                if self.engine.collect(g.found).await?.iter().all(|b| b.num_rows() == 0) {
+                                    let key = match &g.key {
+                                        Expr::Literal(v, _) => v.to_string(),
+                                        e => e.to_string(),
+                                    };
+                                    let m = format!("a parameter refers to {key}, which isn't in `{}`", g.table);
+                                    return Err(Error::Data(m));
+                                }
+                            }
                         }
                         return Ok(p);
                     }

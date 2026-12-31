@@ -220,6 +220,35 @@ fn totals_count_each_value_once() {
         // several rows can point at one
         ("order_items | sum(total(order))".into(), "shared by every row with the same `order`"),
         ("orders as o | select { id, x: items | sum(total(o)) }".into(), "same in every row"),
+        // one field of a record can repeat where another doesn't
+        ("order_items | with r = { q: qty, t: total(order) } | sum(r.t)".into(), "shared by every row"),
+        ("order_items | select { order, line, r: { a: { q: qty, t: total(order) } } } | sum(r.a.t)".into(), "`r.a.t`"),
+        ("order_items | sum({ q: qty, t: total(order) }.t)".into(), "shared by every row"),
+        ("order_items | with r = some({ q: qty, t: total(order) }) | sum(r?.t ?? 0)".into(), "shared by every row"),
+        (
+            "order_items | with r = if qty > 1 then { q: qty, t: total(order) } else { q: 0, t: 0.0 } | sum(r.t)"
+                .into(),
+            "shared by every row",
+        ),
+        (
+            "order_items | select { order, r: { a: total(order), b: product.items | count } } | distinct | sum(r.a)"
+                .into(),
+            "`r.a`",
+        ),
+        // what stands once in each order can still stand in many
+        (
+            "orders | flatten (items | group product as p | select { p, n: p.items | count }) as x | sum(x.n)".into(),
+            "`x.n` is shared by every row with the same `p`",
+        ),
+        (
+            "orders | flatten (items | select { product, n: product.items | count } | distinct) as x | sum(x.n)".into(),
+            "shared by every row with the same `product`",
+        ),
+        (
+            "customers | flatten (this.orders | union db.orders | distinct) as o | flatten o.items as i | sum(i.qty)"
+                .into(),
+            "`i.qty`",
+        ),
     ];
     for (q, want) in refused {
         let e = compile(&format!("{shop}{q}")).err().map(|e| e.to_string()).unwrap_or_default();
@@ -237,6 +266,11 @@ fn totals_count_each_value_once() {
         "order_items | group order | select { order, t: total(order) } | sum(t)".into(),
         "orders | flatten customer as c | sum(total(this))".into(),
         "customers | sum(this.orders | sum(total(this)))".into(),
+        "order_items | with r = { q: qty, t: total(order) } | sum(r.q)".into(),
+        "order_items | group product as p | select { p, n: p.items | count } | sum(n)".into(),
+        "orders | flatten (items | group product as p | select { p, n: rows | sum(qty) }) as x | sum(x.n)".into(),
+        "orders | flatten (items | select { qty } | distinct) as x | sum(x.qty)".into(),
+        "customers | flatten (this.orders | union this.orders | distinct) as o | sum(total(o))".into(),
     ];
     for q in fine {
         assert!(compile(&format!("{shop}{q}")).is_ok(), "{q}: {:?}", compile(&format!("{shop}{q}")).err());
@@ -715,4 +749,95 @@ async fn optional_values_are_compared_with_other_rows() {
     let q = "people as o | where (orders as m | where by?.name == o.city \
         | where (people as p | where some(name) == m.by?.city && id != o.id | any(m.by?.name == city)) | empty) | select { id }";
     assert_eq!(run(&d, &format!("{schema}{q}")).await, rows(&["{\"id\":1}", "{\"id\":2}", "{\"id\":3}", "{\"id\":4}"]));
+}
+
+/// Many items lead to one order, and many orders to one customer. Each reference says less than the one before it.
+#[test]
+fn a_second_reference_can_lead_to_the_same_row() {
+    let schema = "table a { key id: Id  score: Int }\ntable b { key id: Id  a: a }\ntable c { key id: Id  b: b }\n";
+    let sum = |q: &str| compile(&format!("{schema}{q}")).map(|_| ()).map_err(|e| e.to_string());
+    let e = sum("c | select { this.b, n: this.b.a.score } | distinct | sum(n)").unwrap_err();
+    assert!(e.contains("count a value more than once"), "{e}");
+}
+
+#[test]
+fn definitions_that_contradict_themselves_are_refused() {
+    let orders = "table orders { key id: Id  placed: Date }\n";
+    for (more, want) in [
+        ("enum E { a, b, a }", "`E` has the case `a` twice"),
+        ("fn f(x: Int, x: Int) = x", "`f` has two parameters called `x`"),
+        ("fn f(x: { a: Int, a: Text }) = 1", "field `a` appears twice"),
+        ("table t { key (a, a) a: Int }", "the key names `a` twice"),
+        // Working out what such an id is used to never end.
+        ("table a { key id: b }\ntable b { key id: a }", "the key of `a` refers to `b`, whose key leads back to it"),
+        ("table a { key id: b }\ntable b { key id: c }\ntable c { key id: a }", "the key of `a` refers to `b`"),
+    ] {
+        let e = compile(&format!("{orders}{more}\norders | count")).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(want), "{more}\n  said: {e}");
+    }
+    for more in [
+        "enum E {\n  a,\n  b,\n}",
+        "table a { key id: a }\ntable b { key id: a }\ntable c { key id: b }",
+        "table games { key id: Id  match: Int }",
+    ] {
+        assert!(compile(&format!("{orders}{more}\norders | count")).is_ok(), "{more}");
+    }
+}
+
+/// Some words start a block at the end of a line, but fields can have those names too.
+#[tokio::test]
+async fn a_field_can_be_called_match() {
+    let d = folder("match", &[("games.csv", "id,match\n1,7\n2,8\n")]);
+    let q = "table games { key id: Id  match: Int }\ngames | where this.match == 7\n| with where = 1\n| select { id, match: this.match, x: this.where }\n| sort id";
+    assert_eq!(run(&d, q).await, Ok(vec!["{\"id\":1,\"match\":7,\"x\":1}".into()]));
+}
+
+/// What counts is the length of the step, not what a field is called.
+#[tokio::test]
+async fn a_date_moves_by_whole_days_only() {
+    let d = folder("whole-days", &[("t.csv", "id,on\n1,2026-01-31\n")]);
+    let t = "table t { key id: Id  on: Date }\n";
+    let e = run(&d, &format!("{t}t | with days = 5.hours | select {{ d: on + this.days }}")).await.unwrap_err();
+    assert!(e.contains("moves only by whole days"), "{e}");
+    let week = run(&d, &format!("{t}let week = 7.days\nt | select {{ d: on + week }}")).await;
+    assert_eq!(week, Ok(vec!["{\"d\":\"2026-02-07\"}".into()]));
+}
+
+/// Without its row, a required field would be missing, which the types say can't be.
+#[tokio::test]
+async fn a_parameter_refers_to_a_row_that_exists() {
+    let d = folder("referred", &[("t.csv", "id,up,a\n1,,5\n2,1,6\n")]);
+    let t = "table t { key id: Id  up: t?  a: Int  under: many t via up }\n";
+    let ask = async |q: &str, x: &str| run_with(&d, &format!("{t}{q}"), &[("x", x)], Options::default()).await;
+    for q in ["param x: t\nt | where a != x.a | count", "param x: t\nx.under | count", "param x: t?\n{ a: x?.a }"] {
+        assert!(ask(q, "1").await.is_ok(), "{q}");
+        let e = ask(q, "9").await.unwrap_err();
+        assert!(e.contains("a parameter refers to 9, which isn't in `t`"), "{q}: {e}");
+    }
+    assert_eq!(ask("param x: t\nt | where up == some(x) | count", "9").await, Ok(vec!["{\"value\":0}".into()]));
+    assert_eq!(ask("param x: loose t\n{ a: x?.a }", "9").await, Ok(vec!["{\"a\":null}".into()]));
+}
+
+#[test]
+fn rows_that_double_in_size_are_refused() {
+    let lags: String = (0..40).map(|i| format!(" | lag as p{i}")).collect();
+    let e = compile(&format!("table t {{ key id: Id }}\nt | sort id{lags}")).err().unwrap().to_string();
+    assert!(e.contains("too large to run"), "{e}");
+}
+
+/// The same whether a function is called or used as a stage.
+#[test]
+fn a_written_number_takes_the_type_a_stage_wants() {
+    let t =
+        "type Money = Decimal\ntable t { key id: Id  a: Money }\nfn over(all: { t }, x: Money) = all | where a > x\n";
+    for q in ["over(t, 5) | count", "t | over(5) | count"] {
+        assert!(compile(&format!("{t}{q}")).is_ok(), "{q}");
+    }
+}
+
+#[tokio::test]
+async fn a_scan_that_starts_with_an_option_is_not_a_bug() {
+    let d = folder("scan-option", &[("t.csv", "id,a\n1,5\n")]);
+    let e = run(&d, "table t { key id: Id  a: Int }\nt | sort id | scan r = none then some(a)").await.unwrap_err();
+    assert!(e.contains("does more than add to its running value"), "{e}");
 }

@@ -42,6 +42,7 @@ fn common_mistakes_are_repaired() {
         ),
         // Names
         ("custmers", "customers"),
+        ("orders | selct { id }", "orders | select { id }"),
         ("orders | select { id, plcaed }", "orders | select { id, placed }"),
         ("orders | where status == paid", "orders | where status == Paid"),
         ("order_items | wher line == 3", "order_items | where line == 3"),
