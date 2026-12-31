@@ -167,6 +167,7 @@ impl Database {
             tests: vec![],
         };
         let given = HashMap::new();
+        self.anew();
         let plan = self.planned(&every, &given, (&every.main, &every.ty, &[]), self.check, Some(&a.table));
         let plan = self.engine.budget.keep(plan).await?;
         let mut lines = vec![];

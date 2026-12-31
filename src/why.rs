@@ -466,7 +466,8 @@ impl Database {
         at: &[(String, String)],
         rows: usize,
     ) -> Result<Why> {
-        self.engine.budget.keep(self.explained(q, params, field, at, rows)).await
+        self.anew();
+        self.steady(self.engine.budget.keep(self.explained(q, params, field, at, rows)).await)
     }
 
     async fn explained(

@@ -345,14 +345,11 @@ fn files(dir: &Path) -> Result<Vec<PathBuf>> {
     for f in std::fs::read_dir(dir).map_err(fail)? {
         let p = f.map_err(fail)?.path();
         let hidden = p.file_name().is_none_or(|n| n.to_string_lossy().starts_with('.'));
-        let parts = || std::fs::read_dir(&p).is_ok_and(|d| d.flatten().any(|f| is(&f.path(), &["parquet"])));
-        // A folder of Parquet files is one table.
+        // A folder of Parquet files is one table, and so is a folder of CSV files called `orders.csv`.
+        let parts = || super::folder::holds(&p).is_some_and(|x| super::folder::is(&p, x));
         // What `rustle ask` remembers.
         let log = p.to_string_lossy().ends_with(".asked.jsonl");
-        if !hidden
-            && !log
-            && (p.is_file() && is(&p, super::ENDINGS) || p.is_dir() && p.extension().is_none() && parts())
-        {
+        if !hidden && !log && (p.is_file() && is(&p, super::ENDINGS) || p.is_dir() && parts()) {
             out.push(p);
         }
     }
@@ -594,10 +591,13 @@ async fn file(e: &Engine, p: &Path) -> Result<Columns> {
             }
             DataType::Date32 => Ok(Ty::Date),
             DataType::Timestamp(..) => Ok(Ty::Instant),
+            DataType::Duration(_) => Ok(Ty::Duration),
+            DataType::Null => Ok(Ty::Text),
             t if t.is_floating() => Err(format!("stored as {t}, which holds rounded numbers")),
             t => Err(format!("stored as {t}, which Rustle can't read yet")),
         };
-        out.add(f.name(), ty, number(&b, i) > 0, String::new());
+        let note = if f.data_type().is_null() { "no values yet".into() } else { String::new() };
+        out.add(f.name(), ty, number(&b, i) > 0 || f.data_type().is_null(), note);
     }
     Ok(out)
 }
@@ -1121,7 +1121,8 @@ pub async fn draft(e: &Engine, places: Vec<PathBuf>) -> Result<String> {
             }
             let used: Vec<String> =
                 tables.iter().map(|t: &Draft| t.name.clone()).chain(enums.iter().map(|e| e.0.clone())).collect();
-            let name = name(&short, &used);
+            // After `table`, this word would start the name of a file.
+            let name = name(if short == "from" { "from_" } else { &short }, &used);
             let from = if name == short { None } else { Some(stored_as) };
             names.push(short);
             tables.push(Draft {

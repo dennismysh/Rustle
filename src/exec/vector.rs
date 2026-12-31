@@ -55,7 +55,7 @@ pub fn scalar(v: &[f32]) -> ScalarValue {
     ScalarValue::List(Arc::new(list([Some(v.to_vec())].into_iter())))
 }
 
-/// Text as vectors. What can't be read is NULL.
+/// Text or lists as vectors. What can't be read is NULL, and so is a list without numbers or with something else in it.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ReadFn {
     sig: Signature,
@@ -72,7 +72,17 @@ impl ScalarUDFImpl for ReadFn {
         Ok(arrow())
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let a = cast(&args.args[0].to_array(args.number_rows)?, &DataType::Utf8)?;
+        let a = args.args[0].to_array(args.number_rows)?;
+        if !a.data_type().is_string() && a.data_type().is_nested() {
+            let a = cast(&a, &arrow())?;
+            let one = |v: ArrayRef| {
+                let v = v.as_primitive::<Float32Type>();
+                let fine = !v.is_empty() && v.null_count() == 0 && v.values().iter().all(|n| n.is_finite());
+                fine.then(|| v.values().to_vec())
+            };
+            return Ok(ColumnarValue::Array(Arc::new(list(a.as_list::<i32>().iter().map(|v| one(v?))))));
+        }
+        let a = cast(&a, &DataType::Utf8)?;
         Ok(ColumnarValue::Array(Arc::new(list(a.as_string::<i32>().iter().map(|s| parse(s?))))))
     }
 }
