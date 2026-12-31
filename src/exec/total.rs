@@ -35,6 +35,11 @@ pub fn avg(e: Expr) -> Expr {
     AVG.call(vec![e])
 }
 
+/// Whether this is [`sum`] or [`avg`].
+pub fn is_total(f: &AggregateUDF) -> bool {
+    f.inner().is::<TotalFn>()
+}
+
 impl AggregateUDFImpl for TotalFn {
     fn name(&self) -> &str {
         if self.average { "checked_avg" } else { "checked_sum" }
@@ -213,6 +218,8 @@ impl Totals {
     fn add_any(&mut self, a: &ArrayRef, group: impl Fn(usize) -> usize) {
         match a.data_type() {
             DataType::Int64 => self.add(a.as_primitive::<Int64Type>(), group),
+            // Straight from a file, see `late.rs`.
+            DataType::Decimal64(..) => self.add(a.as_primitive::<Decimal64Type>(), group),
             _ => self.add(a.as_primitive::<Decimal128Type>(), group),
         }
     }

@@ -631,6 +631,9 @@ values and layout. Where two repairs would mean different things, it offers neit
   outer rows are few, they are read first, and only rows with their keys after that (`keys.rs`).
 - **No thread waits long for another.** Large Parquet files are read in parts that get smaller towards the end, and
   whichever thread is free takes the next one (`share.rs`).
+- **Parquet filters run where they cost least.** Most run right after the rows are read, on decimals as narrow as the
+  file keeps them (`late.rs`). When a filter looks like it drops nearly everything, going by what the file says about
+  itself (`odds.rs`), the reader finds the rows first and skips the rest of the other columns.
 - **A file is checked once.** The first query that uses a file checks its keys, references and required values, and later
   ones trust that until the file changes in size, time or place on the disk (`passed.rs`). What passed is kept in
   `~/.cache/rustle/checked`, as hashes; delete that folder to check everything again. Databases are checked every time.

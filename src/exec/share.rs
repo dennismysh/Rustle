@@ -69,7 +69,7 @@ impl ShareFiles {
 
 /// Whether a filter gets stricter while rows are read, as it does when looking for the best few. Equal parts then find
 /// good rows sooner, because one of them starts near the end of the file, and rows are often in some order.
-fn learns(filter: &Phys) -> bool {
+pub fn learns(filter: &Phys) -> bool {
     let has = |test: fn(&Phys) -> bool| filter.exists(|e| Ok(test(e))).unwrap_or(true);
     has(|e| e.is::<DynamicFilterPhysicalExpr>()) && !has(|e| e.is::<IsWanted>())
 }

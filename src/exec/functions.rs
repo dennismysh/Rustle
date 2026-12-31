@@ -35,7 +35,7 @@ impl Math {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct MathFn {
+pub struct MathFn {
     op: Math,
     sig: Signature,
 }
@@ -43,7 +43,7 @@ struct MathFn {
 /// Digits, and digits after the point. An Int has at most 19.
 fn parts(t: &DataType) -> Option<(u8, i8)> {
     match t {
-        DataType::Decimal128(p, s) => Some((*p, *s)),
+        DataType::Decimal128(p, s) | DataType::Decimal64(p, s) => Some((*p, *s)),
         DataType::Int64 => Some((19, 0)),
         _ => None,
     }
@@ -67,6 +67,26 @@ fn whole(a: &Int64Array, b: &Int64Array, f: impl Fn(i64, i64) -> (i64, bool)) ->
         (!o).then_some(z)
     };
     a.iter().zip(b.iter()).map(one).collect()
+}
+
+/// Numbers of any type that [`parts`] knows, as the array they are.
+macro_rules! by_type {
+    ($from:expr, $a:ident => $then:expr) => {
+        match $from.data_type() {
+            DataType::Int64 => {
+                let $a = $from.as_primitive::<Int64Type>();
+                $then
+            }
+            DataType::Decimal64(..) => {
+                let $a = $from.as_primitive::<Decimal64Type>();
+                $then
+            }
+            _ => {
+                let $a = $from.as_primitive::<Decimal128Type>();
+                $then
+            }
+        }
+    };
 }
 
 /// Arithmetic on decimals. `never` says that the result type has room for every input.
@@ -139,13 +159,7 @@ impl ScalarUDFImpl for MathFn {
                 let up = |t: (u8, i8)| 10i128.pow((*s - t.1) as u32);
                 // Products need no scaling.
                 let up = if op == Math::Mul { (1, 1) } else { (up(x), up(y)) };
-                let ints = |i: usize| v[i].as_primitive_opt::<Int64Type>();
-                let decimals = |i: usize| v[i].as_primitive::<Decimal128Type>();
-                let r = match (ints(0), ints(1)) {
-                    (Some(a), _) => decimal(op, a, decimals(1), up, never),
-                    (_, Some(b)) => decimal(op, decimals(0), b, up, never),
-                    _ => decimal(op, decimals(0), decimals(1), up, never),
-                };
+                let r = by_type!(&v[0], a => by_type!(&v[1], b => decimal(op, a, b, up, never)));
                 Arc::new(r.with_data_type(DataType::Decimal128(*p, *s)))
             }
             t => return exec_err!("no checked arithmetic for {t}"),
