@@ -1276,8 +1276,11 @@ impl Checker<'_> {
                             }
                         }
                         let fields = &need_rec()?.fields;
-                        let repeats = Finder::new(row, &k).flattened(n, &x, &u, fields);
-                        let apart = Finder::apart(row, &k).map(|mut f| f.flattened(n, &x, &u, fields));
+                        let whole = if let Ty::Row(t) = &u.elem { self.schema.table(t) } else { None };
+                        let whole = whole.map(|t| t.key_set());
+                        let whole = whole.as_ref();
+                        let repeats = Finder::new(row, &k).flattened(n, &x, &u, whole, fields);
+                        let apart = Finder::apart(row, &k).map(|mut f| f.flattened(n, &x, &u, whole, fields));
                         let elem = ext(n, u.elem)?;
                         let t = Coll { list: false, elem, keys, det: None, via: None, repeats, apart };
                         Ok((t.into(), core(x, false)))

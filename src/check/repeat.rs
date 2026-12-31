@@ -336,7 +336,15 @@ impl<'a> Finder<'a> {
     }
 
     /// What repeats after `flatten value as n`, where `value` holds collections of type `of`.
-    pub fn flattened(&mut self, n: &str, value: &'a Core, of: &Coll, fields: &[(String, Ty)]) -> Repeats {
+    /// `whole` is the key of their table, if they are rows of one.
+    pub fn flattened(
+        &mut self,
+        n: &str,
+        value: &'a Core,
+        of: &Coll,
+        whole: Option<&Fields>,
+        fields: &[(String, Ty)],
+    ) -> Repeats {
         let why = format!("repeats for each `{n}`");
         let by = self.keys.first().map(|k| (*k).clone());
         let mut out = self.repeats.clone();
@@ -346,7 +354,15 @@ impl<'a> Finder<'a> {
         let inside = of.apart.as_ref().unwrap_or(&of.repeats);
         out.extend(inside.iter().map(|(p, r)| (join(n, p), Repeat { by: None, why: r.why.clone() })));
         if !self.owned(value) {
-            let by = of.keys.first().map(|k| k.iter().map(|p| join(n, p)).collect());
+            // A key tells apart what is in one collection. Another one can hold something else with the same key, unless
+            // both hold rows of a table, or every row here has the same collection.
+            let same = match self.source(value) {
+                Fixed => true,
+                Shared(_, r) => r.by.is_some_and(|by| by.is_empty()),
+                Own => false,
+            };
+            let key = whole.or(of.keys.first().filter(|_| same));
+            let by = key.map(|k| k.iter().map(|p| join(n, p)).collect());
             out.insert(n.into(), Repeat { by, why: "can turn up under several rows".into() });
         }
         out

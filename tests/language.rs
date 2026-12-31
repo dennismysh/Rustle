@@ -760,6 +760,29 @@ fn a_second_reference_can_lead_to_the_same_row() {
     assert!(e.contains("count a value more than once"), "{e}");
 }
 
+/// Two groups with the same key are different ones if each belongs to another row.
+#[test]
+fn a_key_holds_in_one_collection() {
+    let schema = "table a { key id: Id  bs: many b via a }\ntable b { key id: Id  a: a  to: c }\n\
+                  table c { key id: Id  qty: Int }\n";
+    let sum = |of: &str, n: &str| {
+        let q = format!("b as o | flatten ({of}) as g | select {{ g, n: g.{n} }} | distinct | sum(n)");
+        compile(&format!("{schema}{q}")).map(|_| ()).map_err(|e| e.to_string())
+    };
+    for (of, n) in [("this.a.bs | group this.to as to", "to.qty"), ("db.c | with z = qty + o.to.qty", "qty")] {
+        let e = sum(of, n).expect_err(of);
+        assert!(e.contains("count a value more than once"), "{e}");
+    }
+    // Here every row has the same groups, or the key is that of a table.
+    for (of, n) in [
+        ("db.b | group this.to as to", "to.qty"),
+        ("db.c | with z = qty + 1", "qty"),
+        ("db.c | where qty > o.to.qty", "qty"),
+    ] {
+        assert_eq!(sum(of, n), Ok(()), "{of}");
+    }
+}
+
 #[test]
 fn definitions_that_contradict_themselves_are_refused() {
     let orders = "table orders { key id: Id  placed: Date }\n";
