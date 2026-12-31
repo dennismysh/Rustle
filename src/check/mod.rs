@@ -20,6 +20,7 @@ use crate::exec::functions::{MAX_QUOTIENT_SCALE, QUOTIENT_SCALE};
 use crate::exec::json::MAX_PLACES;
 use crate::syntax::ast::*;
 use crate::test::Test;
+use std::collections::BTreeSet;
 
 /// A checked program, ready to be planned.
 pub struct Checked {
@@ -82,6 +83,8 @@ struct Checker<'a> {
     grown: usize,
     /// Functions and lets being expanded, to catch definitions that use themselves.
     stack: Vec<String>,
+    /// Those that something uses, which were checked there.
+    used: BTreeSet<String>,
     metrics: Vec<Metric>,
     /// What the schema knows about whoever is asking: the name for it, and its fields.
     asking: Option<(String, Vec<(String, Ty)>)>,
@@ -106,9 +109,11 @@ fn join_path(p: &str, f: &str) -> String {
 pub fn check(d: &Program) -> Result<Checked> {
     let schema = Schema::new(d)?;
     let asking = rules::asking(d, &schema)?;
-    let rules = rules::check(d, &schema, &asking)?;
-    let asks = ask::check(d, &schema, &rules)?;
+    let mut used = BTreeSet::new();
+    let rules = rules::check(d, &schema, &asking, &mut used)?;
+    let asks = ask::check(d, &schema, &rules, &mut used)?;
     let mut c = Checker::new(d, schema, asking);
+    c.used = used;
     let mut params = vec![];
     for p in &d.params {
         let ty = c.schema.ty(&p.ty)?;
@@ -128,8 +133,9 @@ pub fn check(d: &Program) -> Result<Checked> {
         c.metric(&m.name, m.pos)?;
     }
     c.read.clear();
-    let Some(main) = &d.main else { return err(Pos::default(), "there is no query here, only definitions") };
-    let (ty, main, _) = c.expr(main, &[])?;
+    let main = d.main.as_ref().map(|e| c.expr(e, &[])).transpose()?;
+    c.unused()?;
+    let Some((ty, main, _)) = main else { return err(Pos::default(), "there is no query here, only definitions") };
     let asking = rules::hidden(&c.asking);
     // From here on only how values are stored matters.
     let base = |all: Vec<(String, Ty)>| -> Vec<_> { all.into_iter().map(|(n, t)| (n, t.base())).collect() };
@@ -148,6 +154,7 @@ impl<'a> Checker<'a> {
             slots: 0,
             grown: 0,
             stack: vec![],
+            used: BTreeSet::new(),
             metrics: vec![],
             asking,
             rule: false,
@@ -159,6 +166,43 @@ impl<'a> Checker<'a> {
 }
 
 impl Checker<'_> {
+    /// Checks the definitions that nothing used. A function is given just what its parameters ask for.
+    fn unused(&mut self) -> Result<()> {
+        let d = self.d;
+        self.grown = 0;
+        for (n, e) in &d.lets {
+            if !self.used.contains(n) {
+                self.stack.push(n.clone());
+                let r = self.expr(e, &[]);
+                self.stack.pop();
+                if self.grown > GROWN {
+                    // Too long to run, but nobody does.
+                    return Ok(());
+                }
+                r?;
+            }
+        }
+        for f in &d.functions {
+            if self.used.contains(&f.name) {
+                continue;
+            }
+            let mut sc = vec![];
+            for (p, t) in &f.params {
+                self.schema.ty(t)?;
+                let ty = look::assumed(&self.schema, t).unwrap_or(Ty::Never);
+                sc.push(Scope::Var(p.clone(), ty, self.slot(), false));
+            }
+            self.stack.push(f.name.clone());
+            let r = self.expr(&f.body, &sc);
+            self.stack.pop();
+            if self.grown > GROWN {
+                return Ok(());
+            }
+            r?;
+        }
+        Ok(())
+    }
+
     fn slot(&mut self) -> Slot {
         self.slots += 1;
         self.slots
@@ -307,6 +351,7 @@ impl Checker<'_> {
             if self.stack.iter().any(|x| x == n) {
                 return err(pos, format!("`{n}` is defined in terms of itself"));
             }
+            self.used.insert(n.into());
             self.stack.push(n.into());
             let r = self.expr(e, &[]);
             self.stack.pop();
@@ -1022,6 +1067,7 @@ impl Checker<'_> {
             sc.push(Scope::Var(p.clone(), t, s, false));
             lets.push((s, c));
         }
+        self.used.insert(n.into());
         self.stack.push(n.into());
         let r = self.expr(&f.body, &sc);
         self.stack.pop();
@@ -1230,8 +1276,11 @@ impl Checker<'_> {
                             }
                         }
                         let fields = &need_rec()?.fields;
-                        let repeats = Finder::new(row, &k).flattened(n, &x, &u, fields);
-                        let apart = Finder::apart(row, &k).map(|mut f| f.flattened(n, &x, &u, fields));
+                        let whole = if let Ty::Row(t) = &u.elem { self.schema.table(t) } else { None };
+                        let whole = whole.map(|t| t.key_set());
+                        let whole = whole.as_ref();
+                        let repeats = Finder::new(row, &k).flattened(n, &x, &u, whole, fields);
+                        let apart = Finder::apart(row, &k).map(|mut f| f.flattened(n, &x, &u, whole, fields));
                         let elem = ext(n, u.elem)?;
                         let t = Coll { list: false, elem, keys, det: None, via: None, repeats, apart };
                         Ok((t.into(), core(x, false)))

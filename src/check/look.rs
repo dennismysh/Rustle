@@ -4,7 +4,7 @@
 //! The checker does the work, as for a program that runs. While it looks, a mistake doesn't stop it: a part that can't
 //! be understood gets the type `Never`, and a stage that doesn't fit is passed over.
 use super::{Checker, Path, Schema, Scope, rules};
-use super::{Coll, Record, Ty, err};
+use super::{Coll, Fields, Record, Ty, err};
 use crate::core::Core;
 use crate::error::{Pos, Result};
 use crate::syntax::ast::*;
@@ -415,7 +415,7 @@ impl<'a> Checker<'a> {
 }
 
 /// The type a function's parameter has inside it, if it gets just what it asks for.
-fn assumed(s: &Schema, t: &TypeExpr) -> Option<Ty> {
+pub(super) fn assumed(s: &Schema, t: &TypeExpr) -> Option<Ty> {
     Some(match t {
         TypeExpr::Name(_, n) if s.table(n).is_some() => Ty::Row(n.clone()),
         TypeExpr::Option(t) => assumed(s, t)?.opt(),
@@ -427,7 +427,12 @@ fn assumed(s: &Schema, t: &TypeExpr) -> Option<Ty> {
                 Ty::Record(r) => r.fields.iter().map(|f| f.0.clone()).collect(),
                 _ => Default::default(),
             };
-            match Ty::set(elem, [key]) {
+            // Records could be told apart by any one of their fields.
+            let each: Vec<Fields> = match &elem {
+                Ty::Record(r) => r.fields.iter().map(|f| [f.0.clone()].into()).collect(),
+                _ => vec![],
+            };
+            match Ty::set(elem, each.into_iter().chain([key])) {
                 Ty::Coll(c) => Coll { list: matches!(t, TypeExpr::List(_)), ..*c }.into(),
                 t => t,
             }

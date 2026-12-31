@@ -258,7 +258,8 @@ param since: Date = @2020-01-01
 orders | where customer == some(buyer) && placed >= since
 ```
 
-`let` names a query and `fn` a calculation. They go before the query.
+`let` names a query and `fn` a calculation. They go before the query. A mistake in one is reported even if the query
+doesn't use it; a function is then checked with just what its parameters ask for.
 
 ```rustle
 fn total(o: orders) = o.items | sum(qty * price)

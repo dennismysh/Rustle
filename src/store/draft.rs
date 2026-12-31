@@ -117,7 +117,7 @@ impl Seen {
         self.zero_one = self.zero_one && matches!(s, "0" | "1");
         self.bool = self.bool && (s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false"));
         self.date = self.date && parse_date(s).is_some();
-        self.instant = self.instant && instant(s).is_some();
+        self.instant = self.instant && instant(&coarse(s)).is_some();
         self.json = self.json && is_nested(s);
         self.vector = self.vector.and_then(|n| Some(vector::parse(s)?.len()).filter(|m| n == 0 || n == *m));
         if self.decimal {
@@ -146,6 +146,8 @@ impl Seen {
             Cell::Text(s) => {
                 self.texts += 1;
                 self.text(s);
+                // SQLite compares these as texts, so they can't be cut.
+                self.instant = self.instant && instant(s).is_some();
             }
             Cell::Real(_) => {
                 self.reals += 1;
