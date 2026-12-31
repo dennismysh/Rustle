@@ -1,11 +1,12 @@
 //! Reading values out of plain text, and parts of it. What can't be read is missing.
 use super::json::{arrow, instant, scaled};
 use crate::core::Read;
-use crate::syntax::literal::parse_date;
+use crate::error::Error;
+use crate::syntax::literal::{parse_date, parse_duration};
 use datafusion::arrow::array::*;
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::*;
-use datafusion::common::{Result, internal_err};
+use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::logical_expr::*;
 use std::sync::Arc;
 
@@ -83,6 +84,45 @@ impl ScalarUDFImpl for ReadFn {
 
 pub fn read(e: Expr, read: Read) -> Expr {
     ScalarUDF::from(ReadFn { read, sig: Signature::any(1, Volatility::Immutable) }).call(vec![e])
+}
+
+/// A duration as Rustle and others write it, or a count of microseconds.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct DurationFn {
+    /// Whether what can't be read is an error.
+    strict: bool,
+    sig: Signature,
+}
+
+impl ScalarUDFImpl for DurationFn {
+    fn name(&self) -> &str {
+        if self.strict { "duration" } else { "try_duration" }
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int64)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let a = cast(&args.args[0].to_array(args.number_rows)?, &DataType::Utf8)?;
+        let one = |s: &str| {
+            let n = parse_duration(s).or_else(|| s.trim().parse().ok());
+            if n.is_none() && self.strict {
+                return Err(DataFusionError::External(Box::new(Error::Data(format!("{s:?} isn't {DURATION}")))));
+            }
+            Ok(n)
+        };
+        let out = a.as_string::<i32>().iter().map(|s| s.map_or(Ok(None), one)).collect::<Result<Int64Array>>()?;
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
+/// What a text has to be to count as a duration.
+pub const DURATION: &str = "a duration like PT1.5S or P1DT2H, or a whole number of microseconds";
+
+pub fn duration(e: Expr, strict: bool) -> Expr {
+    ScalarUDF::from(DurationFn { strict, sig: Signature::any(1, Volatility::Immutable) }).call(vec![e])
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]

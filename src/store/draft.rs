@@ -75,6 +75,9 @@ struct Seen {
     bool: bool,
     date: bool,
     instant: bool,
+    /// Whether each is a duration, and whether one has a time in it. `P1D` alone could be a code.
+    duration: bool,
+    timed: bool,
     decimal: bool,
     /// Whether each is a JSON object or list.
     json: bool,
@@ -100,6 +103,8 @@ impl Seen {
             bool: true,
             date: true,
             instant: true,
+            duration: true,
+            timed: false,
             decimal: true,
             json: true,
             vector: Some(0),
@@ -118,6 +123,8 @@ impl Seen {
         self.bool = self.bool && (s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false"));
         self.date = self.date && parse_date(s).is_some();
         self.instant = self.instant && instant(&coarse(s)).is_some();
+        self.duration = self.duration && parse_duration(s).is_some();
+        self.timed |= s.contains("PT");
         self.json = self.json && is_nested(s);
         self.vector = self.vector.and_then(|n| Some(vector::parse(s)?.len()).filter(|m| n == 0 || n == *m));
         if self.decimal {
@@ -183,6 +190,7 @@ impl Seen {
             _ if self.bool => Ty::Bool,
             _ if self.date => Ty::Date,
             _ if self.instant => Ty::Instant,
+            _ if self.duration && self.timed => Ty::Duration,
             _ if self.decimal() => Ty::Decimal,
             _ if self.is_vector() => Ty::Vector,
             _ if self.json => Ty::Json,
@@ -536,7 +544,10 @@ async fn objects(e: &Engine, p: &Path) -> Result<Columns> {
     .await?;
     let mut out = Columns::default();
     for (n, s) in all {
-        let (ty, note) = s.ty();
+        let (mut ty, mut note) = s.ty();
+        if ty == Ty::Text && s.values > 0 && s.texts.values == s.values && s.texts.duration && s.texts.timed {
+            (ty, note) = (Ty::Duration, String::new());
+        }
         let path = s.inside.as_ref().filter(|i| !i.is_empty() && !s.mixed).map(|i| format!("{n}{i}"));
         out.add_at(&n, path, Ok(ty), s.values < rows, note);
     }

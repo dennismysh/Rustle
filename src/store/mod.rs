@@ -14,7 +14,7 @@ pub mod scan;
 
 use crate::check::{Schema, Table, Ty};
 use crate::error::{Error, Result};
-use crate::exec::{Budget, Engine, json, vector};
+use crate::exec::{Budget, Engine, json, reading, vector};
 use crate::plan::Source;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema as ArrowSchema, TimeUnit};
@@ -513,6 +513,7 @@ impl Store {
                 Ty::Duration if matches!(from, DataType::Duration(_)) => {
                     cast(cast(c.clone(), DataType::Duration(TimeUnit::Microsecond)), DataType::Int64)
                 }
+                Ty::Duration if is_text(&from) => reading::duration(c.clone(), true),
                 Ty::Int | Ty::Duration => cast(c.clone(), DataType::Int64),
                 Ty::Date => cast(c.clone(), DataType::Date32),
                 Ty::Instant => cast(c.clone(), DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))),
@@ -740,6 +741,12 @@ enum Fit {
     Unless(Expr, &'static str),
 }
 
+const ODD_DURATION: &str = "a value that isn't a duration like PT1.5S or P1DT2H";
+
+fn is_text(t: &DataType) -> bool {
+    if let DataType::Dictionary(_, t) = t { t.is_string() } else { t.is_string() }
+}
+
 fn misfit(ty: &Ty, id: Option<&DataType>, from: &DataType, c: &Expr) -> Fit {
     let from = if let DataType::Dictionary(_, t) = from { t } else { from };
     let odd = |odd: Expr, what| Fit::Unless(c.clone().is_not_null().and(odd), what);
@@ -759,6 +766,7 @@ fn misfit(ty: &Ty, id: Option<&DataType>, from: &DataType, c: &Expr) -> Fit {
     match ty {
         Ty::Id(_) | Ty::Loose(_) if id == Some(&DataType::Int64) => int(),
         Ty::Duration if matches!(from, DataType::Duration(_)) => Fit::Sure,
+        Ty::Duration if is_text(from) => odd(reading::duration(c.clone(), false).is_null(), ODD_DURATION),
         Ty::Int | Ty::Duration => int(),
         Ty::Bool => match from {
             DataType::Boolean => Fit::Sure,
