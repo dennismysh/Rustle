@@ -104,6 +104,7 @@ impl Database {
     pub fn inside(link: Box<dyn store::Inside>, options: Options) -> Result<Database> {
         let mut db = Database::open("", options)?;
         db.places.clear();
+        _ = db.engine.budget.stop.set(link.stop());
         db.inside = Some(store::remote::Remote::inside(link, &db.engine.budget).into());
         Ok(db)
     }

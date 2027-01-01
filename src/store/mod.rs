@@ -12,7 +12,7 @@ mod mongo;
 pub mod remote;
 pub mod scan;
 #[cfg(not(target_family = "wasm"))]
-pub use link::{Each, Inside, Told};
+pub use link::{EachPiece, Inside, Piece, Told};
 
 use crate::check::{Schema, Table, Ty};
 use crate::error::{Error, Result};

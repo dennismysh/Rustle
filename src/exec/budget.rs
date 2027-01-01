@@ -1,8 +1,8 @@
 //! What a run may use: time, rows to return, and data to read.
 use crate::error::{Error, Result};
 use datafusion::common::instant::Instant;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Each one stops a run with an error when it is passed. Without one, a run may use what it likes.
@@ -21,11 +21,13 @@ pub struct Budget {
     pub limits: Limits,
     start: Instant,
     read: AtomicU64,
+    /// Turns true when nobody waits for the answer any more. Long plans look at it between their steps.
+    pub stop: OnceLock<Arc<AtomicBool>>,
 }
 
 impl Budget {
     pub fn new(limits: Limits) -> Arc<Budget> {
-        Budget { limits, start: Instant::now(), read: AtomicU64::new(0) }.into()
+        Budget { limits, start: Instant::now(), read: AtomicU64::new(0), stop: OnceLock::new() }.into()
     }
 
     /// The time left, if there is a limit.
@@ -41,6 +43,9 @@ impl Budget {
 
     /// The limit that was passed.
     pub fn passed(&self) -> Option<Error> {
+        if self.stop.get().is_some_and(|s| s.load(Relaxed)) {
+            return Some(Error::Engine("the query was stopped".into()));
+        }
         if self.limits.read.is_some_and(|max| self.read.load(Relaxed) > max) {
             return Some(self.too_much());
         }

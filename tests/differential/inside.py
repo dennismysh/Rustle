@@ -1,8 +1,9 @@
 """What the extension in `postgres/` does around a query: permissions, row security, changes of the same transaction, odd
 types, refusals, and `rustle_sql`, `rustle_check` and `rustle_schema`. The answers of queries are compared by the other
 scripts with INSIDE set.
-Usage: DATABASE=postgresql://... inside.py, with INSIDE=rustle for the other engine"""
+Usage: DATABASE=postgresql://... inside.py, with INSIDE=rustle for the other engine, or auto"""
 import json, os, sys
+from decimal import Decimal
 import psycopg
 from psycopg.types.string import TextLoader
 
@@ -84,6 +85,33 @@ def main():
     error('a parameter that is missing', ask('param n: Int\nvisits | where this.n > n', PEOPLE), '22023', 'n')
     error('parameters that are a list', ask('visits', PEOPLE, [1]), '22023', 'object')
 
+    # Values of every size and sign, which Rustle's own engine reads the way Postgres keeps them.
+    db.execute(r"""CREATE TYPE "odd mood" AS ENUM ('a''b', 'c\d', 'é'); CREATE DOMAIN tag AS varchar(20); CREATE DOMAIN nice AS mood;
+        CREATE TABLE edges (id int PRIMARY KEY, loose numeric, wide numeric(38, 10), tiny numeric(4, 4), whole numeric(30, 0), key6 numeric(6, 0) NOT NULL, tag tag, "long" text, mood "odd mood", nice nice, far date, when_ timestamptz, ip inet);
+        INSERT INTO edges SELECT i, r * sign, round(r * sign * 1e4, 10), round((r - trunc(r)) * sign * 0.99, 4), trunc(r * r), i * 900, 'tag ' || i, repeat(md5(i::text), i % 40 * i % 300), (enum_range(NULL::"odd mood"))[1 + i % 4], (enum_range(NULL::mood))[1 + i % 3],
+          date '0001-01-01' + i * 700, timestamptz '1600-01-01 00:00:00.000001+00' + i * interval '19 days 1.5 seconds', ('10.0.0.' || i % 250)::inet
+          FROM (SELECT i, (1 - i % 2 * 2) sign, round(('0.' || translate(md5(i::text), 'abcdef', '012345'))::numeric * ('1e' || i % 16)::numeric, i % 12) r FROM generate_series(1, 1000) i) x;
+        INSERT INTO edges (id, key6) VALUES (0, 0), (1001, 1); INSERT INTO edges (id, loose, wide, tiny, whole, key6, tag) VALUES (1002, 0.00, -9999999999999999999999999999.9999999999, -0.0001, 10000, 999999, ''), (1003, 1e3, 1e-10, 0.9999, 1e29, -1, 'x')""")
+    fields = ['loose', 'wide', 'tiny', 'whole', 'key6', 'tag', 'long', 'mood', 'nice', 'far', 'when_', 'ip']
+    edges = 'table edges { key id: Int  loose: Decimal?  wide: Decimal?  tiny: Decimal?  whole: Decimal?  key6: Int  tag: Text?  long: Text?  mood: Text?  nice: Text?  far: Date?  when_: Instant?  ip: Text? }'
+    same = lambda x: x.normalize() if isinstance(x, Decimal) else x
+    exact = lambda t: [{k: same(Decimal(v) if isinstance(v, int) else v) for k, v in json.loads(x, parse_float=Decimal).items()} for x, in t]
+    got = exact(db.execute('SELECT * FROM rustle(%s, %s, %s, %s)', ('edges | sort id', '{}', edges, ENGINE)).fetchall())
+    want = exact(db.execute("""SELECT json_build_object('id', id, 'loose', loose, 'wide', wide, 'tiny', tiny, 'whole', whole, 'key6', key6, 'tag', tag, 'long', long, 'mood', mood, 'nice', nice,
+        'far', far, 'when_', to_char(when_ AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'), 'ip', ip::text) FROM edges ORDER BY id""").fetchall())
+    for g in got: g['when_'] = g['when_'] and (g['when_'].rstrip('Z') + ('' if '.' in g['when_'] else '.')).ljust(26, '0')
+    wrong = [(f, g['id'], g[f], w[f]) for g, w in zip(got, want) for f in fields if g[f] != w[f]]
+    check('values of all sizes', (len(got), wrong[:5]), (1004, []))
+    for m in ["a'b", 'c\\d', 'é', 'none']:
+        n = db.execute('SELECT count(*) FROM edges WHERE mood::text = %s', (m,)).fetchone()[0]
+        check(f'an enum that is {m}', ask('param m: Text\nedges | where mood == some(m) | count', edges, dict(m=m)), one(n))
+    check('an enum by name', ask('edges | where nice == some("Sad") | count', edges), one(333))
+    for what, sql in [('a date', "far = 'infinity'"), ('a moment', "when_ = '-infinity'"), ('a number', "loose = 'NaN'")]:
+        if ENGINE != 'rustle': break
+        with db.transaction(force_rollback=True):
+            db.execute(f'UPDATE edges SET {sql} WHERE id = 500')
+            error(f'{what} that has no value here', ask('edges | sort id', edges), '23000', sql.split()[0])
+
     # What it refuses.
     error('a mistake', ask('people | select { nam }', PEOPLE), '42804', 'nam')
     error('a mistake in grammar', ask('people | | count', PEOPLE), '42601', '')
@@ -108,7 +136,21 @@ def main():
 
     grow = ask('param top: nodes\nnodes | where up == some(top) | expand below | select { id } | sort id', 'table nodes { key id: Id  up: nodes?  below: many nodes via up }', dict(top=1))
     if own: check('a tree', grow, [dict(id=2), dict(id=3), dict(id=4)])
-    else: error('a tree', grow, '0A000', 'expand')
+    elif ENGINE == 'postgres': error('a tree', grow, '0A000', 'expand')
+    else: check('a tree, which only the other engine can do', grow, [dict(id=2), dict(id=3), dict(id=4)])
+
+    # Rules on rows, which hide them from every query or stop it.
+    got = ask('visits | sum(n)', PEOPLE + 'visits visible where n < 10\n')
+    if ENGINE == 'postgres': error('a rule on rows', got, '0A000', '')
+    else: check('a rule on rows', got, one(5))
+
+    # Too little memory for Rustle's own engine.
+    with db.transaction(force_rollback=True):
+        db.execute("SET LOCAL rustle.memory = '64MB'; SET LOCAL rustle.large = 0")
+        db.execute('CREATE TABLE heavy AS SELECT i AS id, md5(i::text) || md5((i + 1)::text) AS t FROM generate_series(1, 1200000) i; ALTER TABLE heavy ADD PRIMARY KEY (id), ALTER t SET NOT NULL')
+        got = ask('heavy | group id > 0 as k | select { k, all: rows | sort id | select { t } }', 'table heavy { key id: Int  t: Text }')
+        if own: error('too little memory', got, '53000', '64 MB')
+        else: check('Postgres takes over', (got[0]['k'], len(got[0]['all'])), (True, 1200000))
 
     # It is part of the transaction, and ends where that wants.
     with db.transaction(force_rollback=True):
@@ -125,7 +167,7 @@ def main():
         much = 'table much { key id: Int  t: Text? }'
         psycopg.ClientCursor(db).execute("DECLARE few CURSOR FOR SELECT r.r ->> 'id' FROM rustle('much | sort id', schema => %s, engine => %s) r(r)", (much, ENGINE))
         check('the first rows of many', db.execute('FETCH 2 FROM few').fetchall(), [('1',), ('2',)])
-        check('another query before the rest', db.execute(call, (PEOPLE, ENGINE)).fetchall(), [('{"value":3}' if own else '{"value" : 3}',)])
+        check('another query before the rest', [json.loads(x) for x, in db.execute(call, (PEOPLE, ENGINE)).fetchall()], one(3))
         db.execute('CLOSE few')
         two = "SELECT count(*) FROM (SELECT rustle('much', schema => %s, engine => %s), rustle('much', schema => %s, engine => %s)) x"
         check('two at the same time', db.execute(two, (much, ENGINE) * 2).fetchall(), [(100000,)])

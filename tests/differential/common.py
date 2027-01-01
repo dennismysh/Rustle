@@ -4,7 +4,7 @@ JSON=plain writes each number one way. DATABASE=sqlite, or the address of a Post
 puts each shop in a database there; the server's own client has to be installed. All of them start with `test_`.
 WEB=1 asks the build of Rustle for web pages, which `playground/build.sh` makes.
 INSIDE=postgres, with the address of a Postgres server as DATABASE, asks the extension in `postgres/` there, and
-INSIDE=rustle its other engine. TOTALS=rows or groups chooses how the SQL gets at totals. Needs psycopg.
+INSIDE=rustle its other engine, or INSIDE=auto whichever it picks. TOTALS=rows or groups chooses how the SQL gets at totals. Needs psycopg.
 EAGER=1 makes Rustle use the shortcuts it keeps for large tables."""
 import collections, csv, decimal, datetime as dt, json, os, random, re, sqlite3, subprocess, sys, urllib.parse
 from concurrent.futures import ThreadPoolExecutor

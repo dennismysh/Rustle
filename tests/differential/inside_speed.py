@@ -1,5 +1,5 @@
-"""How long queries take inside Postgres: written by hand as SQL, by `rustle`, and by `rustle` with its own engine. Also
-checks that the three give the same rows. Needs the extension from `cargo pgrx install --release`.
+"""How long queries take inside Postgres: written by hand as SQL, by `rustle` as SQL and with its own engine,
+and when it chooses. Also checks that all give the same rows. Needs the extension from `cargo pgrx install --release`.
 Usage: DATABASE=postgresql://... inside_speed.py [orders] [bare]   `bare` leaves out the indexes on references"""
 import json, os, statistics, sys, time
 from decimal import Decimal
@@ -23,6 +23,7 @@ ALTER TABLE order_items ADD PRIMARY KEY ("order", line), ADD FOREIGN KEY ("order
 ALTER TABLE payments ADD PRIMARY KEY (id), ADD FOREIGN KEY ("order") REFERENCES orders, ALTER "order" SET NOT NULL, ALTER amount SET NOT NULL;
 {'' if BARE else 'CREATE INDEX ON orders (customer); CREATE INDEX ON payments ("order");'}'''
 QUERIES = {
+    'orders by status': ('orders | group status as s | select { s, n: rows | count }', 'select status s, count(*) n from orders group by 1'),
     'one order': ('param wanted: orders\norders | where id == wanted.id | select { id, name: customer?.name, paid: this.payments | sum(amount) }',
                   'select o.id, c.name, (select coalesce(sum(amount), 0) paid from payments where "order" = o.id) from orders o left join customers c on c.id = o.customer where o.id = 777'),
     'a day of orders, with sets': ('orders | where placed == @2024-03-01 | select { id, items: this.order_items | select { line, price } }',
@@ -52,11 +53,11 @@ db.execute(SETUP)
 db.execute('VACUUM ANALYZE')
 print(f'{N} orders in {time.time() - t0:.0f}s, {"without" if BARE else "with"} indexes on references; milliseconds, the middle of three runs')
 db.execute("SET statement_timeout = '60s'")
-print(f'{"":32}{"by hand":>10}{"postgres":>10}{"rustle":>10}')
+print(f'{"":32}{"by hand":>10}{"postgres":>10}{"rustle":>10}{"auto":>10}')
 bad = 0
 for name, (q, sql) in QUERIES.items():
     times, answers = [], []
-    for how in ['hand', 'postgres', 'rustle']:
+    for how in ['hand', 'postgres', 'rustle', 'auto']:
         ms = []
         for _ in range(3):
             t = time.time()

@@ -53,8 +53,17 @@ pub enum Kind {
     Uuid,
     /// Anything else, read the way the database prints it.
     Printed,
+    /// An enum type of Postgres.
+    Label(Arc<Labels>),
     Date,
     Instant,
+}
+
+/// The name of an enum type as SQL writes it, and its texts.
+#[derive(Debug, PartialEq)]
+pub struct Labels {
+    pub ty: String,
+    pub all: Vec<String>,
 }
 
 /// What MongoDB keeps a field as. It never finds a value by looking for one of another kind.
@@ -127,6 +136,8 @@ pub struct Found {
     /// The type in full, for messages.
     pub full: String,
     digits: Option<(i64, i64)>,
+    /// The texts of an enum type of Postgres.
+    labels: Vec<String>,
 }
 
 /// A field, its column as SQL writes it, the type of that, and its cases if that is an enum.
@@ -286,6 +297,29 @@ impl Remote {
         self.link.lock().await.read(sql, binds, each).await
     }
 
+    /// The same for the Postgres that Rustle runs in: many rows at a time, column by column.
+    #[cfg(not(target_family = "wasm"))]
+    pub async fn read_kept(
+        &self,
+        sql: String,
+        binds: &[String],
+        kinds: Vec<Kind>,
+        size: usize,
+        mut each: impl FnMut(super::Piece) -> std::result::Result<(), datafusion::error::DataFusionError> + Send,
+    ) -> std::result::Result<(), super::Told> {
+        let mut each = |piece: super::Piece| {
+            let size = |c: &ArrayRef| c.as_string_opt::<i32>().map_or(8 * c.len(), |c| c.value_data().len());
+            if !self.budget.read(piece.0.iter().map(size).sum::<usize>() as u64) {
+                return Err(datafusion::error::DataFusionError::External(Box::new(self.budget.too_much())));
+            }
+            each(piece)
+        };
+        match &mut *self.link.lock().await {
+            Link::Inside(i) => i.read(sql, binds, Some(kinds), size, &mut each).await,
+            _ => unreachable!("only the Postgres that Rustle runs in is asked this way"),
+        }
+    }
+
     /// The same for MongoDB.
     pub async fn find(
         &self,
@@ -346,15 +380,18 @@ impl Remote {
                 let id = self.all("SELECT to_regclass($1)::oid::int8", &[quoted]).await?;
                 let Some(id) = int(&id[0][0]) else { return Ok(None) };
                 p.id = id.to_string();
-                let rows = format!("SELECT reltuples::int8 FROM pg_class WHERE oid = {id}");
-                p.rows = self.guess(rows, &[]).await?;
+                // These are the same for every table, so that Postgres can keep its plans for them.
+                let it = [p.id.clone()];
+                p.rows = self.guess("SELECT reltuples::int8 FROM pg_class WHERE oid = $1::int8::oid", &it).await?;
                 columns = self
                     .all(
                         format!(
                             "SELECT a.attname::text, coalesce(b.typname, t.typname)::text,
                                format_type(a.atttypid, a.atttypmod),
                                (a.attnotnull AND r.relkind <> 'f' AND NOT {})::int4::int8,
-                               (CASE WHEN t.typtype = 'd' THEN d.typtypmod ELSE a.atttypmod END)::int8
+                               (CASE WHEN t.typtype = 'd' THEN d.typtypmod ELSE a.atttypmod END)::int8,
+                               (CASE WHEN t.typtype = 'e' THEN (SELECT json_agg(enumlabel ORDER BY enumsortorder)
+                                 FROM pg_enum WHERE enumtypid = t.oid) END)::text
                              FROM pg_attribute a JOIN pg_class r ON r.oid = a.attrelid
                                JOIN pg_type t ON t.oid = a.atttypid
                                LEFT JOIN LATERAL (
@@ -365,11 +402,11 @@ impl Remote {
                                  SELECT up.* FROM up JOIN pg_type n ON n.oid = up.typbasetype WHERE n.typtype <> 'd'
                                ) d ON true
                                LEFT JOIN pg_type b ON b.oid = d.typbasetype
-                             WHERE a.attrelid = {id} AND a.attnum > 0 AND NOT a.attisdropped
+                             WHERE a.attrelid = $1::int8::oid AND a.attnum > 0 AND NOT a.attisdropped
                              ORDER BY a.attnum",
                             inherited("a.attrelid")
                         ),
-                        &[],
+                        &it,
                     )
                     .await?;
                 unique = self
@@ -377,14 +414,14 @@ impl Remote {
                         format!(
                             "SELECT i.indexrelid::int8, a.attname::text
                              FROM pg_index i, unnest(i.indkey::int2[]) WITH ORDINALITY k(n, at), pg_attribute a
-                             WHERE i.indrelid = {id} AND i.indisunique AND i.indisvalid AND i.indpred IS NULL
+                             WHERE i.indrelid = $1::int8::oid AND i.indisunique AND i.indisvalid AND i.indpred IS NULL
                                AND i.indexprs IS NULL AND k.at <= i.indnkeyatts
                                AND (i.indimmediate OR NOT {now}) AND NOT {}
                                AND a.attrelid = i.indrelid AND a.attnum = k.n
                              ORDER BY i.indisprimary DESC, 1, k.at",
                             inherited("i.indrelid")
                         ),
-                        &[],
+                        &it,
                     )
                     .await?;
                 refers = self
@@ -396,7 +433,7 @@ impl Remote {
                                JOIN pg_class t ON t.oid = c.confrelid
                                JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
                                JOIN pg_attribute b ON b.attrelid = c.confrelid AND b.attnum = c.confkey[1]
-                             WHERE c.conrelid = {id} AND c.contype = 'f'
+                             WHERE c.conrelid = $1::int8::oid AND c.contype = 'f'
                                AND cardinality(c.conkey) = 1 AND NOT {}
                                AND a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype, 'uuid'::regtype,
                                  'text'::regtype, 'varchar'::regtype, 'bpchar'::regtype, 'numeric'::regtype)
@@ -404,7 +441,7 @@ impl Remote {
                                  WHERE l.oid = a.attcollation AND NOT l.collisdeterministic)",
                             inherited("c.conrelid")
                         ),
-                        &[],
+                        &it,
                     )
                     .await?;
             }
@@ -515,6 +552,10 @@ impl Remote {
                     .map(|m| (((m - 4) >> 16) & 0xffff, (((m - 4) & 0x7ff) ^ 1024) - 1024)),
                 MySql => int(&c[4]).zip(int(&c[5])),
                 Sqlite | Mongo => None,
+            },
+            labels: match (self.product, c.get(5)) {
+                (Postgres, Some(Cell::Text(all))) => serde_json::from_str(all).unwrap_or_default(),
+                _ => vec![],
             },
         });
         Ok(Some((found.collect(), p)))
@@ -672,11 +713,7 @@ impl Remote {
     /// The texts that a column's enum type allows, if it has one.
     pub async fn labels(&self, f: &Found) -> Result<Vec<String>> {
         match self.product {
-            Postgres => {
-                let sql =
-                    "SELECT enumlabel::text FROM pg_enum WHERE enumtypid = to_regtype($1)::oid ORDER BY enumsortorder";
-                Ok(self.all(sql, std::slice::from_ref(&f.full)).await?.iter().map(|r| text(&r[0])).collect())
-            }
+            Postgres => Ok(f.labels.clone()),
             MySql if f.ty == "enum" => {
                 // enum('a','it''s')
                 let list = f.full.trim_start_matches(|c| c != '(').trim_start_matches('(').trim_end_matches(')');
@@ -760,7 +797,15 @@ impl Remote {
         };
         let sums = tests.iter().map(|(n, cases)| {
             let c = self.quote(t.column(n));
-            let ty = &found.iter().find(|f| f.name == t.column(n)).unwrap().ty;
+            let f = found.iter().find(|f| f.name == t.column(n)).unwrap();
+            // An enum type of Postgres holds its own texts and no others.
+            if let Some(cases) = cases
+                && !f.labels.is_empty()
+                && f.labels.iter().all(|l| cases.contains(l))
+            {
+                return None;
+            }
+            let ty = &f.ty;
             let bad = match (self.product, cases) {
                 (MySql, None) if ["date", "datetime", "timestamp"].contains(&ty.as_str()) => {
                     format!("DATEDIFF({c}, '1970-01-01') IS NULL")
@@ -788,10 +833,16 @@ impl Remote {
                     format!("{c} NOT IN ({})", all.join(", "))
                 }
             };
-            as_int(format!("sum(CASE WHEN {bad} THEN 1 ELSE 0 END)"))
+            Some(as_int(format!("sum(CASE WHEN {bad} THEN 1 ELSE 0 END)")))
         });
-        let sql = format!("SELECT {} FROM {}", sums.collect::<Vec<_>>().join(", "), self.from(t));
-        Ok(self.all(sql, &[]).await?[0].iter().map(|c| int(c).unwrap_or(0)).collect())
+        let sums: Vec<Option<String>> = sums.collect();
+        let asked: Vec<&str> = sums.iter().flatten().map(String::as_str).collect();
+        if asked.is_empty() {
+            return Ok(vec![0; tests.len()]);
+        }
+        let r = self.all(format!("SELECT {} FROM {}", asked.join(", "), self.from(t)), &[]).await?;
+        let mut counts = r[0].iter().map(|c| int(c).unwrap_or(0));
+        Ok(sums.iter().map(|s| s.as_ref().and_then(|_| counts.next()).unwrap_or(0)).collect())
     }
 
     /// The table's name, quoted.
@@ -835,6 +886,7 @@ impl Remote {
                 "date" => Kind::Date,
                 "timestamp" | "timestamptz" => Kind::Instant,
                 "float4" | "float8" => return None,
+                _ if !f.labels.is_empty() => Kind::Label(Labels { ty: f.full.clone(), all: f.labels.clone() }.into()),
                 _ => Kind::Printed,
             },
             _ => match f.ty.as_str() {
@@ -865,10 +917,12 @@ impl Remote {
             Ty::Int | Ty::Duration => kind == Kind::Int,
             Ty::Bool => kind == Kind::Bool,
             Ty::Decimal => matches!(kind, Kind::Int | Kind::Decimal(..)),
-            Ty::Text | Ty::Enum(_) => matches!(kind, Kind::Text | Kind::Uuid | Kind::Printed),
+            Ty::Text | Ty::Enum(_) => matches!(kind, Kind::Text | Kind::Uuid | Kind::Printed | Kind::Label(_)),
             Ty::Json => kind == Kind::Text || is_json(f),
             Ty::Vector => kind == Kind::Text || is_json(f) || VECTORS.contains(&f.ty.as_str()),
-            Ty::Id(_) | Ty::Loose(_) => matches!(kind, Kind::Int | Kind::Text | Kind::Uuid | Kind::Printed),
+            Ty::Id(_) | Ty::Loose(_) => {
+                matches!(kind, Kind::Int | Kind::Text | Kind::Uuid | Kind::Printed | Kind::Label(_))
+            }
             Ty::Date => kind == Kind::Date,
             Ty::Instant => kind == Kind::Instant,
             _ => false,
@@ -926,7 +980,7 @@ impl Kind {
             Kind::Int => DataType::Int64,
             Kind::Bool => DataType::Boolean,
             Kind::Decimal(p, s) => DataType::Decimal128(*p, *s),
-            Kind::Text | Kind::Uuid | Kind::Printed => DataType::Utf8,
+            Kind::Text | Kind::Uuid | Kind::Printed | Kind::Label(_) => DataType::Utf8,
             Kind::Date => DataType::Date32,
             Kind::Instant => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
         }
@@ -934,6 +988,14 @@ impl Kind {
 }
 
 impl Column {
+    /// What to select from the Postgres that Rustle runs in, which hands over most values the way it keeps them.
+    pub fn kept(&self) -> String {
+        match self.kind {
+            Kind::Int | Kind::Printed => self.select(Postgres),
+            _ => self.sql.clone(),
+        }
+    }
+
     /// What to select, so that it arrives as a 64-bit number or text.
     pub fn select(&self, p: Product) -> String {
         let c = &self.sql;
@@ -1003,7 +1065,7 @@ impl Builder {
             Kind::Int => Builder::Int(Default::default()),
             Kind::Bool => Builder::Bool(Default::default()),
             Kind::Decimal(p, s) => Builder::Decimal(Decimal128Builder::new().with_data_type(k.arrow()), *p, *s),
-            Kind::Text | Kind::Uuid | Kind::Printed => Builder::Text(Default::default()),
+            Kind::Text | Kind::Uuid | Kind::Printed | Kind::Label(_) => Builder::Text(Default::default()),
             Kind::Date => Builder::Date(Default::default()),
             Kind::Instant => Builder::Instant(TimestampMicrosecondBuilder::new().with_timezone("UTC")),
         }
