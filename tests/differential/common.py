@@ -3,8 +3,10 @@ PARQUET=1 writes Parquet instead of CSV, and JSON=1 writes JSON in all the forms
 JSON=plain writes each number one way. DATABASE=sqlite, or the address of a Postgres, MySQL or MongoDB server to write to,
 puts each shop in a database there; the server's own client has to be installed. All of them start with `test_`.
 WEB=1 asks the build of Rustle for web pages, which `playground/build.sh` makes.
+INSIDE=postgres, with the address of a Postgres server as DATABASE, asks the extension in `postgres/` there, and
+INSIDE=rustle its other engine. TOTALS=rows or groups chooses how the SQL gets at totals. Needs psycopg.
 EAGER=1 makes Rustle use the shortcuts it keeps for large tables."""
-import collections, csv, decimal, datetime as dt, json, os, random, sqlite3, subprocess, sys, urllib.parse
+import collections, csv, decimal, datetime as dt, json, os, random, re, sqlite3, subprocess, sys, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal as D
 import simulator as sim
@@ -14,6 +16,7 @@ BATCH = os.path.join(ROOT, 'target', os.environ.get('PROFILE', 'debug'), 'exampl
 if 'WEB' in os.environ: BATCH = os.path.join(ROOT, 'tests/differential/web_batch.mjs')
 SHOP = open(os.path.join(ROOT, 'examples/shop/schema.rustle')).read()
 STATUS = ['Placed', 'Paid', 'Shipped', 'Cancelled']
+INSIDE = os.environ.get('INSIDE')
 
 
 decimal.getcontext().prec = 100  # exact; the simulator raises an overflow past 38 digits itself
@@ -61,7 +64,7 @@ PLACES = {}
 def write_database(folder, data, columns):
     """Every other shop declares its keys and references, so both what a database promises and what it doesn't are tested."""
     to = os.environ['DATABASE']
-    name, strict = f'test_{os.path.basename(folder)}', os.path.basename(folder)[-1] in '02468'
+    name, strict = f'test_{os.path.basename(folder)}', os.path.basename(folder)[-1] in '02468' or INSIDE
     if to.startswith('mongodb'): return write_mongo(to, name, strict, data, columns)
     mysql, pg = to.startswith('mysql'), to.startswith('postgres')
     q = '`' if mysql else '"'
@@ -71,6 +74,8 @@ def write_database(folder, data, columns):
     keys = dict(order_items='order line'.split(), products=['sku'])
     points = dict(orders=dict(customer='customers'), order_items=dict(order='orders', product='products'), payments=dict(order='orders'))
     sql = [f'DROP SCHEMA IF EXISTS {name} CASCADE', f'CREATE SCHEMA {name}', f'SET search_path = {name}'] if pg else []
+    # Inside Postgres, only what it promises counts, and an enum is one of its own.
+    if INSIDE: sql.append(f"CREATE TYPE status AS ENUM ({', '.join(map(value, STATUS))})"); types['status'] = 'status'
     if mysql: sql = [f'DROP DATABASE IF EXISTS {name}', f'CREATE DATABASE {name}', f'USE {name}']
     for t in sorted(data, key=lambda t: (t in points, t != 'orders')):
         cols, key = columns[t].split(), keys.get(t, ['id'])
@@ -85,7 +90,7 @@ def write_database(folder, data, columns):
     text = ';\n'.join(sql) + ';\n'
     if pg:
         subprocess.run(['psql', '-qX', '-v', 'ON_ERROR_STOP=1', to], input=text, text=True, check=True, stderr=subprocess.DEVNULL)
-        return f'{to}?options=-csearch_path%3D{name}'
+        return f'{to}{"&" if "?" in to else "?"}options=-csearch_path%3D{name}'
     if mysql:
         u = urllib.parse.urlparse(to)
         cmd = ['mysql', f'-h{u.hostname}', f'-P{u.port or 3306}', f'-u{u.username}']
@@ -195,11 +200,33 @@ def from_json(v, t, top=False):
     return v
 
 
+def inside(jobs, number):
+    """Runs jobs through the extension of Postgres."""
+    import psycopg
+    out = []
+    with psycopg.connect(os.environ['DATABASE'], autocommit=True) as db:
+        db.adapters.register_loader('json', psycopg.types.string.TextLoader)
+        db.execute("SET statement_timeout = '60s'")
+        if 'TOTALS' in os.environ: db.execute(f"SET rustle.totals = {os.environ['TOTALS']}")
+        for j in jobs:
+            db.execute(f"SET search_path = {j['data'].split('%3D')[-1]}, public")
+            # The schema is all up to the end of the last table.
+            cut = max(m.end() for m in re.finditer(r'^(table|enum)\b[^}]*\}\n?', j['src'], re.M))
+            try: rows = db.execute('SELECT * FROM rustle(%s, %s, %s, %s)', (j['src'][cut:], json.dumps(j['params']), j['src'][:cut], INSIDE)).fetchall()
+            except psycopg.OperationalError: raise
+            except psycopg.Error as e:
+                # Postgres has its own words for numbers that don't fit.
+                out.append(dict(error=('overflow: ' if e.sqlstate == '22003' else '') + e.diag.message_primary)); continue
+            out.append(dict(rows=[json.loads(x, parse_float=number) for x, in rows]))
+    return out
+
+
 def rust(jobs, workers=4, number=D):
     """Runs jobs through the Rust build, split over a few processes."""
     jobs = [dict(j, data=PLACES.get(j['data'], j['data'])) for j in jobs]
 
     def part(js):
+        if INSIDE: return inside(js, number)
         p = subprocess.run([BATCH], input='\n'.join(map(json.dumps, js)) + '\n', capture_output=True, text=True)
         out = [json.loads(x, parse_float=number) for x in p.stdout.splitlines()]
         assert len(out) == len(js), f'stopped after {len(out)} of {len(js)}: {js[len(out)]["src"][-600:]}\n{p.stderr[-800:]}'

@@ -10,6 +10,8 @@ pub mod editor;
 pub mod error;
 pub mod exec;
 #[cfg(not(target_family = "wasm"))]
+pub mod inside;
+#[cfg(not(target_family = "wasm"))]
 pub mod lsp;
 #[cfg(not(target_family = "wasm"))]
 pub mod mcp;
@@ -51,6 +53,8 @@ pub const GUIDE: &str = include_str!("../docs/guide.md");
 pub struct Database {
     engine: exec::Engine,
     places: Vec<PathBuf>,
+    /// The database that Rustle runs in, if it does.
+    inside: Option<Arc<store::remote::Remote>>,
     /// Look for repeated keys, missing values and broken references before the first query.
     pub check: bool,
     /// A folder to remember in which files passed those checks, so that each is only checked again after a change.
@@ -78,6 +82,7 @@ impl Database {
         Ok(Database {
             engine: exec::Engine::new(options)?,
             places: vec![dir.into()],
+            inside: None,
             check: true,
             remember: None,
             asking: HashMap::new(),
@@ -94,6 +99,30 @@ impl Database {
         Ok(db)
     }
 
+    /// The Postgres database that Rustle runs in.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn inside(link: Box<dyn store::Inside>, options: Options) -> Result<Database> {
+        let mut db = Database::open("", options)?;
+        db.places.clear();
+        db.inside = Some(store::remote::Remote::inside(link, &db.engine.budget).into());
+        Ok(db)
+    }
+
+    /// A query as SQL, for Postgres to run where Rustle runs in it.
+    #[cfg(not(target_family = "wasm"))]
+    pub async fn sql(
+        &self,
+        q: &Checked,
+        params: &HashMap<String, String>,
+        form: inside::Form,
+    ) -> Result<inside::Query> {
+        let Some(remote) = &self.inside else {
+            return Err(Error::Usage("only Rustle inside Postgres can hand a query over".into()));
+        };
+        let given = self.given(q, params).await?;
+        inside::write(remote, q, &given, form).await
+    }
+
     /// Looks for tables here as well. Each table has to be in one place only.
     pub fn also(&mut self, place: impl Into<PathBuf>) {
         self.places.push(place.into());
@@ -104,6 +133,7 @@ impl Database {
         Ok(Database {
             engine: self.engine.again()?,
             places: self.places.clone(),
+            inside: self.inside.clone(),
             check: self.check,
             remember: self.remember.clone(),
             asking: self.asking.clone(),
@@ -119,7 +149,7 @@ impl Database {
 
     /// Drafts a schema for everything stored here, as text to save in a `.rustle` file.
     pub async fn draft(&self) -> Result<String> {
-        self.engine.budget.keep(store::draft(&self.engine, self.places.clone())).await
+        self.engine.budget.keep(store::draft(&self.engine, self.places.clone(), self.inside.clone())).await
     }
 
     /// Plans a query, opening the tables it needs. Parameters are given as text.
@@ -214,6 +244,7 @@ impl Database {
         never: Option<&str>,
     ) -> Result<LogicalPlan> {
         let mut store = store::Store::new(self.places.clone(), self.engine.budget.clone());
+        store.inside = self.inside.clone();
         store.samples = self.samples.clone();
         store.remember = self.remember.clone();
         store.seen = self.seen.clone();

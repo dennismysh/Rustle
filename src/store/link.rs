@@ -15,6 +15,24 @@ pub enum Link {
     MySql(sqlx::MySqlConnection),
     Sqlite(sqlx::SqliteConnection),
     Mongo(Box<mongo::Link>),
+    Inside(Box<dyn Inside>),
+}
+
+/// Takes a row, and can fail.
+pub type Each<'a> =
+    &'a mut (dyn FnMut(Vec<Cell>) -> std::result::Result<(), datafusion::error::DataFusionError> + Send);
+
+/// The way to the Postgres database that Rustle itself runs in. It takes the SQL that Rustle would send, whose columns are
+/// all `bigint` or `text`, and hands over each row.
+#[async_trait::async_trait]
+pub trait Inside: Send {
+    async fn read(&mut self, sql: String, binds: &[String], each: Each<'_>) -> std::result::Result<(), Told>;
+}
+
+/// What went wrong inside Postgres, or in handling its rows.
+pub enum Told {
+    Postgres(String),
+    Ours(datafusion::error::DataFusionError),
 }
 
 /// What went wrong, in the database's words.
@@ -174,6 +192,12 @@ impl Link {
                 rows!(c, sql, binds, 8, cell, each)
             }
             Link::Mongo(_) => unreachable!("MongoDB doesn't take SQL"),
+            Link::Inside(i) => {
+                return i.read(sql, binds, &mut each).await.map_err(|e| match e {
+                    Told::Postgres(m) => Trouble::Database(sqlx::Error::AnyDriverError(m.into())),
+                    Told::Ours(e) => Trouble::Ours(e),
+                });
+            }
         }
         Ok(())
     }

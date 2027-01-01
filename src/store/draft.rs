@@ -772,6 +772,12 @@ struct Drafter<'a> {
 }
 
 impl Drafter<'_> {
+    /// Whether only what the database declares counts. Inside it, a draft is made for a query, which can't wait until
+    /// all tables were read, and what only holds for now is no help there.
+    fn declared(&self) -> bool {
+        self.store.inside.is_some()
+    }
+
     async fn plan(&mut self, t: usize) -> Result<LogicalPlan> {
         let name = self.tables[t].name.clone();
         Ok(self.store.open(self.e, &self.schema, &name, false).await?.plan)
@@ -827,6 +833,9 @@ impl Drafter<'_> {
 
     /// Leaves out what the database describes but can't give, such as a materialized view that was never filled.
     async fn readable(&mut self) -> Result<()> {
+        if self.declared() {
+            return Ok(());
+        }
         for t in (0..self.tables.len()).rev() {
             let d = &self.tables[t];
             let Some(r) = d.remote.clone().filter(|_| d.promises.unique.is_empty()) else { continue };
@@ -850,7 +859,7 @@ impl Drafter<'_> {
 
     /// Keys of one column, declared or found.
     async fn keys(&mut self) -> Result<()> {
-        for t in 0..self.tables.len() {
+        for t in (0..self.tables.len()).rev() {
             let d = &self.tables[t];
             let usable = |i: &usize| !d.fields[*i].optional;
             let at = |c: &String| d.fields.iter().position(|f| f.stored == *c).filter(usable);
@@ -858,6 +867,11 @@ impl Drafter<'_> {
             if let Some(mut key) = declared.next() {
                 key.sort();
                 self.tables[t].key = key;
+                continue;
+            }
+            if self.declared() {
+                let d = self.tables.remove(t);
+                self.notes.push(format!("Left out {}: it has no primary key.", d.from.unwrap_or(d.name)));
                 continue;
             }
             let own = |f: &Field| {
@@ -899,7 +913,15 @@ impl Drafter<'_> {
                 // `film_id` in `film` is what others refer to, unless the database says otherwise.
                 let own = d.key == [f]
                     && stem(&field.stored).is_some_and(|s| s.is_empty() || same(&s.concat(), &words(&d.name).concat()));
-                if to.is_none() && plain(&field.ty) && !own {
+                if self.declared() {
+                    let mut maybe = d.promises.maybe.iter().filter(|r| r.0 == field.stored);
+                    let found = maybe.find_map(|r| to_table(&r.1).filter(single).filter(|to| key(*to).stored == r.2));
+                    if let (None, Some(to)) = (to, found) {
+                        self.tables[t].fields[f].link = Some(Link { to, loose: true });
+                        continue;
+                    }
+                }
+                if to.is_none() && plain(&field.ty) && !own && !self.declared() {
                     let score = |to: usize| match fits(d, field, &self.tables[to]) {
                         1 if d.key == [f] => 0,
                         n => n,
@@ -938,6 +960,9 @@ impl Drafter<'_> {
 
     /// Keys of two columns, for tables that tie others together.
     async fn pairs(&mut self) -> Result<()> {
+        if self.declared() {
+            return Ok(());
+        }
         for t in 0..self.tables.len() {
             let d = &self.tables[t];
             if !d.key.is_empty() {
@@ -985,7 +1010,8 @@ impl Drafter<'_> {
     }
 
     fn write(&self, places: &[String], enums: &[(String, Vec<String>)]) -> String {
-        let mut out = format!("// Drafted by `rustle init` from {}.\n", places.join(" and "));
+        let places = if places.is_empty() { "this database".into() } else { places.join(" and ") };
+        let mut out = format!("// Drafted by `rustle init` from {places}.\n");
         for n in &self.notes {
             out += &format!("// {n}\n");
         }
@@ -1054,8 +1080,9 @@ impl Drafter<'_> {
 }
 
 /// A schema for everything in these places, as text.
-pub async fn draft(e: &Engine, places: Vec<PathBuf>) -> Result<String> {
+pub async fn draft(e: &Engine, places: Vec<PathBuf>, inside: Option<Arc<Remote>>) -> Result<String> {
     let mut store = Store::new(places, e.budget.clone());
+    store.inside = inside;
     store.connect(e).await?;
     let (mut tables, mut notes) = (Vec::<Draft>::new(), Vec::<String>::new());
     let mut enums: Vec<(String, Vec<String>)> = vec![];
@@ -1164,6 +1191,9 @@ pub async fn draft(e: &Engine, places: Vec<PathBuf>) -> Result<String> {
     let mut d = Drafter { e, store, schema, tables, notes };
     d.readable().await?;
     d.keys().await?;
+    if d.tables.is_empty() {
+        return Err(Error::Data(format!("found no tables that Rustle can read. {}", d.notes.join(" "))));
+    }
     d.links().await?;
     d.pairs().await?;
     d.rename();

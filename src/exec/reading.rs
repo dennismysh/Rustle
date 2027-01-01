@@ -1,5 +1,5 @@
 //! Reading values out of plain text, and parts of it. What can't be read is missing.
-use super::json::{arrow, instant, scaled};
+use super::json::{arrow, decimal_text, instant, scaled};
 use crate::core::Read;
 use crate::error::Error;
 use crate::syntax::literal::{parse_date, parse_duration};
@@ -42,6 +42,17 @@ fn part(s: &str, from: i64, count: i64) -> &str {
         s.char_indices().nth(n).map_or(s.len(), |c| c.0)
     };
     if end <= from { "" } else { &s[at(from)..at(end)] }
+}
+
+/// One value read from text, as text again. Postgres reads with this too, so that both say the same.
+pub fn pick(s: &str, read: Read) -> Option<String> {
+    match read {
+        Read::Int => Some(i64::try_from(scaled(&tidy(s)?, 0, false)?).ok()?.to_string()),
+        Read::Decimal(places) => decimal_text(&tidy(s)?, places),
+        Read::Date => parse_date(s.trim()).map(|_| s.trim().into()),
+        Read::Instant => moment(s).map(|t| t.to_string()),
+        _ => None,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]

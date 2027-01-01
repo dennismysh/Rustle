@@ -31,6 +31,9 @@ pub struct Remote {
     /// One connection in one transaction, so that everything a query reads is from the same moment.
     pub(super) link: tokio::sync::Mutex<Link>,
     budget: Arc<Budget>,
+    /// Whether this is the database that Rustle runs in. Then a query is a part of a transaction that may be halfway
+    /// through a change, and only what Postgres checks at once can be counted on.
+    pub inside: bool,
 }
 
 impl std::fmt::Debug for Remote {
@@ -105,6 +108,8 @@ pub struct Promises {
     pub unique: Vec<HashSet<String>>,
     /// A column, and the table and column it always finds.
     pub refers: Vec<(String, String, String)>,
+    /// The same for references that Postgres knows of, but whose row may not be there for a query.
+    pub maybe: Vec<(String, String, String)>,
     /// Columns of JSON or vectors that can hold nothing else.
     pub sure: HashSet<String>,
     /// Whether it makes sure of that. SQLite doesn't unless each program that writes asks it to.
@@ -123,6 +128,9 @@ pub struct Found {
     pub full: String,
     digits: Option<(i64, i64)>,
 }
+
+/// A field, its column as SQL writes it, the type of that, and its cases if that is an enum.
+pub type Own = (String, String, String, Vec<String>);
 
 /// Types that hold vectors: those of the pgvector extension, and arrays.
 const VECTORS: [&str; 4] = ["vector", "halfvec", "_float4", "_float8"];
@@ -251,7 +259,14 @@ impl Remote {
         // The reason can repeat the address, and with it the password.
         let odd = |_: Fault| Error::Data(format!("can't make sense of the address {shown}"));
         let link = Link::open(product, place, budget, fail, odd).await?;
-        Ok(Remote { product, place: shown, link: link.into(), budget: budget.clone() })
+        Ok(Remote { product, place: shown, link: link.into(), budget: budget.clone(), inside: false })
+    }
+
+    /// The Postgres database that Rustle runs in.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn inside(link: Box<dyn super::Inside>, budget: &Arc<Budget>) -> Remote {
+        let place = "this database".to_string();
+        Remote { product: Postgres, place, link: Link::Inside(link).into(), budget: budget.clone(), inside: true }
     }
 
     /// Runs a query and hands over each row. Queries take turns.
@@ -323,6 +338,7 @@ impl Remote {
             return Ok(Some((vec![], p)));
         }
         let columns;
+        let now = self.inside;
         let (unique, refers): (Rows, Rows);
         match self.product {
             Postgres => {
@@ -363,7 +379,7 @@ impl Remote {
                              FROM pg_index i, unnest(i.indkey::int2[]) WITH ORDINALITY k(n, at), pg_attribute a
                              WHERE i.indrelid = {id} AND i.indisunique AND i.indisvalid AND i.indpred IS NULL
                                AND i.indexprs IS NULL AND k.at <= i.indnkeyatts
-                               AND NOT {}
+                               AND (i.indimmediate OR NOT {now}) AND NOT {}
                                AND a.attrelid = i.indrelid AND a.attnum = k.n
                              ORDER BY i.indisprimary DESC, 1, k.at",
                             inherited("i.indrelid")
@@ -374,17 +390,18 @@ impl Remote {
                 refers = self
                     .all(
                         format!(
-                            "SELECT a.attname::text, c.confrelid::int8, b.attname::text
+                            "SELECT a.attname::text, c.confrelid::int8, b.attname::text,
+                               (c.convalidated AND NOT (c.condeferrable AND {now}) AND NOT t.relrowsecurity)::int4::int8
                              FROM pg_constraint c
+                               JOIN pg_class t ON t.oid = c.confrelid
                                JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
                                JOIN pg_attribute b ON b.attrelid = c.confrelid AND b.attnum = c.confkey[1]
-                             WHERE c.conrelid = {id} AND c.contype = 'f' AND c.convalidated
+                             WHERE c.conrelid = {id} AND c.contype = 'f'
                                AND cardinality(c.conkey) = 1 AND NOT {}
                                AND a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype, 'uuid'::regtype,
                                  'text'::regtype, 'varchar'::regtype, 'bpchar'::regtype, 'numeric'::regtype)
                                AND NOT EXISTS (SELECT FROM pg_collation l
-                                 WHERE l.oid = a.attcollation AND NOT l.collisdeterministic)
-                               AND NOT EXISTS (SELECT FROM pg_class t WHERE t.oid = c.confrelid AND t.relrowsecurity)",
+                                 WHERE l.oid = a.attcollation AND NOT l.collisdeterministic)",
                             inherited("c.conrelid")
                         ),
                         &[],
@@ -482,7 +499,10 @@ impl Remote {
             };
         }
         p.unique = sets.into_iter().map(|s| s.1).collect();
-        p.refers = refers.iter().map(|r| (text(&r[0]), text(&r[1]), text(&r[2]))).collect();
+        // Only Postgres says more.
+        let (sure, maybe): (Vec<_>, Vec<_>) = refers.iter().partition(|r| r.get(3).is_none_or(|c| int(c) == Some(1)));
+        let refers = |all: Vec<&Vec<Cell>>| all.iter().map(|r| (text(&r[0]), text(&r[1]), text(&r[2]))).collect();
+        (p.refers, p.maybe) = (refers(sure), refers(maybe));
         p.present = columns.iter().filter(|c| int(&c[3]) == Some(1)).map(|c| text(&c[0])).collect();
         let found = columns.iter().map(|c| Found {
             name: text(&c[0]),
@@ -500,6 +520,56 @@ impl Remote {
         Ok(Some((found.collect(), p)))
     }
 
+    /// The column of a field and how to read it, if it can hold what the field has to.
+    fn fitting<'f>(
+        &self,
+        t: &Table,
+        n: &str,
+        want: &Ty,
+        found: &'f [Found],
+    ) -> Result<(&'f Found, (Kind, bool, bool))> {
+        let (name, from) = (t.from.as_deref().unwrap_or(&t.name), t.column(n));
+        let Some(f) = found.iter().find(|f| f.name == from) else {
+            let all = found.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
+            let hint = if from == n {
+                format!("; if it has another name, write `{n}: … from \"name\"`")
+            } else {
+                String::new()
+            };
+            return Err(Error::Data(format!(
+                "table `{name}` in {} has no column `{from}`, only {all}{hint}",
+                self.place
+            )));
+        };
+        let Some(kind) = self.kind(f, want) else {
+            let what = if ["float4", "float8", "float", "double"].contains(&f.ty.as_str()) {
+                "which holds rounded numbers; cast it to an exact type in a view".to_string()
+            } else {
+                format!("which can't be read as `{want}`")
+            };
+            return Err(Error::Data(format!("`{}.{n}` is stored as {}, {what}", t.name, f.full)));
+        };
+        Ok((f, kind))
+    }
+
+    /// What Postgres has for the fields of a table, for a query that it runs itself: the field, its column, the type of
+    /// that, and its cases if that is an enum. The promises go by field.
+    pub async fn columns(&self, t: &Table) -> Result<Option<(Vec<Own>, Promises)>> {
+        let Some((found, mut p)) = self.describe(t.from.as_deref().unwrap_or(&t.name)).await? else { return Ok(None) };
+        let mut out = vec![];
+        for (n, ty) in t.fields.iter().filter(|f| f.1 != Ty::Auto) {
+            let want = if let Ty::Option(t) = ty { t } else { ty };
+            let (f, _) = self.fitting(t, n, want, &found)?;
+            let cases = if matches!(want, Ty::Enum(_)) { self.labels(f).await? } else { vec![] };
+            out.push((n.clone(), self.quote(&f.name), f.ty.clone(), cases));
+        }
+        let field = |c: &String| t.fields.iter().map(|f| &f.0).find(|n| t.column(n) == c).cloned();
+        p.present = p.present.iter().filter_map(field).collect();
+        p.unique = p.unique.iter().filter_map(|u| u.iter().map(field).collect()).collect();
+        p.refers = p.refers.iter().filter_map(|(c, to, k)| Some((field(c)?, to.clone(), k.clone()))).collect();
+        Ok(Some((out, p)))
+    }
+
     /// A plan that reads a table's fields, and what the database promises about them, by field.
     pub async fn table(self: &Arc<Self>, t: &Table) -> Result<Option<(LogicalPlan, Promises)>> {
         if self.product == Mongo {
@@ -514,27 +584,8 @@ impl Remote {
                 continue;
             }
             let from = t.column(n);
-            let Some(f) = found.iter().find(|f| f.name == from) else {
-                let all = found.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
-                let hint = if from == n {
-                    format!("; if it has another name, write `{n}: … from \"name\"`")
-                } else {
-                    String::new()
-                };
-                return Err(Error::Data(format!(
-                    "table `{name}` in {} has no column `{from}`, only {all}{hint}",
-                    self.place
-                )));
-            };
             let want = if let Ty::Option(t) = ty { t } else { ty };
-            let Some((mut kind, mut comparable, wide)) = self.kind(f, want) else {
-                let what = if ["float4", "float8", "float", "double"].contains(&f.ty.as_str()) {
-                    "which holds rounded numbers; cast it to an exact type in a view".to_string()
-                } else {
-                    format!("which can't be read as `{want}`")
-                };
-                return Err(Error::Data(format!("`{}.{n}` is stored as {}, {what}", t.name, f.full)));
-            };
+            let (f, (mut kind, mut comparable, wide)) = self.fitting(t, n, want, &found)?;
             let sql = self.quote(from);
             // The type `decimal(6, 0)` or `real` doesn't say whether SQLite keeps numbers or text there.
             let id = matches!(want, Ty::Id(_) | Ty::Loose(_));
@@ -600,9 +651,11 @@ impl Remote {
         };
         let found = self.all(sql, &[]).await?.iter().map(|r| text(&r[0])).collect();
         let mut note = None;
-        if self.product == Postgres {
+        if self.inside {
+            note = Some("It has the tables of the schemas in `search_path`, and no others.".into());
+        } else if self.product == Postgres {
             let sql = "SELECT string_agg(n.nspname, ', ' ORDER BY n.nspname) FROM pg_namespace n
-                WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+                WHERE n.nspname !~ '^pg_' AND n.nspname <> ALL ('{information_schema,rustle}')
                   AND NOT n.nspname = ANY(current_schemas(false)) AND has_schema_privilege(n.oid, 'USAGE')
                   AND EXISTS (SELECT FROM pg_class c WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'v', 'm', 'f'))";
             let others = text(&self.all(sql, &[]).await?[0][0]);
@@ -742,7 +795,7 @@ impl Remote {
     }
 
     /// The table's name, quoted.
-    fn from(&self, t: &Table) -> String {
+    pub fn from(&self, t: &Table) -> String {
         let name = t.from.as_deref().unwrap_or(&t.name);
         if self.product == Sqlite {
             return self.quote(name);
