@@ -35,6 +35,9 @@ pub enum Form {
 /// A query for Postgres.
 pub struct Query {
     pub sql: String,
+    /// The same with totals worked out for all keys at once, and then joined, instead of for each row that wants them.
+    /// Which is faster depends on how many rows do, and Postgres can tell.
+    pub at_once: Option<String>,
     /// Queries that have to give a row for the answer to be right, and what to say if one doesn't.
     pub needs: Vec<(String, String)>,
 }
@@ -301,7 +304,8 @@ impl Write<'_> {
             b.order = order;
         }
         let sql = Writer { around: vec![] }.query(&top)?;
-        Ok(Query { sql, needs: self.needs })
+        let at_once = if at_once(&top) { Some(Writer { around: vec![] }.query(&top)?) } else { None };
+        Ok(Query { sql, at_once, needs: self.needs })
     }
 
     /// The fields of a record that are part of the answer, in the order of its type.
@@ -534,7 +538,11 @@ impl Write<'_> {
                     },
                     _ => return bug(),
                 };
-                r.block.borrow_mut().tests.push(equals(&link, &key));
+                {
+                    let mut b = r.block.borrow_mut();
+                    b.tests.push(equals(&link, &key));
+                    b.link = Some((link.clone(), key.clone()));
+                }
                 r.equal.push((link.sql, key.sql));
                 Ok(r)
             }
@@ -591,6 +599,11 @@ impl Write<'_> {
             let Val::Rec(fs) = &rows.row else { return Err(Failure::Apart) };
             // Each field has to be a column for this.
             if by.len() != fs.iter().filter(|f| !f.virt).count() || by.is_empty() || g.distinct.is_some() {
+                return Err(Failure::Apart);
+            }
+            // What is the same in every row tells none apart.
+            by.retain(Sql::has_columns);
+            if by.is_empty() {
                 return Err(Failure::Apart);
             }
             g.distinct = Some(by);
@@ -1199,7 +1212,10 @@ impl Write<'_> {
         let (sums, form) = made?;
         let at = self.fresh("t");
         let sums = sums.iter().map(|s| add_up(&rows.block, s, &raw("true"))).collect::<Vec<_>>();
-        rows.block.borrow_mut().closed = true;
+        {
+            let mut b = rows.block.borrow_mut();
+            (b.closed, b.total) = (true, true);
+        }
         let mut top = self.top().borrow_mut();
         top.from.push(Item { name: at.clone(), from: Reads::Query(rows.block.clone()), on: None });
         top.folded.extend(known.map(|k| (k, at.clone(), rows.row)));
@@ -1338,6 +1354,17 @@ impl Write<'_> {
 
     // Values
 
+    /// A column of a row that an optional reference points at, or nothing. The join left it NULL where there is no row, so
+    /// it can stand alone, and Postgres knows what is in it.
+    fn joined(&self, is: &Sql, a: &Val, b: &Val) -> Option<Val> {
+        let (Val::Opt(x, v), Val::Opt(none, _)) = (a, b) else { return None };
+        let Val::S(v) = &**v else { return None };
+        let [Piece::Column(t, _)] = &v.sql.0[..] else { return None };
+        let same = |f: &(String, Sql, String)| f.2 == *t && *is == some(&f.1);
+        let known = self.top.iter().any(|q| q.borrow().followed.iter().any(same));
+        (known && none.no() && (x.yes() || simple(x, v))).then(|| Val::nullable(v.clone()))
+    }
+
     fn scalar(&mut self, c: &Core) -> R<Scalar> {
         match self.ev(c)? {
             Val::S(s) => Ok(s),
@@ -1427,7 +1454,10 @@ impl Write<'_> {
                     return Ok(a);
                 }
                 let b = self.ev(none)?;
-                merge(&is, &a, &b)?
+                match self.joined(&is, &a, &b) {
+                    Some(v) => v,
+                    None => merge(&is, &a, &b)?,
+                }
             }
             Core::CaseEnum(x, arms) => {
                 let x = self.scalar(x)?;
@@ -1620,6 +1650,38 @@ fn over_of(f: &Sql, order: &[Key], frame: &str) -> Sql {
     }
     out.0.extend(raw(format!("{frame})")).0);
     out
+}
+
+/// Turns totals that a row looks up by a key into groups by that key, which are joined. Says whether there were any.
+fn at_once(block: &Block) -> bool {
+    let (mut any, mut inner) = (false, vec![]);
+    let mut b = block.borrow_mut();
+    let b = &mut *b;
+    for i in &mut b.from {
+        let Reads::Query(q) = &i.from else { continue };
+        inner.push(q.clone());
+        if i.on.is_some() {
+            continue;
+        }
+        let mut t = q.borrow_mut();
+        let Some((link, key)) = t.link.clone().filter(|_| t.total && t.group == 0) else { continue };
+        let test = equals(&link, &key);
+        let mut apart = Select { tests: t.tests.iter().filter(|x| **x != test).cloned().collect(), ..t.clone() };
+        // Nothing else may depend on the row around it.
+        if apart.tests.len() + 1 != t.tests.len() || !apart.all_tables().is_empty() {
+            continue;
+        }
+        apart.columns.insert(0, ("key".into(), link.sql.clone()));
+        apart.group = 1;
+        *t = apart;
+        i.on = Some(equals(&link.with(column(&i.name, "key")), &key));
+        any = true;
+    }
+    let all = b.columns.iter().map(|c| &c.1).chain(&b.tests).chain(b.order.iter().map(|k| &k.sql));
+    inner.extend(all.flat_map(|s| &s.0).filter_map(|p| if let Piece::Query(q) = p { Some(q.clone()) } else { None }));
+    inner.extend(b.both.iter().flat_map(|(x, _, y)| [x.clone(), y.clone()]));
+    // All of them, so without stopping at the first.
+    inner.iter().fold(any, |any, q| at_once(q) | any)
 }
 
 /// Adds an aggregate to a query, over the rows that pass the tests, and returns the name of its column.

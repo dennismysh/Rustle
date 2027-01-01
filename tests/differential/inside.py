@@ -1,7 +1,7 @@
 """What the extension in `postgres/` does around a query: permissions, row security, changes of the same transaction, odd
 types, refusals, and `rustle_sql`, `rustle_check` and `rustle_schema`. The answers of queries are compared by the other
 scripts with INSIDE set.
-Usage: DATABASE=postgresql://... inside.py"""
+Usage: DATABASE=postgresql://... inside.py, with INSIDE=rustle for the other engine"""
 import json, os, sys
 import psycopg
 from psycopg.types.string import TextLoader
@@ -17,6 +17,8 @@ CREATE TABLE visits (person uuid NOT NULL REFERENCES people, day date, n int NOT
 CREATE TABLE strays (id int PRIMARY KEY, person uuid NOT NULL);
 CREATE TABLE later (id int PRIMARY KEY, person uuid NOT NULL REFERENCES people DEFERRABLE INITIALLY DEFERRED);
 CREATE TABLE bare (x int);
+CREATE TABLE nodes (id int PRIMARY KEY, up int REFERENCES nodes);
+INSERT INTO nodes VALUES (1, NULL), (2, 1), (3, 2), (4, 3), (5, NULL);
 INSERT INTO people VALUES
   ('00000000-0000-0000-0000-00000000000a', 'Ann \ O''Neil', 'Happy', 1, 2, 3.50, '2024-02-29', '2024-01-01 10:00', '2024-01-01 10:00+02', '{"a": [1, null, 2.50]}', true, 'ab'),
   ('00000000-0000-0000-0000-00000000000b', 'Zoë', 'Sad', NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL),
@@ -31,7 +33,7 @@ PEOPLE = '''enum Mood { Sad, Happy }
 table people { key id: Id  name: Text from "Full Name"  mood: Mood  ok: Bool  visits: many visits via person }
 table visits { key (person, day)  person: people  day: Date  n: Int }
 '''
-ENGINES = [None]
+ENGINE = os.environ.get('INSIDE', 'postgres')
 bad = 0
 one = lambda x: [dict(value=x)]
 
@@ -51,7 +53,7 @@ def main():
     def ask(q, schema=None, params={}, on=db):
         try:
             with on.transaction():
-                return [json.loads(x) for x, in on.execute('SELECT * FROM rustle(%s, %s, %s)', (q, json.dumps(params), schema)).fetchall()]
+                return [json.loads(x) for x, in on.execute('SELECT * FROM rustle(%s, %s, %s, %s)', (q, json.dumps(params), schema, ENGINE)).fetchall()]
         except psycopg.Error as e:
             return f'{e.sqlstate} {e.diag.message_primary}'
 
@@ -89,12 +91,24 @@ def main():
     error('a table that is not there', ask('ghosts', 'table ghosts { key id: Id }'), '', 'ghosts')
     error('a column that can be missing', ask('people', 'table people { key id: Id  mid: Int }'), '', 'mid')
     error('an enum without all its cases', ask('people', 'enum Mood { Happy }\ntable people { key id: Id  mood: Mood }'), '', 'mood')
-    error('a key that is not one', ask('people', 'table people { key mood: Text }'), '', 'mood')
+    # Postgres answers only if it promises all that the schema says. Rustle's own engine reads the data to find out.
+    own = ENGINE == 'rustle'
+    error('a key that is not one', ask('people', 'table people { key mood: Text }'), '', 'more than one row' if own else 'mood')
     loose = lambda how: f'table people {{ key id: Id  ok: Bool }}\ntable strays {{ key id: Id  person: {how}people }}'
     error('a reference that nothing promises', ask('strays | select { person.ok }', loose('')), '', 'loose')
     check('a loose reference', ask('strays | sort id | select { id, ok: person?.ok }', loose('loose ')), [dict(id=1, ok=True), dict(id=2, ok=None)])
-    error('a reference that is checked later', ask('later | select { person.ok }', loose('').replace('strays', 'later')), '', 'later')
+    if not own: error('a reference that is checked later', ask('later | select { person.ok }', loose('').replace('strays', 'later')), '', 'later')
     check('so the draft says it is loose', ask('later | select { id, ok: person?.ok }'), [dict(id=1, ok=True)])
+
+    with db.transaction(force_rollback=True):
+        for totals in ['rows', 'groups', 'auto']:
+            db.execute(f'SET LOCAL rustle.totals = {totals}')
+            check(f'totals by {totals}', ask('people | select { name, n: this.visits | count, t: this.visits | sum(n), m: this.visits | max(n), none: this.visits | empty } | sort name', PEOPLE),
+                  [dict(name="Ann \\ O'Neil", n=2, t=5, m=3, none=False), dict(name='Zoë', n=0, t=0, m=None, none=True), dict(name='bob', n=1, t=10, m=10, none=False)])
+
+    grow = ask('param top: nodes\nnodes | where up == some(top) | expand below | select { id } | sort id', 'table nodes { key id: Id  up: nodes?  below: many nodes via up }', dict(top=1))
+    if own: check('a tree', grow, [dict(id=2), dict(id=3), dict(id=4)])
+    else: error('a tree', grow, '0A000', 'expand')
 
     # It is part of the transaction, and ends where that wants.
     with db.transaction(force_rollback=True):
@@ -105,6 +119,21 @@ def main():
         db.execute('CREATE TABLE deep AS SELECT i AS id, i % 7 AS k FROM generate_series(1, 20000) i; ALTER TABLE deep ADD PRIMARY KEY (id), ALTER k SET NOT NULL')
         db.execute("SET LOCAL statement_timeout = '300ms'")
         error('a time limit', ask('deep as a | select { id, n: deep | where k * a.k > id | count } | sum(n)', 'table deep { key id: Id  k: Int }'.replace('id: Id', 'id: Int')), '57014', '')
+    with db.transaction(force_rollback=True):
+        call = "SELECT * FROM rustle('visits | count', schema => %s, engine => %s)"
+        db.execute('CREATE TABLE much AS SELECT i AS id, repeat(i::text, 20) AS t FROM generate_series(1, 100000) i; ALTER TABLE much ADD PRIMARY KEY (id)')
+        much = 'table much { key id: Int  t: Text? }'
+        psycopg.ClientCursor(db).execute("DECLARE few CURSOR FOR SELECT r.r ->> 'id' FROM rustle('much | sort id', schema => %s, engine => %s) r(r)", (much, ENGINE))
+        check('the first rows of many', db.execute('FETCH 2 FROM few').fetchall(), [('1',), ('2',)])
+        check('another query before the rest', db.execute(call, (PEOPLE, ENGINE)).fetchall(), [('{"value":3}' if own else '{"value" : 3}',)])
+        db.execute('CLOSE few')
+        two = "SELECT count(*) FROM (SELECT rustle('much', schema => %s, engine => %s), rustle('much', schema => %s, engine => %s)) x"
+        check('two at the same time', db.execute(two, (much, ENGINE) * 2).fetchall(), [(100000,)])
+        check('only one row wanted', db.execute("SELECT (rustle('much | sort id', schema => %s, engine => %s) ->> 'id')::int LIMIT 1", (much, ENGINE)).fetchall(), [(1,)])
+        db.execute("""CREATE FUNCTION careful(q text, s text, e text) RETURNS text LANGUAGE plpgsql AS
+            $$ BEGIN RETURN (SELECT count(*) FROM rustle(q, schema => s, engine => e)); EXCEPTION WHEN others THEN RETURN 'caught ' || sqlstate; END $$""")
+        check('mistakes that are caught', db.execute('SELECT careful(q, %s, %s) FROM unnest(%s::text[]) q', (much, ENGINE, ['much | where id > 9223372036854775807 - id + id * 100000000000000', 'much |', 'much'])).fetchall(),
+              [('caught 22003',), ('caught 42601',), ('100000',)])
     check('and then it goes on', ask('visits | count', PEOPLE), one(3))
 
     # It reads as the person who asks.

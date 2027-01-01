@@ -3576,6 +3576,8 @@ dependencies = [
  "async-trait",
  "chrono",
  "libc",
+ "libmimalloc-sys",
+ "mimalloc",
  "pgrx",
  "rustle-lang",
  "serde_json",

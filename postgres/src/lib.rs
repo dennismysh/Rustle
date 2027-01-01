@@ -4,6 +4,7 @@
 //! Rustle's own engine does.
 mod bridge;
 
+use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 use rustle_lang::check::Checked;
 use rustle_lang::error::Error;
@@ -12,6 +13,40 @@ use rustle_lang::{Database, Options, Program};
 use std::collections::HashMap;
 
 ::pgrx::pg_module_magic!(name, version);
+
+/// Gives memory back after a query, which a connection that lives for days needs. What Postgres allocates isn't touched.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// How much Rustle's own engine may use in one query.
+static THREADS: GucSetting<i32> = GucSetting::<i32>::new(3);
+static MEMORY: GucSetting<i32> = GucSetting::<i32>::new(512);
+/// Whether the SQL works out the totals of each row, of all keys at once, or whichever Postgres expects to cost less.
+static TOTALS: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(Some(c"auto"));
+
+#[pg_guard]
+pub extern "C-unwind" fn _PG_init() {
+    /// `mi_option_purge_delay`, which the crate has no name for: how long to keep memory that nobody uses.
+    const DELAY: libmimalloc_sys::mi_option_t = 15;
+    // SAFETY: this only sets a number that the allocator reads.
+    unsafe { libmimalloc_sys::mi_option_set(DELAY, 0) };
+    let flags = GucFlags::default();
+    let (name, short) = (c"rustle.threads", c"Threads of Rustle's engine in one query.");
+    GucRegistry::define_int_guc(name, short, c"", &THREADS, 1, 256, GucContext::Userset, flags);
+    let (name, short) = (c"rustle.memory", c"Memory of Rustle's engine in one query.");
+    GucRegistry::define_int_guc(
+        name,
+        short,
+        c"",
+        &MEMORY,
+        64,
+        i32::MAX / 2,
+        GucContext::Userset,
+        flags | GucFlags::UNIT_MB,
+    );
+    let (name, short) = (c"rustle.totals", c"How SQL gets at totals: auto, rows or groups.");
+    GucRegistry::define_string_guc(name, short, c"", &TOTALS, GucContext::Userset, flags);
+}
 
 /// Ends the statement with a mistake of the person who wrote it, or a fault of ours.
 fn fail(e: Error) -> ! {
@@ -77,7 +112,7 @@ async fn known(db: &Database, schema: Option<String>) -> Result<String, Error> {
 #[pg_extern(stable)]
 fn rustle_schema() -> String {
     let schema = saved();
-    bridge::run(1, async move |link| {
+    bridge::run(async move |link| {
         let db = Database::inside(link, Options::default())?;
         known(&db, schema).await
     })
@@ -88,7 +123,7 @@ fn rustle_schema() -> String {
 #[pg_extern(stable)]
 fn rustle_check(query: String, schema: default!(Option<String>, "NULL")) -> String {
     let schema = schema.or_else(saved);
-    bridge::run(1, async move |link| {
+    bridge::run(async move |link| {
         let db = Database::inside(link, Options::default())?;
         Ok(compile(&known(&db, schema).await?, &query)?.shown.to_string())
     })
@@ -98,7 +133,7 @@ fn rustle_check(query: String, schema: default!(Option<String>, "NULL")) -> Stri
 /// Writes a query as SQL, once the rows that its parameters refer to are found.
 fn written(query: String, params: pgrx::JsonB, schema: Option<String>, form: Form) -> String {
     let (schema, params) = (schema.or_else(saved), given(params));
-    let q = bridge::run(1, async move |link| {
+    let q = bridge::run(async move |link| {
         let db = Database::inside(link, Options::default())?;
         let q = compile(&known(&db, schema).await?, &query)?;
         db.sql(&q, &params, form).await
@@ -110,7 +145,19 @@ fn written(query: String, params: pgrx::JsonB, schema: Option<String>, form: For
             fail(Error::Data(m));
         }
     }
-    q.sql
+    let Some(other) = q.at_once else { return q.sql };
+    match TOTALS.get().as_deref().map(|t| t.to_str()) {
+        Some(Ok("rows")) => q.sql,
+        Some(Ok("groups")) => other,
+        _ if cost(&other) < cost(&q.sql) => other,
+        _ => q.sql,
+    }
+}
+
+/// What Postgres expects a query to cost.
+fn cost(sql: &str) -> f64 {
+    let plan = Spi::get_one::<pgrx::Json>(&format!("EXPLAIN (FORMAT JSON) {sql}")).unwrap_or_else(|e| error!("{e}"));
+    plan.and_then(|p| p.0[0]["Plan"]["Total Cost"].as_f64()).unwrap_or(f64::INFINITY)
 }
 
 /// A query as SQL, with a column for each field. Good for a view, or to see what Postgres will do.
@@ -121,6 +168,26 @@ fn rustle_sql(
     schema: default!(Option<String>, "NULL"),
 ) -> String {
     written(query, params, schema, Form::Columns)
+}
+
+/// The rows of a query from Rustle's own engine, a few at a time.
+struct Rows {
+    work: bridge::Work<String>,
+    lines: std::vec::IntoIter<String>,
+}
+
+impl Iterator for Rows {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        loop {
+            if let Some(l) = self.lines.next() {
+                return Some(l);
+            }
+            let some = self.work.next().unwrap_or_else(|e| fail(e))?;
+            self.lines = some.lines().map(String::from).collect::<Vec<_>>().into_iter();
+        }
+    }
 }
 
 /// What the SQL of Rustle's queries calls.
@@ -138,6 +205,26 @@ mod rustle {
     #[pg_extern(stable)]
     fn plan(query: String, params: pgrx::JsonB, schema: Option<String>) -> String {
         written(query, params, schema, Form::Json)
+    }
+
+    /// The rows that `rustle` gives with `engine => 'rustle'`. Postgres only reads the tables.
+    #[pg_extern(stable)]
+    fn run(query: String, params: pgrx::JsonB, schema: Option<String>) -> SetOfIterator<'static, String> {
+        let (schema, params) = (schema.or_else(saved), given(params));
+        let (threads, memory) = (THREADS.get() as usize, (MEMORY.get() as usize) << 20);
+        let work = bridge::start(threads, async move |link, out| {
+            let options = Options { memory: Some(memory), threads: Some(threads), ..Options::default() };
+            let db = Database::inside(link, options)?;
+            let q = compile(&known(&db, schema).await?, &query)?;
+            let plan = db.plan(&q, &params).await?;
+            db.run(plan, |b| {
+                let mut text = vec![];
+                rustle_lang::write_json(&b, &mut text)?;
+                out.put(String::from_utf8(text).expect("JSON is valid text"))
+            })
+            .await
+        });
+        SetOfIterator::new(Rows { work: work.unwrap_or_else(|e| fail(e)), lines: vec![].into_iter() })
     }
 
     /// Reads a part of a JSON value.
@@ -218,13 +305,17 @@ END $$;
 
 extension_sql!(
     r#"
--- Runs a Rustle query and gives each row as JSON. Postgres runs it with the rights of whoever asks.
-CREATE FUNCTION rustle(query text, params jsonb DEFAULT '{}', schema text DEFAULT NULL) RETURNS SETOF json
-LANGUAGE plpgsql STABLE AS $$
+-- Runs a Rustle query and gives each row as JSON, with the rights of whoever asks.
+CREATE FUNCTION rustle(query text, params jsonb DEFAULT '{}', schema text DEFAULT NULL, engine text DEFAULT 'postgres')
+RETURNS SETOF json LANGUAGE plpgsql STABLE AS $$
 BEGIN
-  RETURN QUERY EXECUTE rustle.plan(query, params, schema);
+  CASE engine
+    WHEN 'postgres' THEN RETURN QUERY EXECUTE rustle.plan(query, params, schema);
+    WHEN 'rustle' THEN RETURN QUERY SELECT r::json FROM rustle.run(query, params, schema) r;
+    ELSE RAISE invalid_parameter_value USING MESSAGE = 'there is no engine "' || engine || '"; use "postgres" or "rustle"';
+  END CASE;
 END $$;
 "#,
     name = "query",
-    requires = [rustle::plan, "tables"]
+    requires = [rustle::plan, rustle::run, "tables"]
 );

@@ -3,7 +3,7 @@
 //! A column is named by the table it comes from, wherever that table ends up. Only once everything is written out does
 //! [`Writer`] find the way to it, and let each query on the way pass it on. So rows can be wrapped in another query, as
 //! `take` needs, without changing what was said about them before.
-use super::value::Val;
+use super::value::{Scalar, Val};
 use crate::error::{Error, Result};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -160,6 +160,10 @@ pub struct Select {
     /// Totals over some rows that were worked out already: how the program says those rows, the name of the query that
     /// goes through them, and a row there.
     pub folded: Vec<(String, String, Val)>,
+    /// Whether it gives one row of totals.
+    pub total: bool,
+    /// The column that a row around it is matched with, and what with. That is one of the tests too.
+    pub link: Option<(Scalar, Scalar)>,
     /// How many columns were added so that queries around this one can read them.
     pub passed: usize,
 }
@@ -239,6 +243,17 @@ impl Writer {
             let b = block.borrow();
             for i in &b.from {
                 if i.name == table {
+                    // A group that isn't there has counted nothing.
+                    let counts = |q: &Block| {
+                        q.borrow().columns.iter().any(|c| {
+                            c.0 == column && matches!(c.1.0.first(), Some(Piece::Text(t)) if t.starts_with("count("))
+                        })
+                    };
+                    if let (Some(_), Reads::Query(q)) = (&i.on, &i.from)
+                        && counts(q)
+                    {
+                        return Ok(format!("coalesce({table}.{column}, 0)"));
+                    }
                     return Ok(format!("{table}.{column}"));
                 }
                 if let Reads::Query(q) = &i.from

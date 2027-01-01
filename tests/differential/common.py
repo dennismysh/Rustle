@@ -3,7 +3,8 @@ PARQUET=1 writes Parquet instead of CSV, and JSON=1 writes JSON in all the forms
 JSON=plain writes each number one way. DATABASE=sqlite, or the address of a Postgres, MySQL or MongoDB server to write to,
 puts each shop in a database there; the server's own client has to be installed. All of them start with `test_`.
 WEB=1 asks the build of Rustle for web pages, which `playground/build.sh` makes.
-INSIDE=postgres, with the address of a Postgres server as DATABASE, asks the extension in `postgres/` there. Needs psycopg.
+INSIDE=postgres, with the address of a Postgres server as DATABASE, asks the extension in `postgres/` there, and
+INSIDE=rustle its other engine. TOTALS=rows or groups chooses how the SQL gets at totals. Needs psycopg.
 EAGER=1 makes Rustle use the shortcuts it keeps for large tables."""
 import collections, csv, decimal, datetime as dt, json, os, random, re, sqlite3, subprocess, sys, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -206,11 +207,12 @@ def inside(jobs, number):
     with psycopg.connect(os.environ['DATABASE'], autocommit=True) as db:
         db.adapters.register_loader('json', psycopg.types.string.TextLoader)
         db.execute("SET statement_timeout = '60s'")
+        if 'TOTALS' in os.environ: db.execute(f"SET rustle.totals = {os.environ['TOTALS']}")
         for j in jobs:
             db.execute(f"SET search_path = {j['data'].split('%3D')[-1]}, public")
             # The schema is all up to the end of the last table.
             cut = max(m.end() for m in re.finditer(r'^(table|enum)\b[^}]*\}\n?', j['src'], re.M))
-            try: rows = db.execute('SELECT * FROM rustle(%s, %s, %s)', (j['src'][cut:], json.dumps(j['params']), j['src'][:cut])).fetchall()
+            try: rows = db.execute('SELECT * FROM rustle(%s, %s, %s, %s)', (j['src'][cut:], json.dumps(j['params']), j['src'][:cut], INSIDE)).fetchall()
             except psycopg.OperationalError: raise
             except psycopg.Error as e:
                 # Postgres has its own words for numbers that don't fit.

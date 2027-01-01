@@ -219,7 +219,7 @@ cd postgres && cargo pgrx install --release      # then, in the database: create
 
 | | |
 | --- | --- |
-| `rustle(query, params, schema)` | The rows of a query, as JSON. `params` is a JSON object |
+| `rustle(query, params, schema, engine)` | The rows of a query, as JSON. `params` is a JSON object |
 | `rustle_sql(query, params, schema)` | The SQL that does it, with a column for each field: to look at, or for a view |
 | `rustle_check(query, schema)` | The type of the answer, without reading data |
 | `rustle_schema()` | The schema that queries are checked against |
@@ -228,8 +228,16 @@ cd postgres && cargo pgrx install --release      # then, in the database: create
   references. To write your own, put it in the table `rustle.saved`, or pass it along.
 - **Only what Postgres promises counts.** Rustle reads no data to check it, so a field that can be NULL needs `?`, a key has
   to be one, and a reference without a foreign key has to be `loose`. Tables without a key are left out of the draft.
-- **Not there yet:** `expand`, vectors, `mentions`, groups by a set, a `scan` that does more than add, and row rules, for
-  which Postgres has row security. Each one stops with a message that says so. A whole number that gets too large can
+- **Totals take the quicker way.** Rustle writes the SQL with the totals of each row, and again with those of all keys at
+  once, and takes the one that Postgres expects to cost less. `set rustle.totals = rows` or `groups` decides it instead.
+- **Rustle's own engine** answers with `rustle(..., engine => 'rustle')`. It reads the tables through Postgres, in the same
+  transaction and with the same permissions, and does the rest on threads of its own. It is for what the SQL can't do
+  yet. It also checks what Postgres doesn't promise, by reading the data. On large tables it is mostly slower, because
+  every row it needs has to be handed over. `rustle.threads` (3) and `rustle.memory` (512 MB) limit each query, and about
+  100 MB come on top. A fault in Rustle ends only the query, as long as it is one that Rust can catch. After a real crash,
+  or when the system runs out of memory, Postgres restarts all connections, as with any extension.
+- **What the SQL can't do yet:** `expand`, vectors, `mentions`, groups by a set, a `scan` that does more than add, and
+  row rules, for which Postgres has row security. Each one stops with a message that says so. A whole number that gets too large can
   also stop the query in a row that a filter drops. Tested on Postgres 16, in databases that use UTF8.
 
 ## Query MongoDB in place
@@ -734,8 +742,9 @@ RULES=1 python3 tests/differential/random_queries.py              # rules, again
 JSON=1 python3 tests/differential/random_queries.py               # the same from JSON files, written in many ways
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables
 DATABASE=sqlite python3 tests/differential/random_queries.py      # the same from a database; common.py has the others
-INSIDE=postgres DATABASE=postgresql://... python3 tests/differential/random_queries.py   # the same inside Postgres, after installing the extension (needs psycopg)
+INSIDE=postgres DATABASE=postgresql://... python3 tests/differential/random_queries.py   # the same inside Postgres, after installing the extension (needs psycopg); INSIDE=rustle asks the other engine
 DATABASE=postgresql://... python3 tests/differential/inside.py    # permissions, row security, odd types and refusals there
+DATABASE=postgresql://... python3 tests/differential/inside_speed.py   # both engines there against SQL written by hand
 WEB=1 python3 tests/differential/random_queries.py                # the same as a browser runs it, after playground/build.sh
 node playground/test.mjs                        # the page itself, in Chromium (needs Playwright)
 ```
