@@ -4,29 +4,31 @@
 //! needs more: room on the stack for deeply nested queries, and threads to run them. So Rustle works on threads of its
 //! own, and the thread of Postgres waits for it. Meanwhile it runs the SQL that Rustle asks for and looks out for
 //! `Ctrl+C` and time limits.
-use pgrx::PgMemoryContexts;
+use crate::receive::receive;
 use pgrx::prelude::*;
 use rustle_lang::error::{Error, Result};
-use rustle_lang::store::remote::Cell;
-use rustle_lang::store::{Each, Inside, Told};
+use rustle_lang::store::remote::Kind;
+use rustle_lang::store::{EachPiece, Inside, Piece, Told};
+use std::ffi::CString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
-type Rows = Vec<Vec<Cell>>;
-
-/// How many rows travel together.
-const ROWS: i64 = 4096;
 /// The same room on the stack that the `rustle` program has.
 const STACK: usize = 64 << 20;
 
 struct Ask {
     sql: String,
     binds: Vec<String>,
-    to: mpsc::Sender<Rows>,
+    kinds: Option<Vec<Kind>>,
+    size: usize,
+    /// No rows at all mean the end. Without that, something went wrong in between.
+    to: mpsc::Sender<std::result::Result<Piece, Told>>,
 }
 
 enum News<T> {
@@ -37,7 +39,7 @@ enum News<T> {
 }
 
 /// The end that Rustle has. It waits while Postgres has enough to do.
-struct Link<T>(SyncSender<News<T>>);
+struct Link<T>(SyncSender<News<T>>, Arc<AtomicBool>);
 
 /// Where the work puts what it makes.
 pub struct Out<T>(SyncSender<News<T>>);
@@ -54,19 +56,27 @@ impl<T> Out<T> {
 
 #[async_trait::async_trait]
 impl<T: Send + 'static> Inside for Link<T> {
-    async fn read(&mut self, sql: String, binds: &[String], each: Each<'_>) -> std::result::Result<(), Told> {
-        let (to, mut rows) = mpsc::channel(4);
+    fn stop(&self) -> Arc<AtomicBool> {
+        self.1.clone()
+    }
+
+    async fn read(
+        &mut self,
+        sql: String,
+        binds: &[String],
+        kinds: Option<Vec<Kind>>,
+        size: usize,
+        each: EachPiece<'_>,
+    ) -> std::result::Result<(), Told> {
+        let (to, mut pieces) = mpsc::channel(4);
         let gone = || Told::Postgres("the query was stopped".into());
-        self.0.send(News::Ask(Ask { sql, binds: binds.to_vec(), to })).map_err(|_| gone())?;
+        self.0.send(News::Ask(Ask { sql, binds: binds.to_vec(), kinds, size, to })).map_err(|_| gone())?;
         loop {
-            // No rows at all mean the end. Without that, something went wrong in between.
-            let some = rows.recv().await.ok_or_else(gone)?;
-            if some.is_empty() {
+            let piece = pieces.recv().await.ok_or_else(gone)??;
+            if piece.1 == 0 {
                 return Ok(());
             }
-            for row in some {
-                each(row).map_err(Told::Ours)?;
-            }
+            each(piece).map_err(Told::Ours)?;
         }
     }
 }
@@ -76,12 +86,15 @@ impl<T: Send + 'static> Inside for Link<T> {
 pub struct Work<T> {
     news: Option<Receiver<News<T>>>,
     stop: Option<oneshot::Sender<()>>,
+    /// The same for a plan in the making, which waits for nothing and so can't be told.
+    stopped: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl<T> Drop for Work<T> {
     fn drop(&mut self) {
         // Whoever waits to say something finds out that nobody listens.
+        self.stopped.store(true, Relaxed);
         drop((self.stop.take(), self.news.take()));
         if let Some(t) = self.thread.take() {
             _ = t.join();
@@ -122,6 +135,8 @@ where
     }
     let (send, news) = sync_channel::<News<T>>(4);
     let (stop, told) = oneshot::channel::<()>();
+    let over = Arc::new(AtomicBool::new(false));
+    let gone = over.clone();
     let quiet = Quiet::new();
     let started = std::thread::Builder::new().name("rustle".into()).stack_size(STACK).spawn(move || {
         let done = catch_unwind(AssertUnwindSafe(|| {
@@ -133,7 +148,7 @@ where
                 tokio::runtime::Builder::new_current_thread()
             };
             let rt = rt.enable_time().build().map_err(|e| Error::Engine(format!("can't start threads: {e}")))?;
-            let (link, out) = (Box::new(Link(send.clone())), Out(send.clone()));
+            let (link, out) = (Box::new(Link(send.clone(), gone)), Out(send.clone()));
             rt.block_on(async {
                 tokio::select! {
                     done = work(link, out) => done,
@@ -146,7 +161,7 @@ where
     });
     drop(quiet);
     let thread = started.map_err(|e| Error::Engine(format!("can't start a thread: {e}")))?;
-    Ok(Work { news: Some(news), stop: Some(stop), thread: Some(thread) })
+    Ok(Work { news: Some(news), stop: Some(stop), stopped: over, thread: Some(thread) })
 }
 
 impl<T> Work<T> {
@@ -184,52 +199,15 @@ where
 
 /// Runs a query in the transaction that this is part of, as the user who asked. An error ends the whole statement.
 fn answer(ask: Ask) {
-    Spi::connect(|client| {
-        let binds: Vec<_> = ask.binds.iter().map(|b| b.as_str().into()).collect();
-        let mut scratch = PgMemoryContexts::new("rows for Rustle");
-        let mut cursor = client.open_cursor(ask.sql.as_str(), &binds);
-        loop {
-            let some = cursor.fetch(ROWS).unwrap_or_else(|e| error!("{e}"));
-            // SAFETY: it belongs to the fetch above.
-            let table = unsafe { pg_sys::SPI_tuptable };
-            let count = some.columns().unwrap_or_else(|e| error!("{e}"));
-            let whole = |i| some.column_type_oid(i).is_ok_and(|t| t.value() == pg_sys::INT8OID);
-            let whole: Vec<bool> = (1..=count).map(whole).collect();
-            let mut rows: Rows = Vec::with_capacity(some.len());
-            let copy = |_: &mut PgMemoryContexts| {
-                for row in some {
-                    let cell = |(i, whole): (usize, &bool)| {
-                        if *whole {
-                            row.get::<i64>(i + 1).map(|v| v.map_or(Cell::Null, Cell::Int))
-                        } else {
-                            row.get::<String>(i + 1).map(|v| v.map_or(Cell::Null, Cell::Text))
-                        }
-                        .unwrap_or_else(|e| error!("{e}"))
-                    };
-                    rows.push(whole.iter().enumerate().map(cell).collect());
-                }
-            };
-            // Postgres would keep these rows, and what it needs to read them, until the last one is here.
-            // SAFETY: the copies are on Rust's side, and nothing looks at the table again.
-            unsafe {
-                scratch.switch_to(copy);
-                scratch.reset();
-                pg_sys::SPI_freetuptable(table);
-            }
-            let last = (rows.len() as i64) < ROWS;
-            if !(rows.is_empty() || hand_over(&ask.to, rows)) {
-                return;
-            }
-            if last {
-                hand_over(&ask.to, vec![]);
-                return;
-            }
-        }
-    });
+    let Ok(sql) = CString::new(ask.sql) else { error!("the query has a zero byte") };
+    let give = |piece| hand_over(&ask.to, piece);
+    // SAFETY: this is the thread of Postgres, and SPI is connected.
+    Spi::connect(|_| unsafe { receive(&sql, &ask.binds, ask.kinds, ask.size, Box::new(give)) });
+    hand_over(&ask.to, Ok((vec![], 0)));
 }
 
 /// Whether anyone still wants more.
-fn hand_over(to: &mpsc::Sender<Rows>, mut rows: Rows) -> bool {
+fn hand_over(to: &mpsc::Sender<std::result::Result<Piece, Told>>, mut rows: std::result::Result<Piece, Told>) -> bool {
     loop {
         match to.try_send(rows) {
             Ok(()) => return true,

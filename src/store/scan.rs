@@ -5,7 +5,9 @@
 use super::remote::{Builder, Column, Find, Kind, Product, Promises, Remote, Stored, Trouble};
 use crate::error::Error;
 use crate::exec::keys::{Set, Wanted};
-use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
+#[cfg(not(target_family = "wasm"))]
+use crate::store::Told;
+use datafusion::arrow::array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::temporal_conversions::{date32_to_datetime, timestamp_us_to_datetime};
 use datafusion::catalog::{Session, TableProvider};
@@ -28,10 +30,11 @@ use datafusion::physical_plan::filter_pushdown::{
 use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
-use futures::TryStreamExt;
 use serde_json::{Value as Json, json};
 use std::fmt;
 use std::sync::Arc;
+use std::task::{Poll, ready};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 /// How many keys to send to the database. With more, it's asked for all rows.
 const KEYS: usize = 10_000;
@@ -39,6 +42,9 @@ const KEYS: usize = 10_000;
 const LIST: usize = 1000;
 
 type Phys = Arc<dyn PhysicalExpr>;
+
+/// Some rows with the memory that is counted for them, or the end.
+type Taken = Result<Option<(RecordBatch, MemoryReservation)>>;
 
 #[derive(Debug)]
 struct Shared {
@@ -124,7 +130,7 @@ impl Shared {
         }
         match (&c.kind, value(v)) {
             // A database may have its own order for texts.
-            (Kind::Text | Kind::Printed, Some(Value::Text(s))) => op == Eq && !s.contains('\0'),
+            (Kind::Text | Kind::Printed | Kind::Label(_), Some(Value::Text(s))) => op == Eq && !s.contains('\0'),
             (Kind::Uuid, Some(Value::Text(s))) => op == Eq && s.len() == 36 && dashed_hex(&s),
             (Kind::Int | Kind::Decimal(..), Some(Value::Number(s))) => {
                 let digits = s.bytes().filter(u8::is_ascii_digit).count();
@@ -293,6 +299,10 @@ impl Shared {
             Test::And(ts) => all(ts, " AND ", binds),
             Test::Or(ts) => all(ts, " OR ", binds),
             Test::In(_, vs) if vs.is_empty() => "1 = 0".into(),
+            Test::In(i, vs) if self.labels(*i, vs).is_some() => self.labels(*i, vs).unwrap(),
+            Test::Compare(i, Operator::Eq, v) if self.labels(*i, std::slice::from_ref(v)).is_some() => {
+                self.labels(*i, std::slice::from_ref(v)).unwrap()
+            }
             Test::In(i, all) => {
                 let vs: Vec<_> = all.iter().map(|v| self.value(*i, v, binds)).collect();
                 format!("{} IN ({})", self.found_in(*i, all), vs.join(", "))
@@ -310,9 +320,31 @@ impl Shared {
         }
     }
 
+    /// Whether a column of an enum type is one of these texts. This way Postgres compares numbers, and can use an index.
+    fn labels(&self, i: usize, vs: &[ScalarValue]) -> Option<String> {
+        let Kind::Label(l) = &self.columns[i].kind else { return None };
+        let mut all = vec![];
+        for v in vs {
+            let Some(Value::Text(s)) = value(v) else { return None };
+            // What a backslash means is a setting.
+            if s.contains('\\') {
+                return None;
+            }
+            if l.all.contains(&s) {
+                all.push(format!("'{}'::{}", s.replace('\'', "''"), l.ty));
+            }
+        }
+        // Any other text is in no row, and Postgres would complain about it.
+        Some(match &all[..] {
+            [] => "1 = 0".into(),
+            [one] => format!("{} = {one}", self.columns[i].sql),
+            _ => format!("{} IN ({})", self.columns[i].sql, all.join(", ")),
+        })
+    }
+
     fn compared(&self, i: usize) -> String {
         let c = &self.columns[i];
-        if c.kind == Kind::Printed { c.select(self.remote.product) } else { c.sql.clone() }
+        if matches!(c.kind, Kind::Printed | Kind::Label(_)) { c.select(self.remote.product) } else { c.sql.clone() }
     }
 
     /// The column, to compare with these values. MySQL can't compare a column of a smaller alphabet with letters that
@@ -409,7 +441,11 @@ impl Shared {
     ) -> (String, Vec<String>) {
         let mut binds = vec![];
         let one = if self.remote.product == Product::Postgres { "1::int8" } else { "1" };
-        let cols: Vec<_> = read.iter().map(|i| self.columns[*i].select(self.remote.product)).collect();
+        let cols: Vec<_> = read
+            .iter()
+            .map(|i| &self.columns[*i])
+            .map(|c| if self.remote.inside { c.kept() } else { c.select(self.remote.product) })
+            .collect();
         let cols = if cols.is_empty() { one.into() } else { cols.join(", ") };
         let mut sql = format!("SELECT {cols} FROM {}", self.from);
         let tests: Vec<_> = tests.iter().map(|t| self.sql(t, &mut binds)).chain(more).collect();
@@ -600,33 +636,45 @@ impl RemoteExec {
         Ok(self.table.query(&self.read, &tests, more, self.limit))
     }
 
-    /// Reads all the rows at once. Several scans share the connection, and one may wait for another to finish.
-    async fn rows(
-        self,
-        size: usize,
-        ctx: Arc<TaskContext>,
-        given_up: impl Fn() -> bool + Send + Sync,
-    ) -> Result<(Vec<RecordBatch>, MemoryReservation)> {
+    /// Reads all the rows without ever waiting for whoever takes them: several scans share the connection, and a join
+    /// may want the rows of one before it takes those of another.
+    async fn rows(self, size: usize, ctx: Arc<TaskContext>, to: &UnboundedSender<Taken>) -> Result<()> {
+        let gone = || ours("nobody wants the rows any more".into());
         let schema = self.schema();
         let mem = MemoryConsumer::new("Database rows").register(ctx.memory_pool());
         let columns: Vec<&Column> = self.read.iter().map(|i| &self.table.columns[*i]).collect();
         let new = || columns.iter().map(|c| Builder::new(&c.kind)).collect::<Vec<_>>();
-        let (mut out, mut open, mut n) = (vec![], new(), 0);
-        let mut close = |open: &mut Vec<Builder>, n: &mut usize| -> Result<()> {
-            let cols = std::mem::replace(open, new()).iter_mut().map(Builder::finish).collect();
-            let rows = RecordBatchOptions::new().with_row_count(Some(std::mem::take(n)));
+        let give = |(cols, n): (Vec<ArrayRef>, usize)| -> Result<()> {
+            let rows = RecordBatchOptions::new().with_row_count(Some(n));
             let b = RecordBatch::try_new_with_options(schema.clone(), cols, &rows)?;
-            mem.try_grow(b.get_array_memory_size())?;
-            out.push(b);
-            Ok(())
+            let size = b.get_array_memory_size();
+            mem.try_grow(size)?;
+            to.send(Ok(Some((b, mem.split(size))))).map_err(|_| gone())
+        };
+        let odd = |c: &Column, m| ours(format!("`{}.{}`: {m}", self.table.name, c.field));
+        #[cfg(not(target_family = "wasm"))]
+        if self.table.remote.inside {
+            let (sql, binds) = self.ask()?;
+            let kinds = columns.iter().map(|c| c.kind.clone()).collect();
+            let read = self.table.remote.read_kept(sql, &binds, kinds, size, give).await;
+            return read.map_err(|e| match e {
+                Told::Postgres(m) => ours(format!("{}: {m}", self.table.remote.place)),
+                Told::Value(i, m) => odd(columns[i], m),
+                Told::Ours(e) => e,
+            });
+        }
+        let (mut open, mut n) = (new(), 0);
+        let close = |open: &mut Vec<Builder>, n: &mut usize| {
+            let cols = std::mem::replace(open, new()).iter_mut().map(Builder::finish).collect();
+            give((cols, std::mem::take(n)))
         };
         let each = |cells: Vec<super::remote::Cell>| {
             for ((b, cell), c) in open.iter_mut().zip(cells).zip(&columns) {
-                b.push(cell).map_err(|m| ours(format!("`{}.{}`: {m}", self.table.name, c.field)))?;
+                b.push(cell).map_err(|m| odd(c, m))?;
             }
             n += 1;
-            if given_up() {
-                return Err(ours("nobody wants the rows any more".into()));
+            if to.is_closed() {
+                return Err(gone());
             }
             if n == size { close(&mut open, &mut n) } else { Ok(()) }
         };
@@ -643,7 +691,7 @@ impl RemoteExec {
         if n > 0 {
             close(&mut open, &mut n)?;
         }
-        Ok((out, mem))
+        Ok(())
     }
 }
 
@@ -718,23 +766,27 @@ impl ExecutionPlan for RemoteExec {
         let scan = self.clone();
         // A join that needs no more rows drops this stream. The connection has to survive that, so the reading goes on
         // by itself until it's between two rows.
-        let rows = async move {
-            let (send, receive) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                let rows = scan.rows(size, ctx, || send.is_closed()).await;
-                let _ = send.send(rows);
-            });
-            receive.await.map_err(|_| ours("reading from the database stopped".into()))?
-        };
-        let rows = futures::stream::once(rows)
-            .map_ok(|(all, mem)| {
-                // Whoever keeps a batch counts it from here on.
-                futures::stream::iter(all.into_iter().map(move |b| {
-                    mem.shrink(b.get_array_memory_size());
-                    Ok(b)
-                }))
-            })
-            .try_flatten();
+        let mut task = Some(async move |send: UnboundedSender<_>| {
+            let read = scan.rows(size, ctx, &send).await;
+            // No batch at all marks the end, to tell it from a task that broke.
+            _ = send.send(read.map(|()| None));
+        });
+        let mut rows = None;
+        let rows = futures::stream::poll_fn(move |cx| {
+            if let Some(task) = task.take() {
+                let (send, receive) = unbounded_channel();
+                tokio::spawn(task(send));
+                rows = Some(receive);
+            }
+            let Some(receive) = &mut rows else { return Poll::Ready(None) };
+            let next: Option<Taken> = ready!(receive.poll_recv(cx));
+            // Whoever keeps a batch counts it from here on.
+            let next = next.unwrap_or_else(|| Err(ours("reading from the database stopped".into())));
+            if !matches!(next, Ok(Some(_))) {
+                rows = None;
+            }
+            Poll::Ready(next.transpose().map(|b| b.map(|(b, _)| b)))
+        });
         Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), rows)))
     }
 }

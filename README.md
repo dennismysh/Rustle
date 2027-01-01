@@ -207,9 +207,21 @@ table orders {
 select * from rustle('orders | where status == Paid | select { id, total: this.order_items | sum(qty * price) }');
 ```
 
-Each row comes as JSON. Rustle checks the query and writes it as SQL, which Postgres plans and runs like any other: with
-its own indexes, in the same transaction, and with the permissions and row security of whoever asks. A query with a
-mistake, or one that counts a value twice, stops before it runs.
+Each row comes as JSON. Rustle checks the query, so one with a mistake, or one that counts a value twice, stops before it
+runs. Then Postgres runs it as SQL, or Rustle's own engine does, whichever suits it better. Both answer in the same
+transaction, and with the permissions and row security of whoever asks.
+
+Milliseconds for 1 million orders with 2 million items, on 4 cores (`tests/differential/inside_speed.py`):
+
+| | SQL by hand | `postgres` | `rustle` | `auto` |
+| --- | --- | --- | --- | --- |
+| Orders by status | 47 | 66 | 88 | 57 |
+| One order with its customer and payments | 1 | 13 | 19 | 13 |
+| A day of orders, each with its items | 42 | 50 | 69 | 48 |
+| Sales by month | 667 | 633 | 290 | 295 |
+| Sales by city | 362 | 356 | 345 | 359 |
+| Paid and sold for every order | 2156 | 2269 | 458 | 510 |
+| Ten best customers | 1635 | 1447 | 546 | 498 |
 
 ```
 cargo install cargo-pgrx --version 0.20.1 --locked
@@ -230,14 +242,17 @@ cd postgres && cargo pgrx install --release      # then, in the database: create
   to be one, and a reference without a foreign key has to be `loose`. Tables without a key are left out of the draft.
 - **Totals take the quicker way.** Rustle writes the SQL with the totals of each row, and again with those of all keys at
   once, and takes the one that Postgres expects to cost less. `set rustle.totals = rows` or `groups` decides it instead.
-- **Rustle's own engine** answers with `rustle(..., engine => 'rustle')`. It reads the tables through Postgres, in the same
-  transaction and with the same permissions, and does the rest on threads of its own. It is for what the SQL can't do
-  yet. It also checks what Postgres doesn't promise, by reading the data. On large tables it is mostly slower, because
-  every row it needs has to be handed over. `rustle.threads` (3) and `rustle.memory` (512 MB) limit each query, and about
-  100 MB come on top. A fault in Rustle ends only the query, as long as it is one that Rust can catch. After a real crash,
-  or when the system runs out of memory, Postgres restarts all connections, as with any extension.
+- **The engine** is chosen for each query. `engine => 'postgres'` runs the query as SQL, which is best for a few rows that
+  an index finds and for simple totals of one table. `engine => 'rustle'` has Postgres read the tables, and does the rest
+  on threads of its own, which is best for joins and totals of many rows. By default Rustle takes its own engine when
+  Postgres expects the SQL to cost more than `rustle.large` (50000), and when the SQL can't do what the query asks. If
+  that needs too much memory, Postgres runs the query after all.
+- **What Rustle's own engine uses:** `rustle.threads` (3) and `rustle.memory` (512 MB) limit each query, and about 100 MB
+  come on top. It also checks what Postgres doesn't promise, by reading the data. A fault in Rustle ends only the query,
+  as long as it is one that Rust can catch. After a real crash, or when the system runs out of memory, Postgres restarts
+  all connections, as with any extension.
 - **What the SQL can't do yet:** `expand`, vectors, `mentions`, groups by a set, a `scan` that does more than add, and
-  row rules, for which Postgres has row security. Each one stops with a message that says so. A whole number that gets too large can
+  row rules, for which Postgres has row security. Rustle's own engine takes these. A whole number that gets too large can
   also stop the query in a row that a filter drops. Tested on Postgres 16, in databases that use UTF8.
 
 ## Query MongoDB in place

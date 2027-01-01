@@ -3,6 +3,7 @@
 //! The query is checked against a schema, as everywhere. Then Postgres runs it as SQL (`rustle_lang::inside`), or
 //! Rustle's own engine does.
 mod bridge;
+mod receive;
 
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
@@ -23,6 +24,9 @@ static THREADS: GucSetting<i32> = GucSetting::<i32>::new(3);
 static MEMORY: GucSetting<i32> = GucSetting::<i32>::new(512);
 /// Whether the SQL works out the totals of each row, of all keys at once, or whichever Postgres expects to cost less.
 static TOTALS: GucSetting<Option<std::ffi::CString>> = GucSetting::<Option<std::ffi::CString>>::new(Some(c"auto"));
+/// From what cost on a query runs in Rustle's own engine, if nobody said which to use. Below this Postgres wins: it finds a
+/// few rows with an index, or adds up a table with several workers, before Rustle has started its threads.
+static LARGE: GucSetting<i32> = GucSetting::<i32>::new(50_000);
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
@@ -44,6 +48,9 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Userset,
         flags | GucFlags::UNIT_MB,
     );
+    let (name, short) =
+        (c"rustle.large", c"Queries that Postgres expects to cost more than this run in Rustle's engine.");
+    GucRegistry::define_int_guc(name, short, c"", &LARGE, 0, i32::MAX, GucContext::Userset, flags);
     let (name, short) = (c"rustle.totals", c"How SQL gets at totals: auto, rows or groups.");
     GucRegistry::define_string_guc(name, short, c"", &TOTALS, GucContext::Userset, flags);
 }
@@ -131,27 +138,26 @@ fn rustle_check(query: String, schema: default!(Option<String>, "NULL")) -> Stri
 }
 
 /// Writes a query as SQL, once the rows that its parameters refer to are found.
-fn written(query: String, params: pgrx::JsonB, schema: Option<String>, form: Form) -> String {
+fn written(query: String, params: pgrx::JsonB, schema: Option<String>, form: Form) -> Result<String, Error> {
     let (schema, params) = (schema.or_else(saved), given(params));
     let q = bridge::run(async move |link| {
         let db = Database::inside(link, Options::default())?;
         let q = compile(&known(&db, schema).await?, &query)?;
         db.sql(&q, &params, form).await
-    })
-    .unwrap_or_else(|e| fail(e));
+    })?;
     for (sql, m) in q.needs {
         let there = Spi::connect(|c| c.select(sql.as_str(), Some(1), &[]).map(|t| !t.is_empty()));
         if !there.unwrap_or_else(|e| error!("{e}")) {
-            fail(Error::Data(m));
+            return Err(Error::Data(m));
         }
     }
-    let Some(other) = q.at_once else { return q.sql };
-    match TOTALS.get().as_deref().map(|t| t.to_str()) {
+    let Some(other) = q.at_once else { return Ok(q.sql) };
+    Ok(match TOTALS.get().as_deref().map(|t| t.to_str()) {
         Some(Ok("rows")) => q.sql,
         Some(Ok("groups")) => other,
         _ if cost(&other) < cost(&q.sql) => other,
         _ => q.sql,
-    }
+    })
 }
 
 /// What Postgres expects a query to cost.
@@ -167,13 +173,15 @@ fn rustle_sql(
     params: default!(pgrx::JsonB, "'{}'"),
     schema: default!(Option<String>, "NULL"),
 ) -> String {
-    written(query, params, schema, Form::Columns)
+    written(query, params, schema, Form::Columns).unwrap_or_else(|e| fail(e))
 }
 
 /// The rows of a query from Rustle's own engine, a few at a time.
 struct Rows {
     work: bridge::Work<String>,
     lines: std::vec::IntoIter<String>,
+    /// Whether any row is on its way already.
+    given: bool,
 }
 
 impl Iterator for Rows {
@@ -184,7 +192,14 @@ impl Iterator for Rows {
             if let Some(l) = self.lines.next() {
                 return Some(l);
             }
-            let some = self.work.next().unwrap_or_else(|e| fail(e))?;
+            let some = self.work.next().unwrap_or_else(|e| match e {
+                // `rustle` can still ask Postgres to do it, and goes by this code.
+                Error::Engine(m) if !self.given && m.starts_with("this query needs more than the") => {
+                    ereport!(ERROR, PgSqlErrorCode::ERRCODE_INSUFFICIENT_RESOURCES, m);
+                }
+                e => fail(e),
+            })?;
+            self.given = true;
             self.lines = some.lines().map(String::from).collect::<Vec<_>>().into_iter();
         }
     }
@@ -204,7 +219,24 @@ mod rustle {
     /// The SQL that `rustle` runs, which gives one column of JSON.
     #[pg_extern(stable)]
     fn plan(query: String, params: pgrx::JsonB, schema: Option<String>) -> String {
-        written(query, params, schema, Form::Json)
+        written(query, params, schema, Form::Json).unwrap_or_else(|e| fail(e))
+    }
+
+    /// The same, or nothing if the SQL can't do it. Also says whether Rustle's own engine is the better choice.
+    #[pg_extern(stable)]
+    fn choose(
+        query: String,
+        params: pgrx::JsonB,
+        schema: Option<String>,
+    ) -> TableIterator<'static, (name!(sql, Option<String>), name!(own, bool))> {
+        TableIterator::once(match written(query, params, schema, Form::Json) {
+            Ok(sql) => {
+                let own = cost(&sql) > LARGE.get() as f64;
+                (Some(sql), own)
+            }
+            Err(Error::Unsupported(_)) => (None, true),
+            Err(e) => fail(e),
+        })
     }
 
     /// The rows that `rustle` gives with `engine => 'rustle'`. Postgres only reads the tables.
@@ -224,7 +256,7 @@ mod rustle {
             })
             .await
         });
-        SetOfIterator::new(Rows { work: work.unwrap_or_else(|e| fail(e)), lines: vec![].into_iter() })
+        SetOfIterator::new(Rows { work: work.unwrap_or_else(|e| fail(e)), lines: vec![].into_iter(), given: false })
     }
 
     /// Reads a part of a JSON value.
@@ -306,16 +338,34 @@ END $$;
 extension_sql!(
     r#"
 -- Runs a Rustle query and gives each row as JSON, with the rights of whoever asks.
-CREATE FUNCTION rustle(query text, params jsonb DEFAULT '{}', schema text DEFAULT NULL, engine text DEFAULT 'postgres')
+CREATE FUNCTION rustle(query text, params jsonb DEFAULT '{}', schema text DEFAULT NULL, engine text DEFAULT 'auto')
 RETURNS SETOF json LANGUAGE plpgsql STABLE AS $$
+DECLARE
+  instead text;
+  own boolean;
 BEGIN
   CASE engine
+    WHEN 'auto' THEN
+      SELECT c.sql, c.own INTO instead, own FROM rustle.choose(query, params, schema) c;
+      IF instead IS NULL THEN
+        RETURN QUERY SELECT r::json FROM rustle.run(query, params, schema) r;
+        RETURN;
+      ELSIF own THEN
+        BEGIN
+          RETURN QUERY SELECT r::json FROM rustle.run(query, params, schema) r;
+          RETURN;
+        EXCEPTION WHEN insufficient_resources THEN
+          -- It needs more memory than it may have, and no row was given yet. Postgres can use the disk.
+          IF SQLSTATE <> '53000' THEN RAISE; END IF;
+        END;
+      END IF;
+      RETURN QUERY EXECUTE instead;
     WHEN 'postgres' THEN RETURN QUERY EXECUTE rustle.plan(query, params, schema);
     WHEN 'rustle' THEN RETURN QUERY SELECT r::json FROM rustle.run(query, params, schema) r;
-    ELSE RAISE invalid_parameter_value USING MESSAGE = 'there is no engine "' || engine || '"; use "postgres" or "rustle"';
+    ELSE RAISE invalid_parameter_value USING MESSAGE = 'there is no engine "' || engine || '"; use "auto", "postgres" or "rustle"';
   END CASE;
 END $$;
 "#,
     name = "query",
-    requires = [rustle::plan, rustle::run, "tables"]
+    requires = [rustle::plan, rustle::choose, rustle::run, "tables"]
 );

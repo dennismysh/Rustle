@@ -1,12 +1,15 @@
 //! The connection to a database.
 use super::mongo;
-use super::remote::{Cell, Find, Product, Trouble};
+use super::remote::{Cell, Find, Kind, Product, Trouble};
 use crate::error::{Error, Result};
 use crate::exec::Budget;
 use Product::*;
+use datafusion::arrow::array::{Array, ArrayRef, AsArray};
+use datafusion::arrow::datatypes::Int64Type;
 use futures::TryStreamExt;
 use sqlx::{AssertSqlSafe, Column as _, ConnectOptions, Row, TypeInfo, ValueRef};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub type Fault = sqlx::Error;
 
@@ -18,20 +21,36 @@ pub enum Link {
     Inside(Box<dyn Inside>),
 }
 
-/// Takes a row, and can fail.
-pub type Each<'a> =
-    &'a mut (dyn FnMut(Vec<Cell>) -> std::result::Result<(), datafusion::error::DataFusionError> + Send);
-
-/// The way to the Postgres database that Rustle itself runs in. It takes the SQL that Rustle would send, whose columns are
-/// all `bigint` or `text`, and hands over each row.
+/// The way to the Postgres database that Rustle itself runs in. It takes the SQL that Rustle would send.
 #[async_trait::async_trait]
 pub trait Inside: Send {
-    async fn read(&mut self, sql: String, binds: &[String], each: Each<'_>) -> std::result::Result<(), Told>;
+    /// Turns true when the query has ended, however it did.
+    fn stop(&self) -> Arc<AtomicBool>;
+
+    /// Hands over the rows as columns, many at a time. Without `kinds` they hold whole numbers or texts, by their type.
+    /// Otherwise they are of these kinds, and hold what [`Column::kept`](super::remote::Column::kept) selects. Each piece
+    /// has `size` rows, but for the last.
+    async fn read(
+        &mut self,
+        sql: String,
+        binds: &[String],
+        kinds: Option<Vec<Kind>>,
+        size: usize,
+        each: EachPiece<'_>,
+    ) -> std::result::Result<(), Told>;
 }
+
+/// Some rows as columns, and how many rows they are.
+pub type Piece = (Vec<ArrayRef>, usize);
+
+pub type EachPiece<'a> =
+    &'a mut (dyn FnMut(Piece) -> std::result::Result<(), datafusion::error::DataFusionError> + Send);
 
 /// What went wrong inside Postgres, or in handling its rows.
 pub enum Told {
     Postgres(String),
+    /// A value that doesn't fit its column, by the column's place.
+    Value(usize, String),
     Ours(datafusion::error::DataFusionError),
 }
 
@@ -193,8 +212,17 @@ impl Link {
             }
             Link::Mongo(_) => unreachable!("MongoDB doesn't take SQL"),
             Link::Inside(i) => {
-                return i.read(sql, binds, &mut each).await.map_err(|e| match e {
+                let mut rows = |(columns, n): Piece| {
+                    let cell = |c: &ArrayRef, i| match c.as_primitive_opt::<Int64Type>() {
+                        _ if c.is_null(i) => Cell::Null,
+                        Some(c) => Cell::Int(c.value(i)),
+                        None => Cell::Text(c.as_string::<i32>().value(i).into()),
+                    };
+                    (0..n).try_for_each(|i| each(columns.iter().map(|c| cell(c, i)).collect()))
+                };
+                return i.read(sql, binds, None, 4096, &mut rows).await.map_err(|e| match e {
                     Told::Postgres(m) => Trouble::Database(sqlx::Error::AnyDriverError(m.into())),
+                    Told::Value(_, m) => Trouble::Database(sqlx::Error::AnyDriverError(m.into())),
                     Told::Ours(e) => Trouble::Ours(e),
                 });
             }
