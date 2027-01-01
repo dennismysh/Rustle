@@ -11,6 +11,8 @@ mod link;
 mod mongo;
 pub mod remote;
 pub mod scan;
+#[cfg(not(target_family = "wasm"))]
+pub use link::{Each, Inside, Told};
 
 use crate::check::{Schema, Table, Ty};
 use crate::error::{Error, Result};
@@ -66,6 +68,8 @@ type Opening = SpawnedTask<Result<LogicalPlan>>;
 
 pub struct Store {
     places: Vec<PathBuf>,
+    /// The database that Rustle runs in, if it does.
+    pub inside: Option<Arc<Remote>>,
     budget: Arc<Budget>,
     /// The same, once they're needed. Databases stay connected until the query is done.
     ready: Vec<Place>,
@@ -132,6 +136,7 @@ impl Store {
     pub fn new(places: Vec<PathBuf>, budget: Arc<Budget>) -> Store {
         Store {
             places,
+            inside: None,
             budget,
             ready: vec![],
             raw: HashMap::new(),
@@ -177,7 +182,10 @@ impl Store {
         if e.given().is_some() && self.ready.is_empty() {
             self.ready.push(Place::Given);
         }
-        let given = e.given().iter().len();
+        let given = e.given().iter().len() + self.inside.iter().len();
+        if self.ready.len() < given {
+            self.ready.extend(self.inside.iter().map(|r| Place::Database(r.clone())));
+        }
         while let Some(p) = self.places.get(self.ready.len() - given) {
             remote::known(p)?;
             self.ready.push(match p.to_str().filter(|p| remote::is_database(p)) {

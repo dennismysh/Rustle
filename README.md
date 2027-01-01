@@ -199,6 +199,39 @@ table orders {
   The others are, each time a query uses the table. `--no-check` skips that.
 - Times without a zone are read as UTC.
 
+## Run it inside Postgres
+
+`postgres/` is an extension, so that anything that speaks SQL can ask in Rustle:
+
+```
+select * from rustle('orders | where status == Paid | select { id, total: this.order_items | sum(qty * price) }');
+```
+
+Each row comes as JSON. Rustle checks the query and writes it as SQL, which Postgres plans and runs like any other: with
+its own indexes, in the same transaction, and with the permissions and row security of whoever asks. A query with a
+mistake, or one that counts a value twice, stops before it runs.
+
+```
+cargo install cargo-pgrx --version 0.20.1 --locked
+cargo pgrx init --pg16 "$(which pg_config)"
+cd postgres && cargo pgrx install --release      # then, in the database: create extension rustle;
+```
+
+| | |
+| --- | --- |
+| `rustle(query, params, schema)` | The rows of a query, as JSON. `params` is a JSON object |
+| `rustle_sql(query, params, schema)` | The SQL that does it, with a column for each field: to look at, or for a view |
+| `rustle_check(query, schema)` | The type of the answer, without reading data |
+| `rustle_schema()` | The schema that queries are checked against |
+
+- **The schema** is drafted from what Postgres itself says about the tables in the `search_path`: its types, keys and
+  references. To write your own, put it in the table `rustle.saved`, or pass it along.
+- **Only what Postgres promises counts.** Rustle reads no data to check it, so a field that can be NULL needs `?`, a key has
+  to be one, and a reference without a foreign key has to be `loose`. Tables without a key are left out of the draft.
+- **Not there yet:** `expand`, vectors, `mentions`, groups by a set, a `scan` that does more than add, and row rules, for
+  which Postgres has row security. Each one stops with a message that says so. A whole number that gets too large can
+  also stop the query in a row that a filter drops. Tested on Postgres 16, in databases that use UTF8.
+
 ## Query MongoDB in place
 
 ```
@@ -628,6 +661,8 @@ values and layout. Where two repairs would mean different things, it offers neit
 | `src/editor`, `src/lsp.rs` | Help while a query is being written, and the server that gives it to editors |
 | `editors` | The extension for VS Code |
 | `playground` | The page for browsers |
+| `src/inside` | Checked queries as SQL, for the extension of Postgres |
+| `postgres` | That extension |
 | `src/store` | Opening files and database tables, checking the data, and drafting schemas |
 
 - **Overflow never wraps.** Arithmetic that doesn't fit gives NULL, which no required value can otherwise be. The
@@ -699,6 +734,8 @@ RULES=1 python3 tests/differential/random_queries.py              # rules, again
 JSON=1 python3 tests/differential/random_queries.py               # the same from JSON files, written in many ways
 EAGER=1 PARQUET=1 python3 tests/differential/random_queries.py    # the same through the shortcuts for large tables
 DATABASE=sqlite python3 tests/differential/random_queries.py      # the same from a database; common.py has the others
+INSIDE=postgres DATABASE=postgresql://... python3 tests/differential/random_queries.py   # the same inside Postgres, after installing the extension (needs psycopg)
+DATABASE=postgresql://... python3 tests/differential/inside.py    # permissions, row security, odd types and refusals there
 WEB=1 python3 tests/differential/random_queries.py                # the same as a browser runs it, after playground/build.sh
 node playground/test.mjs                        # the page itself, in Chromium (needs Playwright)
 ```

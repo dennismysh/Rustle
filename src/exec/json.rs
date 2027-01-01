@@ -270,6 +270,34 @@ fn texts(a: &ColumnarValue, rows: usize) -> Result<ArrayRef> {
     Ok(cast(&a.to_array(rows)?, &DataType::Utf8)?)
 }
 
+/// One value read from JSON, as text. Postgres reads with this too, so that both say the same.
+pub fn pick(s: &str, steps: &[Step], read: Read) -> Option<String> {
+    let found = find(s, steps);
+    match read {
+        Read::Json => return Some(found.unwrap_or("null").into()),
+        Read::Kind => return Some(kind(found).into()),
+        _ => {}
+    }
+    let s = found?;
+    let word = || unquote(s).map(Cow::into_owned);
+    match read {
+        Read::Text if kind(Some(s)) == "number" => Some(s.into()),
+        Read::Text => word(),
+        Read::Int => Some(i64::try_from(scaled(&number_text(s)?, 0, false)?).ok()?.to_string()),
+        Read::Decimal(places) => decimal_text(&number_text(s)?, places),
+        Read::Bool => matches!(s, "true" | "false").then(|| s.into()),
+        Read::Date => word().filter(|s| parse_date(s).is_some()),
+        Read::Instant => instant(&word()?).map(|t| t.to_string()),
+        Read::Json | Read::Kind => unreachable!("returned above"),
+    }
+}
+
+/// A number with this many digits after the point.
+pub(crate) fn decimal_text(s: &str, places: u8) -> Option<String> {
+    let n = scaled(s, places, true).filter(|n| n.abs() < 10i128.pow(38))?;
+    Some(format!("{n}e-{places}"))
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct JsonFn {
     steps: Vec<Step>,

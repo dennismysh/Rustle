@@ -15,7 +15,9 @@ name = "rustle"
 path = "src/main.rs"
 
 [workspace]
-members = ["playground"]
+members = ["playground", "postgres"]
+# Needs the files that Postgres has for extensions, so it is only built when asked for.
+default-members = ["."]
 
 [dependencies]
 datafusion = { version = "=56.1.0", default-features = false, features = ["nested_expressions", "datetime_expressions", "string_expressions", "unicode_expressions"] }

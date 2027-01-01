@@ -1,0 +1,5 @@
+comment = 'Rustle: typed queries that are checked before they run'
+default_version = '@CARGO_VERSION@'
+module_pathname = '$libdir/rustle'
+relocatable = false
+superuser = true

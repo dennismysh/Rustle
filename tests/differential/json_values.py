@@ -193,7 +193,7 @@ def put(folder, docs, kind):
     u = urllib.parse.urlparse(to)
     cmd = ['mysql', '--default-character-set=utf8mb4', '-N', '--raw', f'-h{u.hostname}', f'-P{u.port or 3306}', f'-u{u.username}'] if my else ['psql', '-qXAt', '-v', 'ON_ERROR_STOP=1', to]
     out = subprocess.run(cmd, input=sql, text=True, check=True, stdout=subprocess.PIPE, env=dict(os.environ, MYSQL_PWD=u.password or '')).stdout
-    PLACES[folder] = to.rstrip('/') + '/' + name if my else f'{to}?options=-csearch_path%3D{name}'
+    PLACES[folder] = to.rstrip('/') + '/' + name if my else f'{to}{"&" if "?" in to else "?"}options=-csearch_path%3D{name}'
     out = out.rstrip('\n').split('\n')
     assert len(out) == len(docs)
     return out

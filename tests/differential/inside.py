@@ -1,0 +1,132 @@
+"""What the extension in `postgres/` does around a query: permissions, row security, changes of the same transaction, odd
+types, refusals, and `rustle_sql`, `rustle_check` and `rustle_schema`. The answers of queries are compared by the other
+scripts with INSIDE set.
+Usage: DATABASE=postgresql://... inside.py"""
+import json, os, sys
+import psycopg
+from psycopg.types.string import TextLoader
+
+SETUP = r'''
+DROP SCHEMA IF EXISTS odd CASCADE; CREATE SCHEMA odd; SET search_path = odd, public;
+CREATE EXTENSION IF NOT EXISTS rustle SCHEMA public;
+CREATE TYPE mood AS ENUM ('Sad', 'Happy');
+CREATE DOMAIN money2 AS numeric(12, 2);
+CREATE TABLE people (id uuid PRIMARY KEY, "Full Name" text NOT NULL, mood mood NOT NULL, small smallint, mid int, tall money2,
+  born date, seen timestamp, met timestamptz, notes jsonb, ok boolean NOT NULL, letter char(3));
+CREATE TABLE visits (person uuid NOT NULL REFERENCES people, day date, n int NOT NULL, PRIMARY KEY (person, day));
+CREATE TABLE strays (id int PRIMARY KEY, person uuid NOT NULL);
+CREATE TABLE later (id int PRIMARY KEY, person uuid NOT NULL REFERENCES people DEFERRABLE INITIALLY DEFERRED);
+CREATE TABLE bare (x int);
+INSERT INTO people VALUES
+  ('00000000-0000-0000-0000-00000000000a', 'Ann \ O''Neil', 'Happy', 1, 2, 3.50, '2024-02-29', '2024-01-01 10:00', '2024-01-01 10:00+02', '{"a": [1, null, 2.50]}', true, 'ab'),
+  ('00000000-0000-0000-0000-00000000000b', 'Zoë', 'Sad', NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL),
+  ('00000000-0000-0000-0000-00000000000c', 'bob', 'Sad', -5, 7, 0.10, '1999-12-31', '1999-12-31 23:59:59.5', '1999-12-31 23:59:59.123456+00', '[]', true, 'abc');
+INSERT INTO visits VALUES ('00000000-0000-0000-0000-00000000000a', '2024-01-01', 2), ('00000000-0000-0000-0000-00000000000a', '2024-01-02', 3),
+  ('00000000-0000-0000-0000-00000000000c', '2024-01-01', 10);
+INSERT INTO strays VALUES (1, '00000000-0000-0000-0000-00000000000a'), (2, '00000000-0000-0000-0000-0000000000ff');
+INSERT INTO later VALUES (1, '00000000-0000-0000-0000-00000000000a');
+INSERT INTO bare VALUES (1);
+'''
+PEOPLE = '''enum Mood { Sad, Happy }
+table people { key id: Id  name: Text from "Full Name"  mood: Mood  ok: Bool  visits: many visits via person }
+table visits { key (person, day)  person: people  day: Date  n: Int }
+'''
+ENGINES = [None]
+bad = 0
+one = lambda x: [dict(value=x)]
+
+
+def check(what, got, want):
+    global bad
+    if got != want:
+        bad += 1
+        print(f'--- {what}\n  got    {got}\n  wanted {want}')
+
+
+def main():
+    db = psycopg.connect(os.environ['DATABASE'], autocommit=True)
+    db.adapters.register_loader('json', TextLoader)
+    db.execute(SETUP)
+
+    def ask(q, schema=None, params={}, on=db):
+        try:
+            with on.transaction():
+                return [json.loads(x) for x, in on.execute('SELECT * FROM rustle(%s, %s, %s)', (q, json.dumps(params), schema)).fetchall()]
+        except psycopg.Error as e:
+            return f'{e.sqlstate} {e.diag.message_primary}'
+
+    def error(what, got, code, words):
+        check(what, isinstance(got, str) and got.startswith(code) and words in got or got, True)
+
+    # The schema that Postgres' own catalogue gives.
+    draft = db.execute('SELECT rustle_schema()').fetchone()[0]
+    for want in ['enum Mood { Sad, Happy }', 'full_name: Text from "Full Name"', 'mood: Mood', 'small: Int?', 'tall: Decimal?', 'born: Date?',
+                 'met: Instant?', 'seen: Instant?', 'notes: Json?', 'ok: Bool', 'person: people', 'visits: many visits via person', 'Left out bare']:
+        check(f'the draft has {want}', want in draft or draft, True)
+    a, b, c = (f'00000000-0000-0000-0000-00000000000{x}' for x in 'abc')
+    check('every type', ask('people | sort id'), [
+        dict(id=a, full_name="Ann \\ O'Neil", mood='Happy', small=1, mid=2, tall=3.5, born='2024-02-29', seen='2024-01-01T10:00:00Z',
+             met='2024-01-01T08:00:00Z', notes={'a': [1, None, 2.5]}, ok=True, letter='ab'),
+        dict(id=b, full_name='Zoë', mood='Sad', small=None, mid=None, tall=None, born=None, seen=None, met=None, notes=None, ok=False, letter=None),
+        dict(id=c, full_name='bob', mood='Sad', small=-5, mid=7, tall=0.1, born='1999-12-31', seen='1999-12-31T23:59:59.500Z',
+             met='1999-12-31T23:59:59.123456Z', notes=[], ok=True, letter='abc')])
+    check('capitals first, by their codes', ask('people | sort full_name | select { full_name }'), [dict(full_name=x) for x in ["Ann \\ O'Neil", 'Zoë', 'bob']])
+    check('small numbers that add up to large ones', ask('people | select { id, x: (small ?? 0) * 30000 * 100000 } | sort x | take 1'), [dict(id=c, x=-15000000000)])
+    check('a set in a set', ask('people | where ok | select { name, n: this.visits | sum(n), days: this.visits | sort day | select { day } } | sort name', PEOPLE),
+          [dict(name="Ann \\ O'Neil", n=5, days=[dict(day='2024-01-01'), dict(day='2024-01-02')]), dict(name='bob', n=10, days=[dict(day='2024-01-01')])])
+    check('one value', ask('visits | sum(n)', PEOPLE), one(15))
+    nasty = "'; DROP TABLE odd.bare; -- \\ \" $$ %s"
+    check('text with all kinds of quotes', ask('param t: Text\npeople | sort id | take 1 | select { t, u: "' + nasty.replace('"', '') + '" }', PEOPLE, dict(t=nasty)), [dict(t=nasty, u=nasty.replace('"', ''))])
+    check('a parameter that is a key', ask('param who: people\nwho.visits | count', PEOPLE, dict(who=a)), one(2))
+    error('a parameter that no row has', ask('param who: people\nwho.visits | count', PEOPLE, dict(who=a[:-1] + 'f')), '23000', 'people')
+    error('a parameter that is missing', ask('param n: Int\nvisits | where this.n > n', PEOPLE), '22023', 'n')
+    error('parameters that are a list', ask('visits', PEOPLE, [1]), '22023', 'object')
+
+    # What it refuses.
+    error('a mistake', ask('people | select { nam }', PEOPLE), '42804', 'nam')
+    error('a mistake in grammar', ask('people | | count', PEOPLE), '42601', '')
+    error('double counting', ask('people | flatten visits as v | sum(v.person.visits | sum(n))', PEOPLE), '42804', '')
+    error('a table that is not there', ask('ghosts', 'table ghosts { key id: Id }'), '', 'ghosts')
+    error('a column that can be missing', ask('people', 'table people { key id: Id  mid: Int }'), '', 'mid')
+    error('an enum without all its cases', ask('people', 'enum Mood { Happy }\ntable people { key id: Id  mood: Mood }'), '', 'mood')
+    error('a key that is not one', ask('people', 'table people { key mood: Text }'), '', 'mood')
+    loose = lambda how: f'table people {{ key id: Id  ok: Bool }}\ntable strays {{ key id: Id  person: {how}people }}'
+    error('a reference that nothing promises', ask('strays | select { person.ok }', loose('')), '', 'loose')
+    check('a loose reference', ask('strays | sort id | select { id, ok: person?.ok }', loose('loose ')), [dict(id=1, ok=True), dict(id=2, ok=None)])
+    error('a reference that is checked later', ask('later | select { person.ok }', loose('').replace('strays', 'later')), '', 'later')
+    check('so the draft says it is loose', ask('later | select { id, ok: person?.ok }'), [dict(id=1, ok=True)])
+
+    # It is part of the transaction, and ends where that wants.
+    with db.transaction(force_rollback=True):
+        db.execute("UPDATE visits SET n = 100 WHERE n = 10")
+        check('changes of the same transaction', ask('visits | max(n)', PEOPLE), one(100))
+    check('which are gone after it', ask('visits | max(n)', PEOPLE), one(10))
+    with db.transaction(force_rollback=True):
+        db.execute('CREATE TABLE deep AS SELECT i AS id, i % 7 AS k FROM generate_series(1, 20000) i; ALTER TABLE deep ADD PRIMARY KEY (id), ALTER k SET NOT NULL')
+        db.execute("SET LOCAL statement_timeout = '300ms'")
+        error('a time limit', ask('deep as a | select { id, n: deep | where k * a.k > id | count } | sum(n)', 'table deep { key id: Id  k: Int }'.replace('id: Id', 'id: Int')), '57014', '')
+    check('and then it goes on', ask('visits | count', PEOPLE), one(3))
+
+    # It reads as the person who asks.
+    db.execute("""DROP ROLE IF EXISTS rustle_guest; CREATE ROLE rustle_guest; GRANT USAGE ON SCHEMA odd TO rustle_guest;
+        GRANT SELECT ON people TO rustle_guest; ALTER TABLE people ENABLE ROW LEVEL SECURITY; CREATE POLICY only_ok ON people USING (ok)""")
+    with db.transaction(force_rollback=True):
+        db.execute('SET LOCAL ROLE rustle_guest')
+        check('row security', ask('people | select { id } | sort id', 'table people { key id: Id }'), [dict(id=a), dict(id=c)])
+        error('a table it may not read', ask('visits | count', 'table visits { key (person, day)  person: Text  day: Date  n: Int }'), '42501', 'visits')
+    db.execute('ALTER TABLE people DISABLE ROW LEVEL SECURITY; DROP OWNED BY rustle_guest; DROP ROLE rustle_guest')
+
+    # The same as SQL, with columns.
+    sql = lambda q, schema=PEOPLE: db.execute('SELECT rustle_sql(%s, schema => %s)', (q, schema)).fetchone()[0]
+    db.execute('CREATE VIEW busy AS ' + sql('people | select { name, mood, total: this.visits | sum(n), days: this.visits | sort day | select { day } } | where total > 5'))
+    rows = db.execute('SELECT name, mood, total + 1, days FROM busy').fetchall()
+    check('a view', rows, [('bob', 'Sad', 11, '[{"day" : "2024-01-01"}]')])
+    check('the type of an answer', db.execute("SELECT rustle_check('people | group mood as m | select { m, n: rows | count }', %s)", (PEOPLE,)).fetchone()[0], '{ { m: Mood, n: Int } }')
+    db.execute('INSERT INTO rustle.saved (schema) VALUES (%s)', (PEOPLE,))
+    check('a saved schema', ask('people | where ok | count'), one(2))
+    db.execute('DELETE FROM rustle.saved; DROP SCHEMA odd CASCADE')
+    print(f'{bad} wrong' if bad else 'all as it should be')
+    sys.exit(bool(bad))
+
+
+main()
